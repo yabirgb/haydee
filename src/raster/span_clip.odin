@@ -1,0 +1,720 @@
+package haydee_raster
+
+import "base:intrinsics"
+import "core:math"
+import "core:mem"
+import "core:slice"
+
+// Clip_Span represents a run of horizontal pixels [x0, x1) sharing an 8x8 subpixel mask.
+// When mask == ~u64(0), every pixel in [x0, x1) is 100% inside the clip region.
+Clip_Span :: struct {
+	x0:   i32,
+	x1:   i32,
+	mask: u64,
+}
+
+CLIP_MASK_FULL :: ~u64(0)
+
+Clip_Kind :: enum u8 {
+	Unclipped,
+	Empty,
+	Masked,
+}
+
+Clip_Snapshot :: struct {
+	generation:   u64,
+	kind:         Clip_Kind,
+	has_data:     bool,
+	data_offset:  int,
+	data_count:   int,
+	lens_offset:  int,
+}
+
+Clip_Crossing :: struct {
+	x:   f64,
+	dir: i8,
+}
+
+// Band_Clip_State maintains a lazy RLE horizontal span clip per row inside a single band.
+// Ping-pong row storage guarantees strictly O(band_height * band_width) memory even across
+// 100,000+ chained W/W* clip intersections without q/Q.
+Band_Clip_State :: struct {
+	band_w:            int,
+	band_h:            int,
+	kind:              Clip_Kind,
+	generation:        u64,
+
+	// Ping-pong flat buffers of size band_h * band_w each, allocated lazily on first clip
+	buf_a:             []Clip_Span,
+	buf_b:             []Clip_Span,
+	row_lens:          []i32,
+	active_buf:        u8,
+
+	// Reusable per-clip scratch buffers (size band_w each)
+	scratch_new:       []Clip_Span,
+	scratch_row:       []Clip_Span,
+	scratch_masks:     []u64,
+	scratch_crossings: [dynamic]Clip_Crossing,
+
+	// Save/Restore stack for q/Q
+	save_stack:        [dynamic]Clip_Snapshot,
+	snapshot_spans:    [dynamic]Clip_Span,
+	snapshot_lens:     [dynamic]i32,
+	allocator:         mem.Allocator,
+}
+
+band_clip_init :: proc(cs: ^Band_Clip_State, band_w, band_h: int, allocator := context.allocator) {
+	cs^ = Band_Clip_State{
+		band_w     = max(band_w, 0),
+		band_h     = max(band_h, 0),
+		kind       = .Unclipped,
+		generation = 0,
+		allocator  = allocator,
+	}
+	cs.save_stack = make([dynamic]Clip_Snapshot, 0, 16, allocator)
+	cs.snapshot_spans = make([dynamic]Clip_Span, 0, 64, allocator)
+	cs.snapshot_lens = make([dynamic]i32, 0, 64, allocator)
+	cs.scratch_crossings = make([dynamic]Clip_Crossing, 0, 128, allocator)
+}
+
+band_clip_destroy :: proc(cs: ^Band_Clip_State) {
+	if cs == nil {
+		return
+	}
+	delete(cs.buf_a, cs.allocator)
+	delete(cs.buf_b, cs.allocator)
+	delete(cs.row_lens, cs.allocator)
+	delete(cs.scratch_new, cs.allocator)
+	delete(cs.scratch_row, cs.allocator)
+	delete(cs.scratch_masks, cs.allocator)
+	delete(cs.scratch_crossings)
+	delete(cs.save_stack)
+	delete(cs.snapshot_spans)
+	delete(cs.snapshot_lens)
+	cs^ = {}
+}
+
+band_clip_reset :: proc(cs: ^Band_Clip_State) {
+	cs.kind = .Unclipped
+	cs.generation = 0
+	clear(&cs.save_stack)
+	clear(&cs.snapshot_spans)
+	clear(&cs.snapshot_lens)
+}
+
+@(private)
+band_clip_ensure_buffers :: proc(cs: ^Band_Clip_State) -> bool {
+	if cs.band_w <= 0 || cs.band_h <= 0 {
+		return false
+	}
+	if len(cs.buf_a) == cs.band_h * cs.band_w {
+		return true
+	}
+	total, ok := intrinsics.overflow_mul(cs.band_h, cs.band_w)
+	if ok || total <= 0 {
+		return false
+	}
+	cs.buf_a = make([]Clip_Span, total, cs.allocator)
+	cs.buf_b = make([]Clip_Span, total, cs.allocator)
+	cs.row_lens = make([]i32, cs.band_h, cs.allocator)
+	cs.scratch_new = make([]Clip_Span, cs.band_w, cs.allocator)
+	cs.scratch_row = make([]Clip_Span, cs.band_w, cs.allocator)
+	cs.scratch_masks = make([]u64, cs.band_w, cs.allocator)
+	return true
+}
+
+@(private)
+band_clip_active_row :: proc(cs: ^Band_Clip_State, row: int) -> []Clip_Span {
+	if row < 0 || row >= cs.band_h {
+		return nil
+	}
+	n := int(cs.row_lens[row])
+	start := row * cs.band_w
+	buf := cs.buf_a if cs.active_buf == 0 else cs.buf_b
+	return buf[start : start + n]
+}
+
+@(private)
+band_clip_inactive_row_storage :: proc(cs: ^Band_Clip_State, row: int) -> []Clip_Span {
+	start := row * cs.band_w
+	buf := cs.buf_b if cs.active_buf == 0 else cs.buf_a
+	return buf[start : start + cs.band_w]
+}
+
+band_clip_row_spans :: proc(cs: ^Band_Clip_State, row: int) -> []Clip_Span {
+	if cs == nil || cs.kind == .Empty || row < 0 || row >= cs.band_h {
+		return nil
+	}
+	if cs.kind == .Unclipped {
+		return nil
+	}
+	return band_clip_active_row(cs, row)
+}
+
+clip_span_append_coalesced :: proc "contextless" (out: []Clip_Span, count: ^int, s: Clip_Span) {
+	if s.x1 <= s.x0 || s.mask == 0 || count^ >= len(out) {
+		return
+	}
+	if count^ > 0 {
+		prev := &out[count^ - 1]
+		if prev.x1 == s.x0 && prev.mask == s.mask {
+			prev.x1 = s.x1
+			return
+		}
+	}
+	out[count^] = s
+	count^ += 1
+}
+
+// clip_intersect_row_spans intersects sorted RLE spans a and b into out in O(len(a)+len(b)),
+// coalescing adjacent identical masks so output length never exceeds row width.
+clip_intersect_row_spans :: proc "contextless" (a, b, out: []Clip_Span) -> int {
+	if len(a) == 0 || len(b) == 0 || len(out) == 0 {
+		return 0
+	}
+	ia := 0
+	ib := 0
+	cnt := 0
+
+	for ia < len(a) && ib < len(b) {
+		sa := a[ia]
+		sb := b[ib]
+		ox0 := max(sa.x0, sb.x0)
+		ox1 := min(sa.x1, sb.x1)
+		if ox0 < ox1 {
+			m := sa.mask & sb.mask
+			if m != 0 {
+				clip_span_append_coalesced(out, &cnt, Clip_Span{ox0, ox1, m})
+			}
+		}
+		if sa.x1 <= sb.x1 {
+			ia += 1
+		}
+		if sb.x1 <= sa.x1 {
+			ib += 1
+		}
+	}
+	return cnt
+}
+
+// band_clip_save pushes a lazy clip state checkpoint (q).
+// If no W/W* clip occurs before matching Q, zero span data is copied.
+band_clip_save :: proc(cs: ^Band_Clip_State) {
+	if cs == nil {
+		return
+	}
+	append(&cs.save_stack, Clip_Snapshot{
+		generation = cs.generation,
+		kind       = cs.kind,
+		has_data   = false,
+	})
+}
+
+@(private)
+band_clip_materialize_top_snapshot :: proc(cs: ^Band_Clip_State) {
+	if len(cs.save_stack) == 0 {
+		return
+	}
+	top := &cs.save_stack[len(cs.save_stack) - 1]
+	if top.has_data || top.generation != cs.generation || top.kind != .Masked {
+		return
+	}
+	top.has_data = true
+	top.data_offset = len(cs.snapshot_spans)
+	top.lens_offset = len(cs.snapshot_lens)
+	total := 0
+	for r in 0..<cs.band_h {
+		rl := cs.row_lens[r]
+		append(&cs.snapshot_lens, rl)
+		row_slice := band_clip_active_row(cs, r)
+		for s in row_slice {
+			append(&cs.snapshot_spans, s)
+			total += 1
+		}
+	}
+	top.data_count = total
+}
+
+// band_clip_restore pops the clip state checkpoint (Q).
+band_clip_restore :: proc(cs: ^Band_Clip_State) -> bool {
+	if cs == nil || len(cs.save_stack) == 0 {
+		return false
+	}
+	snap := pop(&cs.save_stack)
+	if snap.generation == cs.generation && !snap.has_data {
+		return true
+	}
+	cs.kind = snap.kind
+	if snap.kind == .Masked && snap.has_data {
+		if !band_clip_ensure_buffers(cs) {
+			return false
+		}
+		buf := cs.buf_a if cs.active_buf == 0 else cs.buf_b
+		src_idx := snap.data_offset
+		for r in 0..<cs.band_h {
+			rl := cs.snapshot_lens[snap.lens_offset + r]
+			cs.row_lens[r] = rl
+			dst := r * cs.band_w
+			for j in 0..<int(rl) {
+				buf[dst + j] = cs.snapshot_spans[src_idx + j]
+			}
+			src_idx += int(rl)
+		}
+		resize(&cs.snapshot_spans, snap.data_offset)
+		resize(&cs.snapshot_lens, snap.lens_offset)
+	}
+	cs.generation = snap.generation
+	return true
+}
+
+@(private)
+band_clip_init_full_row :: proc(cs: ^Band_Clip_State) {
+	for r in 0..<cs.band_h {
+		start := r * cs.band_w
+		buf := cs.buf_a if cs.active_buf == 0 else cs.buf_b
+		buf[start] = Clip_Span{0, i32(cs.band_w), CLIP_MASK_FULL}
+		cs.row_lens[r] = 1
+	}
+}
+
+@(private)
+subrow_x_mask :: #force_inline proc "contextless" (px: int, ix0, ix1: f64, subrow: int) -> u64 {
+	fx0 := f64(px)
+	fx1 := fx0 + 1.0
+	cx0 := max(ix0, fx0)
+	cx1 := min(ix1, fx1)
+	if cx1 <= cx0 {
+		return 0
+	}
+	bits: u64 = 0
+	for sx in 0..<8 {
+		sub_cx := fx0 + (f64(sx) + 0.5) * 0.125
+		if sub_cx >= cx0 && sub_cx < cx1 {
+			bits |= u64(1) << u64(subrow * 8 + sx)
+		}
+	}
+	return bits
+}
+
+@(private)
+band_clip_active_bbox :: proc(cs: ^Band_Clip_State) -> (bx0, by0, bx1, by1: f64, non_empty: bool) {
+	if cs.kind == .Empty || cs.band_w <= 0 || cs.band_h <= 0 {
+		return 0, 0, 0, 0, false
+	}
+	if cs.kind == .Unclipped {
+		return 0, 0, f64(cs.band_w), f64(cs.band_h), true
+	}
+	min_x := i32(cs.band_w)
+	max_x := i32(0)
+	min_r := cs.band_h
+	max_r := -1
+	for r in 0..<cs.band_h {
+		row := band_clip_active_row(cs, r)
+		if len(row) == 0 {
+			continue
+		}
+		if r < min_r { min_r = r }
+		if r > max_r { max_r = r }
+		if row[0].x0 < min_x { min_x = row[0].x0 }
+		if row[len(row) - 1].x1 > max_x { max_x = row[len(row) - 1].x1 }
+	}
+	if max_r < min_r || max_x <= min_x {
+		return 0, 0, 0, 0, false
+	}
+	return f64(min_x), f64(min_r), f64(max_x), f64(max_r + 1), true
+}
+
+// band_clip_apply_rect intersects the band clip with a band-relative axis-aligned rectangle.
+band_clip_apply_rect :: proc(cs: ^Band_Clip_State, rx0, ry0, rx1, ry1: f64) {
+	if cs == nil || cs.kind == .Empty || cs.band_w <= 0 || cs.band_h <= 0 {
+		return
+	}
+	x0 := max(rx0, 0.0)
+	y0 := max(ry0, 0.0)
+	x1 := min(rx1, f64(cs.band_w))
+	y1 := min(ry1, f64(cs.band_h))
+
+	if x1 <= x0 || y1 <= y0 {
+		band_clip_materialize_top_snapshot(cs)
+		cs.kind = .Empty
+		cs.generation += 1
+		return
+	}
+
+	// Trivial full-band cover check: no-op!
+	if x0 <= 0.0 && y0 <= 0.0 && x1 >= f64(cs.band_w) && y1 >= f64(cs.band_h) {
+		return
+	}
+
+	if cs.kind == .Masked {
+		bx0, by0, bx1, by1, ok_bb := band_clip_active_bbox(cs)
+		if !ok_bb || x1 <= bx0 || x0 >= bx1 || y1 <= by0 || y0 >= by1 {
+			band_clip_materialize_top_snapshot(cs)
+			cs.kind = .Empty
+			cs.generation += 1
+			return
+		}
+		// Rect completely covers existing masked spans -> O(1) no-op!
+		if x0 <= bx0 && y0 <= by0 && x1 >= bx1 && y1 >= by1 {
+			return
+		}
+	}
+
+	if !band_clip_ensure_buffers(cs) {
+		return
+	}
+	band_clip_materialize_top_snapshot(cs)
+	if cs.kind == .Unclipped {
+		band_clip_init_full_row(cs)
+		cs.kind = .Masked
+	}
+
+	any_nonempty := false
+	px_start := clamp(int(math.floor(x0)), 0, cs.band_w - 1)
+	px_end   := clamp(int(math.ceil(x1)), 0, cs.band_w)
+	if px_end <= px_start {
+		cs.kind = .Empty
+		cs.generation += 1
+		return
+	}
+
+	for row in 0..<cs.band_h {
+		row_y0 := f64(row)
+		row_y1 := row_y0 + 1.0
+		if y1 <= row_y0 || y0 >= row_y1 {
+			cs.row_lens[row] = 0
+			continue
+		}
+
+		subrow_bits: u64 = 0
+		if y0 <= row_y0 && y1 >= row_y1 {
+			subrow_bits = CLIP_MASK_FULL
+		} else {
+			for sr in 0..<8 {
+				yc := row_y0 + (f64(sr) + 0.5) * 0.125
+				if yc >= y0 && yc < y1 {
+					subrow_bits |= u64(0xFF) << u64(sr * 8)
+				}
+			}
+			// If exact subrows missed a thin sliver, still check midpoint coverage?
+			// Standard 8x8 subpixel grid handles >= 1/8 px cleanly.
+		}
+		if subrow_bits == 0 {
+			cs.row_lens[row] = 0
+			continue
+		}
+
+		full_row_mask := subrow_bits
+
+		new_cnt := 0
+		if px_end == px_start + 1 {
+			single_mask: u64 = 0
+			for sx in 0..<8 {
+				xc := f64(px_start) + (f64(sx) + 0.5) * 0.125
+				if xc >= x0 && xc < x1 {
+					single_mask |= u64(0x0101_0101_0101_0101) << u64(sx)
+				}
+			}
+			single_mask &= full_row_mask
+			if single_mask != 0 {
+				clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(px_start), i32(px_start + 1), single_mask})
+			}
+		} else {
+			if x0 > f64(px_start) {
+				left_mask: u64 = 0
+				for sx in 0..<8 {
+					xc := f64(px_start) + (f64(sx) + 0.5) * 0.125
+					if xc >= x0 && xc < x1 {
+						left_mask |= u64(0x0101_0101_0101_0101) << u64(sx)
+					}
+				}
+				left_mask &= full_row_mask
+				if left_mask != 0 {
+					clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(px_start), i32(px_start + 1), left_mask})
+				}
+			}
+
+			mid_start := px_start + 1 if x0 > f64(px_start) else px_start
+			mid_end := px_end - 1 if x1 < f64(px_end) else px_end
+			if mid_end > mid_start {
+				clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(mid_start), i32(mid_end), full_row_mask})
+			}
+
+			if x1 < f64(px_end) && px_end - 1 >= mid_end {
+				right_px := px_end - 1
+				right_mask: u64 = 0
+				for sx in 0..<8 {
+					xc := f64(right_px) + (f64(sx) + 0.5) * 0.125
+					if xc >= x0 && xc < x1 {
+						right_mask |= u64(0x0101_0101_0101_0101) << u64(sx)
+					}
+				}
+				right_mask &= full_row_mask
+				if right_mask != 0 {
+					clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(right_px), i32(right_px + 1), right_mask})
+				}
+			}
+		}
+
+		cur_row := band_clip_active_row(cs, row)
+		dst_row := band_clip_inactive_row_storage(cs, row)
+		out_len := clip_intersect_row_spans(cur_row, cs.scratch_new[:new_cnt], dst_row)
+		cs.row_lens[row] = i32(out_len)
+		if out_len > 0 {
+			any_nonempty = true
+		}
+	}
+
+	cs.active_buf ~= 1
+	if !any_nonempty {
+		cs.kind = .Empty
+	}
+	cs.generation += 1
+}
+
+// band_clip_apply_edges intersects the band clip with a path's band-relative edges
+// using exact 8-subrow horizontal span rasterization for Non-Zero (W) or Even-Odd (W*).
+band_clip_apply_edges :: proc(
+	cs: ^Band_Clip_State,
+	edges: []Band_Edge,
+	rule: Fill_Rule,
+) {
+	if cs == nil || cs.kind == .Empty || cs.band_w <= 0 || cs.band_h <= 0 {
+		return
+	}
+	if len(edges) == 0 {
+		band_clip_materialize_top_snapshot(cs)
+		cs.kind = .Empty
+		cs.generation += 1
+		return
+	}
+	if !band_clip_ensure_buffers(cs) {
+		return
+	}
+
+	bw_f := f64(cs.band_w)
+	bh_f := f64(cs.band_h)
+	emin_x := min(edges[0].x0, edges[0].x1)
+	emin_y := edges[0].y0
+	emax_y := edges[0].y1
+	for e in edges {
+		ex := min(e.x0, e.x1)
+		if ex < emin_x { emin_x = ex }
+		if e.y0 < emin_y { emin_y = e.y0 }
+		if e.y1 > emax_y { emax_y = e.y1 }
+	}
+	// Note: never check emax_x <= 0.0 because flatten_path_to_band_edges drops right edges >= band_w
+	// while keeping left edges <= 0.0 so scanlines fill across [0, band_w) via w_left.
+	if emin_x >= bw_f || emax_y <= 0.0 || emin_y >= bh_f {
+		band_clip_materialize_top_snapshot(cs)
+		cs.kind = .Empty
+		cs.generation += 1
+		return
+	}
+	if cs.kind == .Masked {
+		_, by0, bx1, by1, ok_bb := band_clip_active_bbox(cs)
+		if !ok_bb || emin_x >= bx1 || emax_y <= by0 || emin_y >= by1 {
+			band_clip_materialize_top_snapshot(cs)
+			cs.kind = .Empty
+			cs.generation += 1
+			return
+		}
+	}
+
+	band_clip_materialize_top_snapshot(cs)
+	if cs.kind == .Unclipped {
+		band_clip_init_full_row(cs)
+		cs.kind = .Masked
+	}
+
+	any_nonempty := false
+	row_edges := make([dynamic]Band_Edge, 0, min(len(edges), 128), context.temp_allocator)
+	defer delete(row_edges)
+
+	for row in 0..<cs.band_h {
+		cur_row := band_clip_active_row(cs, row)
+		row_y0 := f64(row)
+		row_y1 := row_y0 + 1.0
+		if len(cur_row) == 0 || emax_y <= row_y0 || emin_y >= row_y1 {
+			cs.row_lens[row] = 0
+			continue
+		}
+
+		clear(&row_edges)
+		for e in edges {
+			if e.y0 < row_y1 && e.y1 > row_y0 {
+				append(&row_edges, e)
+			}
+		}
+		if len(row_edges) == 0 {
+			cs.row_lens[row] = 0
+			continue
+		}
+
+		px_lo := clamp(int(cur_row[0].x0), 0, cs.band_w)
+		px_hi := clamp(int(cur_row[len(cur_row) - 1].x1), 0, cs.band_w)
+		if px_hi <= px_lo {
+			cs.row_lens[row] = 0
+			continue
+		}
+
+		mem.zero_slice(cs.scratch_masks[px_lo:px_hi])
+
+		for sr in 0..<8 {
+			yc := row_y0 + (f64(sr) + 0.5) * 0.125
+			clear(&cs.scratch_crossings)
+			w_left := 0
+
+			for e in row_edges {
+				if e.y0 <= yc && yc < e.y1 {
+					t := (yc - e.y0) / (e.y1 - e.y0)
+					xc := e.x0 + t * (e.x1 - e.x0)
+					if xc <= 0.0 {
+						w_left += int(e.dir)
+					} else if xc < bw_f {
+						append(&cs.scratch_crossings, Clip_Crossing{xc, e.dir})
+					}
+				}
+			}
+
+			if len(cs.scratch_crossings) > 1 {
+				slice.sort_by(cs.scratch_crossings[:], proc(a, b: Clip_Crossing) -> bool {
+					return a.x < b.x
+				})
+			}
+
+			w := w_left
+			prev_x := 0.0
+			row_byte := u64(0xFF) << u64(sr * 8)
+
+			emit_interval :: proc "contextless" (masks: []u64, x0, x1: f64, sr: int, row_byte: u64, lo, hi: int) {
+				if x1 <= x0 {
+					return
+				}
+				p0 := max(int(math.floor(x0)), lo)
+				p1 := min(int(math.ceil(x1)), hi)
+				if p1 <= p0 {
+					return
+				}
+				if x0 > f64(p0) {
+					masks[p0] |= subrow_x_mask(p0, x0, x1, sr)
+					p0 += 1
+				}
+				if p1 > p0 && x1 < f64(p1) {
+					masks[p1 - 1] |= subrow_x_mask(p1 - 1, x0, x1, sr)
+					p1 -= 1
+				}
+				for px in p0..<p1 {
+					masks[px] |= row_byte
+				}
+			}
+
+			for c in cs.scratch_crossings {
+				filled := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
+				if filled && c.x > prev_x {
+					emit_interval(cs.scratch_masks, prev_x, c.x, sr, row_byte, px_lo, px_hi)
+				}
+				w += int(c.dir)
+				prev_x = c.x
+			}
+			filled_tail := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
+			if filled_tail && bw_f > prev_x {
+				emit_interval(cs.scratch_masks, prev_x, bw_f, sr, row_byte, px_lo, px_hi)
+			}
+		}
+
+		// Compress pixel masks into RLE Clip_Spans (scanning only [px_lo..px_hi])
+		new_cnt := 0
+		px := px_lo
+		for px < px_hi {
+			m := cs.scratch_masks[px]
+			if m == 0 {
+				px += 1
+				continue
+			}
+			start_px := px
+			px += 1
+			for px < px_hi && cs.scratch_masks[px] == m {
+				px += 1
+			}
+			clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(start_px), i32(px), m})
+		}
+
+		dst_row := band_clip_inactive_row_storage(cs, row)
+		out_len := clip_intersect_row_spans(cur_row, cs.scratch_new[:new_cnt], dst_row)
+		cs.row_lens[row] = i32(out_len)
+		if out_len > 0 {
+			any_nonempty = true
+		}
+	}
+
+	cs.active_buf ~= 1
+	if !any_nonempty {
+		cs.kind = .Empty
+	}
+	cs.generation += 1
+}
+
+clip_mask_coverage :: #force_inline proc "contextless" (mask: u64) -> f32 {
+	if mask == CLIP_MASK_FULL {
+		return 1.0
+	}
+	if mask == 0 {
+		return 0.0
+	}
+	return f32(intrinsics.count_ones(mask)) * (1.0 / 64.0)
+}
+
+// band_clip_row_coverage returns clip coverage in [0, 1] at (x, row).
+band_clip_row_coverage :: proc(cs: ^Band_Clip_State, row, x: int) -> f32 {
+	if cs == nil || cs.kind == .Empty || row < 0 || row >= cs.band_h || x < 0 || x >= cs.band_w {
+		return 0.0
+	}
+	if cs.kind == .Unclipped {
+		return 1.0
+	}
+	spans := band_clip_active_row(cs, row)
+	ix := i32(x)
+	for sp in spans {
+		if ix < sp.x0 {
+			return 0.0
+		}
+		if ix < sp.x1 {
+			return clip_mask_coverage(sp.mask)
+		}
+	}
+	return 0.0
+}
+
+// band_clip_mask_row multiplies coverage[0..<band_w] in-place by row's clip spans.
+band_clip_mask_row :: proc(cs: ^Band_Clip_State, row: int, cov: []f32) {
+	if cs == nil || len(cov) < cs.band_w {
+		return
+	}
+	if cs.kind == .Unclipped {
+		return
+	}
+	if cs.kind == .Empty || row < 0 || row >= cs.band_h {
+		mem.zero_slice(cov[:cs.band_w])
+		return
+	}
+	spans := band_clip_active_row(cs, row)
+	cur_x := 0
+	for sp in spans {
+		s0 := clamp(int(sp.x0), 0, cs.band_w)
+		s1 := clamp(int(sp.x1), 0, cs.band_w)
+		for x in cur_x..<s0 {
+			cov[x] = 0.0
+		}
+		if sp.mask != CLIP_MASK_FULL {
+			c := clip_mask_coverage(sp.mask)
+			for x in s0..<s1 {
+				cov[x] *= c
+			}
+		}
+		cur_x = s1
+	}
+	for x in cur_x..<cs.band_w {
+		cov[x] = 0.0
+	}
+}
