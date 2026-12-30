@@ -11,7 +11,8 @@ import raster "../raster"
 MAX_FUNCTION_DEPTH     :: 256
 MAX_FUNCTION_SAMPLES   :: 16_777_216
 MAX_FUNCTION_OUTPUTS   :: 256
-MAX_FUNCTION_DAG_NODES :: 4096
+MAX_STITCH_FUNCTIONS   :: 16_384
+MAX_FUNCTION_DAG_NODES :: 16_384
 
 Pdf_Function_Kind :: enum u8 {
 	Sampled     = 0,
@@ -529,10 +530,6 @@ parse_pdf_function_impl :: proc(
 	if depth >= MAX_FUNCTION_DEPTH {
 		return nil, .Cycle_Or_Too_Deep
 	}
-	if node_count^ >= MAX_FUNCTION_DAG_NODES {
-		return nil, .Budget_Exceeded
-	}
-	node_count^ += 1
 
 	cur_obj := obj
 	owner_ref := pdf.Obj_Ref{}
@@ -554,6 +551,10 @@ parse_pdf_function_impl :: proc(
 				return cached, .None
 			}
 		}
+		if node_count^ >= MAX_FUNCTION_DAG_NODES {
+			return nil, .Budget_Exceeded
+		}
+		node_count^ += 1
 		if n_active >= MAX_FUNCTION_DEPTH {
 			return nil, .Cycle_Or_Too_Deep
 		}
@@ -566,6 +567,11 @@ parse_pdf_function_impl :: proc(
 		}
 		cur_obj = ro
 		need_free_cur = true
+	} else {
+		if node_count^ >= MAX_FUNCTION_DAG_NODES {
+			return nil, .Budget_Exceeded
+		}
+		node_count^ += 1
 	}
 	defer if need_free_cur {
 		pdf.free_object(&cur_obj, context.temp_allocator)
@@ -833,7 +839,7 @@ parse_pdf_function_impl :: proc(
 			pdf.free_object(&f_obj, context.temp_allocator)
 		}
 		f_arr, is_arr := f_obj.(pdf.Array)
-		if !is_arr || len(f_arr.items) == 0 || len(f_arr.items) > MAX_FUNCTION_OUTPUTS {
+		if !is_arr || len(f_arr.items) == 0 || len(f_arr.items) > MAX_STITCH_FUNCTIONS {
 			return nil, .Invalid_Function
 		}
 
@@ -1077,20 +1083,20 @@ eval_pdf_function_with_scratch :: proc(
 	case .Stitching:
 		d0, d1 := fn.domain[0], fn.domain[1]
 		x := clamp(gfx.sanitize_f64(inputs[0], d0), d0, d1)
-		k := 0
-		seg_lo := d0
-		seg_hi := d1
-		for idx in 0..<len(fn.bounds) {
-			if x < fn.bounds[idx] {
-				seg_hi = fn.bounds[idx]
-				break
+		nb := len(fn.bounds)
+		lo := 0
+		hi := nb
+		for lo < hi {
+			mid := lo + (hi - lo) / 2
+			if x < fn.bounds[mid] {
+				hi = mid
+			} else {
+				lo = mid + 1
 			}
-			k = idx + 1
-			seg_lo = fn.bounds[idx]
 		}
-		if k == len(fn.bounds) {
-			seg_hi = d1
-		}
+		k := lo
+		seg_lo := fn.bounds[k - 1] if k > 0 else d0
+		seg_hi := fn.bounds[k] if k < nb else d1
 		e0 := fn.stitch_encode[2 * k]
 		e1 := fn.stitch_encode[2 * k + 1]
 		u := e0 + ((x - seg_lo) / (seg_hi - seg_lo)) * (e1 - e0) if seg_hi > seg_lo else e0

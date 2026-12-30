@@ -556,6 +556,27 @@ _text_select_font :: proc(eng: ^Engine_Context, name: string) {
 	eng.last_tf_font = rf
 }
 
+// Applies an ExtGState /Font [font_obj size] entry directly to the active state.
+@(private)
+text_select_font_object :: proc(eng: ^Engine_Context, font_obj: pdf.Object, font_size: f64) {
+	if eng == nil || eng.font_cache == nil {
+		return
+	}
+	gs := gfx.gstate_current(&eng.gstate_stack)
+	gs.text.font_size = font_size
+	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+	owner := pdf.Obj_Ref{}
+	if r, is_r := font_obj.(pdf.Obj_Ref); is_r {
+		owner = r
+	}
+	rf, ferr := font.font_cache_get_or_resolve(eng.font_cache, eng.doc, font_obj, owner, eng.fallbacks)
+	if ferr != .None {
+		ef.cur_font = nil
+		return
+	}
+	ef.cur_font = rf
+}
+
 @(private="file")
 _text_show_array :: proc(eng: ^Engine_Context, arr: pdf.Array) {
 	gs := gfx.gstate_current(&eng.gstate_stack)
@@ -676,31 +697,29 @@ _text_show_bytes :: proc(eng: ^Engine_Context, raw: []u8) {
 			sem_bbox = gfx.rect_union(sem_bbox, gbox_dev)
 		}
 
-		// Render glyph
-		if mode != .Invisible || has_clip {
-			if rf.subtype == .Type3 {
-				if mode != .Invisible && eng.oc_hidden_depth == 0 {
-					_exec_type3_glyph(eng, rf, code.bytes[0], t_glyph_to_user)
-				}
-			} else if len(eng.cmds) < MAX_RENDER_CMDS {
-				ppem := abs(t_fs) * gfx.matrix_max_scale(gs.ctm)
-				glyph_path, ok_gp := _get_or_extract_glyph_path(eng, rf, code, ppem)
-				if ok_gp && glyph_path.has_outline {
-					if eng.oc_hidden_depth == 0 {
-						if has_fill && !has_stroke {
-							_emit_glyph_fill(eng, glyph_path.path, t_rm, gs, ef)
-						} else if has_stroke {
-							user_path := _transform_path_to_arena(eng.arena_alloc, glyph_path.path, t_glyph_to_user)
-							if has_fill {
-								_emit_glyph_fill(eng, user_path, gs.ctm, gs, ef)
-							}
-							_emit_glyph_stroke(eng, user_path, gs.ctm, gs)
+		// Render glyph (ISO 32000-1 §9.3.6: Tr does not affect Type 3 fonts)
+		if rf.subtype == .Type3 {
+			if eng.oc_hidden_depth == 0 {
+				_exec_type3_glyph(eng, rf, code.bytes[0], t_glyph_to_user)
+			}
+		} else if (mode != .Invisible || has_clip) && len(eng.cmds) < MAX_RENDER_CMDS {
+			ppem := abs(t_fs) * gfx.matrix_max_scale(gs.ctm)
+			glyph_path, ok_gp := _get_or_extract_glyph_path(eng, rf, code, ppem)
+			if ok_gp && glyph_path.has_outline {
+				if eng.oc_hidden_depth == 0 {
+					if has_fill && !has_stroke {
+						_emit_glyph_fill(eng, glyph_path.path, t_rm, gs, ef)
+					} else if has_stroke {
+						user_path := _transform_path_to_arena(eng.arena_alloc, glyph_path.path, t_glyph_to_user)
+						if has_fill {
+							_emit_glyph_fill(eng, user_path, gs.ctm, gs, ef)
 						}
+						_emit_glyph_stroke(eng, user_path, gs.ctm, gs)
 					}
-					if has_clip {
-						_append_path_transformed(&ts.clip_pb, glyph_path.path, t_rm)
-						ts.has_clip_pb = true
-					}
+				}
+				if has_clip {
+					_append_path_transformed(&ts.clip_pb, glyph_path.path, t_rm)
+					ts.has_clip_pb = true
 				}
 			}
 		}

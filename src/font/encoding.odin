@@ -465,30 +465,22 @@ cmap_parse :: proc(
 	max_tokens: u64 = DEFAULT_CMAP_MAX_TOKENS,
 	allocator := context.allocator,
 ) -> Font_Error {
-	cm^ = {}
-	cm.codespaces = make([dynamic]Code_Space_Range, allocator)
-	cm.cid_ranges = make([dynamic]CID_Range, allocator)
-	cm.bf_ranges = make([dynamic]BF_Range, allocator)
-	cm.bf_array_pool = make([dynamic][]u16, allocator)
-	for k in 0..<len(cm.cs_by_len) {
-		cm.cs_by_len[k].items = make([dynamic]Code_Space_Range, allocator)
-		cm.cs_by_len[k].max_hi = make([dynamic]u64, allocator)
-	}
-	for k in 0..<len(cm.cid_by_len) {
-		cm.cid_by_len[k].items = make([dynamic]CID_Range, allocator)
-		cm.cid_by_len[k].max_hi = make([dynamic]u64, allocator)
-		cm.cid_by_len[k].max_seq = make([dynamic]u32, allocator)
-	}
-	for k in 0..<len(cm.bf_by_len) {
-		cm.bf_by_len[k].items = make([dynamic]BF_Range, allocator)
-		cm.bf_by_len[k].max_hi = make([dynamic]u64, allocator)
-		cm.bf_by_len[k].max_seq = make([dynamic]u32, allocator)
-	}
-	if err := common.bounded_arena_init(&cm.bf_utf16_arena, 4 * 1024 * 1024, single_thread = true); err != nil {
+	_cmap_init_empty(cm, "", .Horizontal, is_identity = false, arena_cap = 4 * 1024 * 1024, allocator = allocator) or_return
+	err := _cmap_parse_into(cm, data, max_tokens, resolve_usecmap = true, build_indices = true)
+	if err != .None {
 		cmap_destroy(cm)
-		return .Out_Of_Budget
 	}
+	return err
+}
 
+@(private="package")
+_cmap_parse_into :: proc(
+	cm: ^CMap_Table,
+	data: []byte,
+	max_tokens: u64 = DEFAULT_CMAP_MAX_TOKENS,
+	resolve_usecmap := true,
+	build_indices := true,
+) -> Font_Error {
 	br: common.Budget_Reader
 	common.budget_reader_init_slice(&br, data, max_output_bytes = u64(len(data)) + 1, max_tokens = max_tokens)
 
@@ -506,7 +498,6 @@ cmap_parse :: proc(
 	for {
 		tok, terr := _cmap_next_token(&lex)
 		if terr != .None {
-			cmap_destroy(cm)
 			return terr
 		}
 		if tok.kind == .EOF {
@@ -517,7 +508,6 @@ cmap_parse :: proc(
 		case .LBrace:
 			brace_depth += 1
 			if brace_depth > MAX_CMAP_BRACKET_DEPTH {
-				cmap_destroy(cm)
 				return .Stack_Overflow
 			}
 			continue
@@ -529,7 +519,6 @@ cmap_parse :: proc(
 		case .LBracket:
 			bracket_depth += 1
 			if bracket_depth > MAX_CMAP_BRACKET_DEPTH {
-				cmap_destroy(cm)
 				return .Stack_Overflow
 			}
 			continue
@@ -541,7 +530,6 @@ cmap_parse :: proc(
 		case .DictBegin:
 			dict_depth += 1
 			if dict_depth > MAX_CMAP_BRACKET_DEPTH {
-				cmap_destroy(cm)
 				return .Stack_Overflow
 			}
 			continue
@@ -557,44 +545,40 @@ cmap_parse :: proc(
 
 		if tok.kind == .Word {
 			switch tok.text {
+			case "usecmap":
+				if resolve_usecmap && prev_count >= 1 && prev_tokens[prev_count - 1].kind == .Name {
+					base_name := prev_tokens[prev_count - 1].text
+					if cjk_cmap_is_predefined(base_name) {
+						if _, perr := _cjk_cmap_populate(cm, base_name, init_empty = false, build_indices = false); perr != .None {
+							return perr
+						}
+					}
+				}
+				prev_count = 0
+				continue
 			case "begincodespacerange":
 				count := _last_u64(prev_tokens[:prev_count], 0)
-				if err := _parse_codespace_ranges(cm, &lex, count); err != .None {
-					cmap_destroy(cm)
-					return err
-				}
+				_parse_codespace_ranges(cm, &lex, count) or_return
 				prev_count = 0
 				continue
 			case "begincidchar":
 				count := _last_u64(prev_tokens[:prev_count], 0)
-				if err := _parse_cid_chars(cm, &lex, count); err != .None {
-					cmap_destroy(cm)
-					return err
-				}
+				_parse_cid_chars(cm, &lex, count) or_return
 				prev_count = 0
 				continue
 			case "begincidrange":
 				count := _last_u64(prev_tokens[:prev_count], 0)
-				if err := _parse_cid_ranges(cm, &lex, count); err != .None {
-					cmap_destroy(cm)
-					return err
-				}
+				_parse_cid_ranges(cm, &lex, count) or_return
 				prev_count = 0
 				continue
 			case "beginbfchar":
 				count := _last_u64(prev_tokens[:prev_count], 0)
-				if err := _parse_bf_chars(cm, &lex, count); err != .None {
-					cmap_destroy(cm)
-					return err
-				}
+				_parse_bf_chars(cm, &lex, count) or_return
 				prev_count = 0
 				continue
 			case "beginbfrange":
 				count := _last_u64(prev_tokens[:prev_count], 0)
-				if err := _parse_bf_ranges(cm, &lex, count); err != .None {
-					cmap_destroy(cm)
-					return err
-				}
+				_parse_bf_ranges(cm, &lex, count) or_return
 				prev_count = 0
 				continue
 			case "def":
@@ -608,7 +592,9 @@ cmap_parse :: proc(
 				prev_count = 0
 				continue
 			case "endcmap":
-				_cmap_build_indices(cm)
+				if build_indices {
+					_cmap_build_indices(cm)
+				}
 				return .None
 			}
 		}
@@ -624,7 +610,9 @@ cmap_parse :: proc(
 		}
 	}
 
-	_cmap_build_indices(cm)
+	if build_indices {
+		_cmap_build_indices(cm)
+	}
 	return .None
 }
 

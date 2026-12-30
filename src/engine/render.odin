@@ -204,6 +204,11 @@ exec_page_annotations :: proc(eng: ^Engine_Context, page: ^pdf.Page_Info) {
 				continue
 			}
 		}
+		if oc_obj, has_oc := pdf.dict_get(a_dict, "OC"); has_oc {
+			if !eval_oc_dict_visible(eng, oc_obj) {
+				continue
+			}
+		}
 		rect, has_rect := read_rect_f64(eng, a_dict, "Rect")
 		if !has_rect || gfx.rect_is_empty(rect) {
 			continue
@@ -262,6 +267,11 @@ exec_page_annotations :: proc(eng: ^Engine_Context, page: ^pdf.Page_Info) {
 
 		if !got_form {
 			continue
+		}
+		if form_oc, has_foc := pdf.dict_get(form_stm.dict, "OC"); has_foc {
+			if !eval_oc_dict_visible(eng, form_oc) {
+				continue
+			}
 		}
 
 		push_graphics_state(eng)

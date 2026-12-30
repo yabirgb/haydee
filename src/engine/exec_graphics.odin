@@ -12,7 +12,7 @@ import pdf "../pdf"
 import raster "../raster"
 
 MAX_OPERAND_STACK       :: 4096
-MAX_XOBJECT_DEPTH       :: 64
+MAX_XOBJECT_DEPTH       :: 1024
 MAX_CS_RESOLVE_DEPTH    :: 16
 MAX_VE_DEPTH            :: 128
 MAX_OC_PROPERTIES       :: 65536
@@ -23,8 +23,8 @@ MAX_SAMPLED_IMG_DIM     :: 4096
 MAX_GIANT_ROW_BYTES     :: 32 * 1024 * 1024
 MAX_FORM_CACHE_BYTES    :: 8 * 1024 * 1024
 MAX_XOBJECT_INVOCATIONS :: 2_000_000
-MAX_EXECUTED_FORM_CALLS :: 32_768
-MAX_RENDER_CMDS         :: 500_000
+MAX_EXECUTED_FORM_CALLS :: 512_000
+MAX_RENDER_CMDS         :: 2_000_000
 
 Engine_Error :: enum u8 {
 	None = 0,
@@ -86,6 +86,9 @@ Cached_ExtGState :: struct {
 	has_smask:      bool,
 	smask_none:     bool,
 	smask_obj:      pdf.Object,
+	has_font:       bool,
+	font_obj:       pdf.Object,
+	font_size:      f64,
 }
 
 Image_Sampler_Ctx :: struct {
@@ -830,8 +833,35 @@ resolve_to_arena :: proc(eng: ^Engine_Context, obj: pdf.Object) -> (res: pdf.Obj
 
 // ---------- Color Space Resolution ----------
 
+// Resolves DeviceGray/DeviceRGB/DeviceCMYK honoring /DefaultGray, /DefaultRGB, /DefaultCMYK
+// when allow_default is true (ISO 32000-1 §8.6.5.6).
 @(private)
-resolve_color_space :: proc(eng: ^Engine_Context, obj: pdf.Object, depth := 0) -> (cs: ^gfx.Color_Space, is_pattern: bool, pat_base_cs: ^gfx.Color_Space) {
+resolve_device_cs :: proc(
+	eng: ^Engine_Context,
+	default_name: string,
+	fallback: ^gfx.Color_Space,
+	allow_default: bool,
+	depth: int,
+) -> (cs: ^gfx.Color_Space, is_pattern: bool, pat_base_cs: ^gfx.Color_Space) {
+	if allow_default && depth + 1 < MAX_CS_RESOLVE_DEPTH {
+		if def_obj, _, found := lookup_resource(eng, "ColorSpace", default_name); found {
+			dcs, is_p, pat_base := resolve_color_space(eng, def_obj, depth + 1, allow_default = false, is_inline = false)
+			if !is_p && dcs != nil {
+				return dcs, false, pat_base
+			}
+		}
+	}
+	return fallback, false, nil
+}
+
+@(private)
+resolve_color_space :: proc(
+	eng: ^Engine_Context,
+	obj: pdf.Object,
+	depth := 0,
+	allow_default := true,
+	is_inline := false,
+) -> (cs: ^gfx.Color_Space, is_pattern: bool, pat_base_cs: ^gfx.Color_Space) {
 	if depth >= MAX_CS_RESOLVE_DEPTH || obj == nil {
 		return &gfx.DEVICE_GRAY_CS, false, nil
 	}
@@ -847,17 +877,29 @@ resolve_color_space :: proc(eng: ^Engine_Context, obj: pdf.Object, depth := 0) -
 
 	switch v in cur_obj {
 	case pdf.Name:
-		switch string(v) {
-		case "DeviceGray", "G":  return &gfx.DEVICE_GRAY_CS, false, nil
-		case "DeviceRGB", "RGB": return &gfx.DEVICE_RGB_CS, false, nil
-		case "DeviceCMYK", "CMYK": return &gfx.DEVICE_CMYK_CS, false, nil
-		case "Pattern":          return nil, true, nil
-		case:
-			if r_obj, _, found := lookup_resource(eng, "ColorSpace", string(v)); found {
-				return resolve_color_space(eng, r_obj, depth + 1)
+		nm := string(v)
+		switch nm {
+		case "DeviceGray":  return resolve_device_cs(eng, "DefaultGray", &gfx.DEVICE_GRAY_CS, allow_default, depth)
+		case "DeviceRGB":   return resolve_device_cs(eng, "DefaultRGB", &gfx.DEVICE_RGB_CS, allow_default, depth)
+		case "DeviceCMYK":  return resolve_device_cs(eng, "DefaultCMYK", &gfx.DEVICE_CMYK_CS, allow_default, depth)
+		case "Pattern":     return nil, true, nil
+		case "G":
+			if is_inline {
+				return resolve_device_cs(eng, "DefaultGray", &gfx.DEVICE_GRAY_CS, allow_default, depth)
 			}
-			return &gfx.DEVICE_GRAY_CS, false, nil
+		case "RGB":
+			if is_inline {
+				return resolve_device_cs(eng, "DefaultRGB", &gfx.DEVICE_RGB_CS, allow_default, depth)
+			}
+		case "CMYK":
+			if is_inline {
+				return resolve_device_cs(eng, "DefaultCMYK", &gfx.DEVICE_CMYK_CS, allow_default, depth)
+			}
 		}
+		if r_obj, _, found := lookup_resource(eng, "ColorSpace", nm); found {
+			return resolve_color_space(eng, r_obj, depth + 1, allow_default, false)
+		}
+		return &gfx.DEVICE_GRAY_CS, false, nil
 
 	case pdf.Array:
 		if len(v.items) == 0 {
@@ -870,12 +912,12 @@ resolve_color_space :: proc(eng: ^Engine_Context, obj: pdf.Object, depth := 0) -
 		cs_name := string(cs_name_str)
 
 		switch cs_name {
-		case "DeviceGray", "G":   return &gfx.DEVICE_GRAY_CS, false, nil
-		case "DeviceRGB", "RGB":  return &gfx.DEVICE_RGB_CS, false, nil
-		case "DeviceCMYK", "CMYK": return &gfx.DEVICE_CMYK_CS, false, nil
+		case "DeviceGray", "G":   return resolve_device_cs(eng, "DefaultGray", &gfx.DEVICE_GRAY_CS, allow_default, depth)
+		case "DeviceRGB", "RGB":  return resolve_device_cs(eng, "DefaultRGB", &gfx.DEVICE_RGB_CS, allow_default, depth)
+		case "DeviceCMYK", "CMYK": return resolve_device_cs(eng, "DefaultCMYK", &gfx.DEVICE_CMYK_CS, allow_default, depth)
 		case "Pattern":
 			if len(v.items) >= 2 {
-				base_cs, _, _ := resolve_color_space(eng, v.items[1], depth + 1)
+				base_cs, _, _ := resolve_color_space(eng, v.items[1], depth + 1, allow_default = false, is_inline = is_inline)
 				return nil, true, base_cs
 			}
 			return nil, true, nil
@@ -959,7 +1001,7 @@ resolve_color_space :: proc(eng: ^Engine_Context, obj: pdf.Object, depth := 0) -
 			}
 			alt_cs: ^gfx.Color_Space = nil
 			if alt_obj, has_alt := pdf.dict_get(stm.dict, "Alternate"); has_alt {
-				alt_cs, _, _ = resolve_color_space(eng, alt_obj, depth + 1)
+				alt_cs, _, _ = resolve_color_space(eng, alt_obj, depth + 1, allow_default = false, is_inline = is_inline)
 			}
 			prof_ptr: ^gfx.ICC_Profile = nil
 			icc_bytes, ok_icc := decode_pdf_stream_via_codec(eng.doc, stm, s_ref, 32 * 1024 * 1024, context.temp_allocator)
@@ -992,7 +1034,7 @@ resolve_color_space :: proc(eng: ^Engine_Context, obj: pdf.Object, depth := 0) -
 			if len(v.items) < 4 {
 				return &gfx.DEVICE_RGB_CS, false, nil
 			}
-			base_cs, is_p, _ := resolve_color_space(eng, v.items[1], depth + 1)
+			base_cs, is_p, _ := resolve_color_space(eng, v.items[1], depth + 1, allow_default = false, is_inline = is_inline)
 			if is_p || base_cs == nil || base_cs.kind == .Indexed {
 				return &gfx.DEVICE_RGB_CS, false, nil
 			}
@@ -1043,7 +1085,7 @@ resolve_color_space :: proc(eng: ^Engine_Context, obj: pdf.Object, depth := 0) -
 			sep_buf := make([]u8, len(sep_name_raw), eng.arena_alloc)
 			copy(sep_buf, sep_name_raw)
 			sep_name := string(sep_buf)
-			alt_cs, _, _ := resolve_color_space(eng, v.items[2], depth + 1)
+			alt_cs, _, _ := resolve_color_space(eng, v.items[2], depth + 1, allow_default = false, is_inline = is_inline)
 			fn, ferr := parse_pdf_function(eng.doc, v.items[3], nil, 0, eng.allocator)
 			if ferr == .None && fn != nil {
 				append(&eng.owned_funcs, fn)
@@ -1083,7 +1125,7 @@ resolve_color_space :: proc(eng: ^Engine_Context, obj: pdf.Object, depth := 0) -
 					names[i] = string(nb)
 				}
 			}
-			alt_cs, _, _ := resolve_color_space(eng, v.items[2], depth + 1)
+			alt_cs, _, _ := resolve_color_space(eng, v.items[2], depth + 1, allow_default = false, is_inline = is_inline)
 			fn, ferr := parse_pdf_function(eng.doc, v.items[3], nil, 0, eng.allocator)
 			if ferr == .None && fn != nil {
 				append(&eng.owned_funcs, fn)
@@ -1599,6 +1641,19 @@ parse_cached_extgstate :: proc(eng: ^Engine_Context, d: pdf.Dict) -> Cached_ExtG
 			c.smask_obj = sm_obj
 		}
 	}
+	if f_obj, has_f := pdf.dict_get(d, "Font"); has_f {
+		if f_res, _, ok_fr := resolve_to_arena(eng, f_obj); ok_fr {
+			if f_arr, is_fa := f_res.(pdf.Array); is_fa && len(f_arr.items) >= 2 {
+				if sz_res, _, ok_sz := resolve_to_arena(eng, f_arr.items[1]); ok_sz {
+					if sz, ok_num := pdf.obj_as_f64(sz_res); ok_num && gfx.is_finite_f64(sz) {
+						c.has_font = true
+						c.font_obj = f_arr.items[0]
+						c.font_size = sz
+					}
+				}
+			}
+		}
+	}
 	return c
 }
 
@@ -1647,6 +1702,7 @@ apply_extgstate :: proc(eng: ^Engine_Context, gs_name: string) {
 	if c.has_tk { gs.text_knockout = c.tk }
 	if c.has_bm { gs.blend_mode = c.bm }
 	if c.has_dash { _ = gfx.gstate_set_dash(gs, c.dash[:c.dash_len], c.dash_phase) }
+	if c.has_font { text_select_font_object(eng, c.font_obj, c.font_size) }
 
 	if c.has_smask {
 		if c.smask_none {
@@ -1730,31 +1786,92 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 // ---------- Form XObjects & Tiling Patterns ----------
 
 @(private)
-exec_form_xobject :: proc(eng: ^Engine_Context, stm: pdf.Stream_Ref, owner: pdf.Obj_Ref, force_no_group := false) {
-	if len(eng.active_xobjects) >= MAX_XOBJECT_DEPTH || len(eng.cmds) >= MAX_RENDER_CMDS {
+Stream_Exec_Frame :: struct {
+	csr:              Content_Stream_Reader,
+	operands:         [dynamic]Content_Token,
+	tok_mark:         virtual.Arena_Temp,
+	bx_depth:         int,
+	is_form:          bool,
+	track_active:     bool,
+	owner:            pdf.Obj_Ref,
+	ref_key:          u64,
+	pushed_res:       bool,
+	has_group:        bool,
+	cmds_before_body: int,
+}
+
+@(private)
+finish_stream_exec_frame :: proc(eng: ^Engine_Context, f: ^Stream_Exec_Frame) {
+	if f == nil {
 		return
 	}
+	virtual.arena_temp_end(f.tok_mark)
+	delete(f.operands)
+	content_stream_reader_destroy(&f.csr)
+	if f.is_form {
+		if f.owner.num != 0 && !f.has_group && eng.oc_hidden_depth == 0 && len(eng.cmds) == f.cmds_before_body {
+			eng.empty_forms[f.ref_key] = true
+		}
+		if f.has_group {
+			append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
+		}
+		if f.pushed_res {
+			pop_resources(eng)
+		}
+		pop(&eng.base_ctm_stack)
+		pop_graphics_state(eng)
+		if f.track_active && f.owner.num != 0 && len(eng.active_xobjects) > 0 {
+			pop(&eng.active_xobjects)
+		}
+	}
+	free(f, eng.allocator)
+}
+
+@(private)
+push_form_xobject_frame :: proc(
+	eng: ^Engine_Context,
+	frames: ^[dynamic]^Stream_Exec_Frame,
+	stm: pdf.Stream_Ref,
+	owner: pdf.Obj_Ref,
+	force_no_group := false,
+	track_active := false,
+) -> bool {
+	if len(eng.active_xobjects) >= MAX_XOBJECT_DEPTH || len(eng.cmds) >= MAX_RENDER_CMDS {
+		return false
+	}
 	ref_key := (u64(owner.num) << 16) | u64(owner.gen)
+	if track_active && owner.num != 0 {
+		for a in eng.active_xobjects {
+			if a.num == owner.num && a.gen == owner.gen {
+				return false
+			}
+		}
+	}
 	if owner.num != 0 && eng.oc_hidden_depth == 0 {
 		if is_empty, ok_emp := eng.empty_forms[ref_key]; ok_emp && is_empty {
-			return
+			return false
 		}
 	}
 	if eng.executed_form_calls >= MAX_EXECUTED_FORM_CALLS {
-		return
+		return false
 	}
 	eng.executed_form_calls += 1
 
-	push_graphics_state(eng)
-	defer pop_graphics_state(eng)
+	f, ferr := new(Stream_Exec_Frame, eng.allocator)
+	if ferr != .None {
+		return false
+	}
 
+	if track_active && owner.num != 0 {
+		append(&eng.active_xobjects, owner)
+	}
+	push_graphics_state(eng)
 	gs := gfx.gstate_current(&eng.gstate_stack)
 	mat := read_matrix_2d(eng, stm.dict, "Matrix", gfx.MATRIX_IDENTITY)
 	_ = gfx.gstate_concat_ctm(gs, mat)
 
 	// Push Form's base CTM for any Pattern inside this Form (ISO 32000-1 §8.7.2)
 	append(&eng.base_ctm_stack, gs.ctm)
-	defer pop(&eng.base_ctm_stack)
 
 	// Inherit parent /Resources if Form omits /Resources
 	pushed_res := false
@@ -1765,9 +1882,6 @@ exec_form_xobject :: proc(eng: ^Engine_Context, stm: pdf.Stream_Ref, owner: pdf.
 				pushed_res = true
 			}
 		}
-	}
-	defer if pushed_res {
-		pop_resources(eng)
 	}
 
 	has_group := false
@@ -1807,32 +1921,63 @@ exec_form_xobject :: proc(eng: ^Engine_Context, stm: pdf.Stream_Ref, owner: pdf.
 	}
 
 	cmds_before_body := len(eng.cmds)
+	csr_ok := false
 	if owner.num != 0 {
 		if cached_bytes, hit := eng.form_stream_cache[ref_key]; hit {
-			exec_content_stream_bytes(eng, cached_bytes)
+			csr_ok = content_stream_reader_init_bytes(&f.csr, eng.doc, cached_bytes, eng.allocator)
 		} else {
 			raw_len, lerr := pdf.resolve_stream_length(eng.doc, stm, owner)
 			if lerr == .None && raw_len > 0 && raw_len <= MAX_FORM_CACHE_BYTES {
 				if dec_bytes, ok_dec := decode_pdf_stream_via_codec(eng.doc, stm, owner, MAX_FORM_CACHE_BYTES, eng.arena_alloc); ok_dec {
 					eng.form_stream_cache[ref_key] = dec_bytes
-					exec_content_stream_bytes(eng, dec_bytes)
+					csr_ok = content_stream_reader_init_bytes(&f.csr, eng.doc, dec_bytes, eng.allocator)
 				} else {
-					exec_content_stream(eng, pdf.Object(owner))
+					csr_ok = content_stream_reader_init(&f.csr, eng.doc, pdf.Object(owner), eng.allocator)
 				}
 			} else {
-				exec_content_stream(eng, pdf.Object(owner))
+				csr_ok = content_stream_reader_init(&f.csr, eng.doc, pdf.Object(owner), eng.allocator)
 			}
 		}
 	} else {
-		exec_content_stream(eng, pdf.Object(stm))
+		csr_ok = content_stream_reader_init(&f.csr, eng.doc, pdf.Object(stm), eng.allocator)
 	}
 
-	if owner.num != 0 && !has_group && eng.oc_hidden_depth == 0 && len(eng.cmds) == cmds_before_body {
-		eng.empty_forms[ref_key] = true
+	if !csr_ok {
+		if has_group {
+			append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
+		}
+		if pushed_res {
+			pop_resources(eng)
+		}
+		pop(&eng.base_ctm_stack)
+		pop_graphics_state(eng)
+		if track_active && owner.num != 0 && len(eng.active_xobjects) > 0 {
+			pop(&eng.active_xobjects)
+		}
+		free(f, eng.allocator)
+		return false
 	}
 
-	if has_group {
-		append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
+	f.operands = make([dynamic]Content_Token, 0, 32, eng.allocator)
+	f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
+	f.is_form = true
+	f.track_active = track_active
+	f.owner = owner
+	f.ref_key = ref_key
+	f.pushed_res = pushed_res
+	f.has_group = has_group
+	f.cmds_before_body = cmds_before_body
+	append(frames, f)
+	return true
+}
+
+@(private)
+exec_form_xobject :: proc(eng: ^Engine_Context, stm: pdf.Stream_Ref, owner: pdf.Obj_Ref, force_no_group := false) {
+	frames := make([dynamic]^Stream_Exec_Frame, 0, 16, eng.allocator)
+	if push_form_xobject_frame(eng, &frames, stm, owner, force_no_group = force_no_group, track_active = false) {
+		exec_stream_frames_loop(eng, &frames)
+	} else {
+		delete(frames)
 	}
 }
 
@@ -1868,22 +2013,45 @@ compile_tiling_pattern :: proc(
 
 	pat_matrix := read_matrix_2d(eng, stm.dict, "Matrix", gfx.MATRIX_IDENTITY)
 
-	// Compile pattern stream commands with isolated command list AND isolated XObject recursion stack (patrones_formularios)
+	// Compile pattern stream commands with isolated command list, path builder, base CTM, and XObject recursion stack.
 	saved_cmds := eng.cmds
 	eng.cmds = make([dynamic]raster.Render_Cmd, 0, 32, eng.arena_alloc)
 	saved_active_xo := eng.active_xobjects
 	eng.active_xobjects = make([dynamic]pdf.Obj_Ref, 0, 16, eng.allocator)
+	saved_pb := eng.path_builder
+	saved_cur_pt := eng.cur_pt
+	saved_sub := eng.subpath_start
+	saved_has_pt := eng.has_cur_pt
+	saved_clip := eng.pending_clip
+	saved_oc_hidden := eng.oc_hidden_depth
 	defer {
 		delete(eng.active_xobjects)
 		eng.active_xobjects = saved_active_xo
+		eng.path_builder = saved_pb
+		eng.cur_pt = saved_cur_pt
+		eng.subpath_start = saved_sub
+		eng.has_cur_pt = saved_has_pt
+		eng.pending_clip = saved_clip
+		eng.oc_hidden_depth = saved_oc_hidden
 	}
+
+	raster.path_builder_init(&eng.path_builder, eng.arena_alloc)
+	eng.cur_pt = {}
+	eng.subpath_start = {}
+	eng.has_cur_pt = false
+	eng.pending_clip = .None
+	eng.oc_hidden_depth = 0
 
 	if owner.num != 0 {
 		append(&eng.active_patterns, owner)
 	}
 	push_graphics_state(eng)
 	gs := gfx.gstate_current(&eng.gstate_stack)
-	gs.ctm = gfx.MATRIX_IDENTITY
+	// ISO 32000-1 §8.7.3.1: pattern content streams run in pattern space with clean initial gstate.
+	gs^ = gfx.graphics_state_default(gs.clip_bbox)
+	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+	ef^ = Engine_State_Frame{}
+	append(&eng.base_ctm_stack, gfx.MATRIX_IDENTITY)
 
 	pushed_res := false
 	res_obj, has_res := pdf.dict_get(stm.dict, "Resources")
@@ -1902,6 +2070,7 @@ compile_tiling_pattern :: proc(
 	if pushed_res {
 		pop_resources(eng)
 	}
+	pop(&eng.base_ctm_stack)
 	pop_graphics_state(eng)
 	if owner.num != 0 {
 		pop(&eng.active_patterns)
@@ -2065,6 +2234,24 @@ normalize_decoded_cs_and_decode :: proc(
 	return eff_cs, out_dec, true
 }
 
+// Decodes any filter stages preceding the final image codec (e.g. [/FlateDecode /DCTDecode]).
+@(private)
+decode_pre_filter_stages :: proc(
+	specs: []codec.Filter_Spec,
+	src_bytes: []u8,
+	allocator: mem.Allocator,
+) -> (payload: []u8, owns_payload: bool, ok: bool) {
+	if len(specs) <= 1 {
+		return src_bytes, false, true
+	}
+	pre_max := clamp(len(src_bytes) * 16, 64 * 1024 * 1024, 256 * 1024 * 1024)
+	pre_out, perr := codec.decode_pipeline(specs[:len(specs) - 1], src_bytes, pre_max, allocator)
+	if perr != .None {
+		return nil, false, false
+	}
+	return pre_out, true, true
+}
+
 @(private)
 decode_image_to_sampler :: proc(
 	eng: ^Engine_Context,
@@ -2075,6 +2262,7 @@ decode_image_to_sampler :: proc(
 	owner: pdf.Obj_Ref,
 	ctm: gfx.Matrix_2D,
 	depth := 0,
+	allow_default_cs := true,
 ) -> (sampler: ^Image_Sampler_Ctx, is_imagemask: bool, ok: bool) {
 	if depth >= MAX_IMAGE_NEST_DEPTH {
 		return nil, false, false
@@ -2102,7 +2290,7 @@ decode_image_to_sampler :: proc(
 	cs: ^gfx.Color_Space = &gfx.DEVICE_GRAY_CS
 	if !im_mask {
 		if cs_obj, has_cs := pdf.dict_get(dict, "ColorSpace"); has_cs {
-			resolved_cs, is_p, _ := resolve_color_space(eng, cs_obj)
+			resolved_cs, is_p, _ := resolve_color_space(eng, cs_obj, 0, allow_default = allow_default_cs, is_inline = is_inline)
 			if !is_p && resolved_cs != nil {
 				cs = resolved_cs
 			}
@@ -2113,11 +2301,31 @@ decode_image_to_sampler :: proc(
 		return nil, false, false
 	}
 
-	// Determine target sample size from CTM projection
+	// Determine target sample size from CTM projection (keeping pattern images up to MAX_SAMPLED_IMG_DIM
+	// and preserving higher-res /SMask or stream /Mask dimensions when present).
+	in_pattern := len(eng.active_patterns) > 0
 	proj_w := max(int(math.ceil(math.hypot(ctm.a, ctm.b))), 1)
 	proj_h := max(int(math.ceil(math.hypot(ctm.c, ctm.d))), 1)
-	dst_w := int(min(w64, i64(clamp(proj_w * 2, 1, MAX_SAMPLED_IMG_DIM))))
-	dst_h := int(min(h64, i64(clamp(proj_h * 2, 1, MAX_SAMPLED_IMG_DIM))))
+	proj_dst_w := MAX_SAMPLED_IMG_DIM if in_pattern else clamp(proj_w * 2, 1, MAX_SAMPLED_IMG_DIM)
+	proj_dst_h := MAX_SAMPLED_IMG_DIM if in_pattern else clamp(proj_h * 2, 1, MAX_SAMPLED_IMG_DIM)
+
+	has_alpha_img := false
+	if !is_inline && !im_mask {
+		if _, has_sm := pdf.dict_get(dict, "SMask"); has_sm {
+			has_alpha_img = true
+		} else if m_obj, has_m := pdf.dict_get(dict, "Mask"); has_m {
+			if _, is_mr := m_obj.(pdf.Obj_Ref); is_mr {
+				has_alpha_img = true
+			} else if _, is_ms := m_obj.(pdf.Stream_Ref); is_ms {
+				has_alpha_img = true
+			}
+		}
+	}
+
+	dst_w := proj_dst_w if has_alpha_img else int(min(w64, i64(proj_dst_w)))
+	dst_h := proj_dst_h if has_alpha_img else int(min(h64, i64(proj_dst_h)))
+	giant_dst_w := int(min(w64, i64(proj_dst_w)))
+	giant_dst_h := int(min(h64, i64(proj_dst_h)))
 
 	if !is_inline && owner.num != 0 {
 		ref_key := (u64(owner.num) << 16) | u64(owner.gen)
@@ -2175,30 +2383,35 @@ decode_image_to_sampler :: proc(
 		delete(specs, context.temp_allocator)
 	}
 
-	// Giant image streaming downsampler (gigapixel.pdf): stream row-by-row when > 16 MiB
-	if !is_inline && total_raw_u64 > IMAGE_STREAM_THRESHOLD && len(specs) <= 1 {
-		// DCT giant image: IDCT downscale
-		if len(specs) == 1 && specs[0].kind == .DCTDecode {
+	// Giant image streaming downsampler (gigapixel.pdf): stream row-by-row or pre-decode to DCT downscale when > 16 MiB
+	if !is_inline && total_raw_u64 > IMAGE_STREAM_THRESHOLD {
+		// DCT giant image (including multi-filter e.g. [/FlateDecode /DCTDecode]): decode pre-filters then IDCT downscale
+		if len(specs) >= 1 && specs[len(specs) - 1].kind == .DCTDecode {
 			raw, rerr := pdf.read_stream_raw(eng.doc, stm, owner, context.temp_allocator)
 			if rerr == .None {
 				defer delete(raw, context.temp_allocator)
-				denom := 8
-				if w64 / 2 <= i64(dst_w) && h64 / 2 <= i64(dst_h) { denom = 2 }
-				else if w64 / 4 <= i64(dst_w) && h64 / 4 <= i64(dst_h) { denom = 4 }
-				dres, derr := codec.decode_dct_downscaled(raw, denom, 64 * 1024 * 1024, specs[0].params.dct, context.temp_allocator)
-				if derr == .None && dres.width > 0 && dres.height > 0 && dres.channels >= 1 && dres.channels <= gfx.MAX_COLOR_COMPONENTS {
-					defer codec.dct_result_destroy(&dres)
-					eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, dres.channels)
-					defer if owns_eff { delete(eff_dec, context.temp_allocator) }
-					return pack_decoded_bytes_to_sampler(eng, dres.width, dres.height, dres.channels, 8, dst_w, dst_h, dres.pixels, eff_cs, eff_dec, im_mask, dict, owner, ctm, depth)
+				dct_src, owns_dct_src, ok_pre := decode_pre_filter_stages(specs, raw, context.temp_allocator)
+				defer if owns_dct_src { delete(dct_src, context.temp_allocator) }
+				if ok_pre {
+					denom := 8
+					if w64 / 2 <= i64(giant_dst_w) && h64 / 2 <= i64(giant_dst_h) { denom = 2 }
+					else if w64 / 4 <= i64(giant_dst_w) && h64 / 4 <= i64(giant_dst_h) { denom = 4 }
+					dres, derr := codec.decode_dct_downscaled(dct_src, denom, 128 * 1024 * 1024, specs[len(specs) - 1].params.dct, context.temp_allocator)
+					if derr == .None && dres.width > 0 && dres.height > 0 && dres.channels >= 1 && dres.channels <= gfx.MAX_COLOR_COMPONENTS {
+						defer codec.dct_result_destroy(&dres)
+						eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, dres.channels)
+						defer if owns_eff { delete(eff_dec, context.temp_allocator) }
+						return pack_decoded_bytes_to_sampler(eng, dres.width, dres.height, dres.channels, 8, dst_w, dst_h, dres.pixels, eff_cs, eff_dec, im_mask, dict, owner, ctm, depth)
+					}
 				}
 			}
+			return nil, false, false
 		}
 
 		// Flate (with or without Predictor) or Unfiltered row-by-row downsampling
-		if (len(specs) == 0 || specs[0].kind == .FlateDecode) && !eng.doc.security.enabled {
+		if len(specs) <= 1 && (len(specs) == 0 || specs[0].kind == .FlateDecode) && !eng.doc.security.enabled {
 			if row_bytes_u64 <= MAX_GIANT_ROW_BYTES && w64 <= i64(max(i32)) && h64 <= i64(max(i32)) {
-				if samp, ok_s := stream_giant_image_rows(eng, stm, owner, int(w64), int(h64), dst_w, dst_h, n_comps, bpc, int(row_bytes_u64), specs, cs, decode_arr, im_mask); ok_s {
+				if samp, ok_s := stream_giant_image_rows(eng, stm, owner, int(w64), int(h64), giant_dst_w, giant_dst_h, n_comps, bpc, int(row_bytes_u64), specs, cs, decode_arr, im_mask); ok_s {
 					if owner.num != 0 {
 						ref_key := (u64(owner.num) << 16) | u64(owner.gen)
 						eng.image_cache[Image_Cache_Key{owner_key = ref_key, dst_w = dst_w, dst_h = dst_h}] = Cached_Image_Entry{samp = samp, is_mask = im_mask}
@@ -2236,35 +2449,43 @@ decode_image_to_sampler :: proc(
 		delete(src_bytes, context.temp_allocator)
 	}
 
-	// Handle terminal DCTDecode / JBIG2Decode / JPXDecode cleanly for metadata
-	if len(specs) == 1 && specs[0].kind == .DCTDecode {
-		dres, derr := codec.decode_dct(src_bytes, max_buf * 2, specs[0].params.dct, context.temp_allocator)
-		if derr != .None || dres.width <= 0 || dres.height <= 0 || dres.channels < 1 || dres.channels > gfx.MAX_COLOR_COMPONENTS {
+	// Handle terminal DCTDecode / JBIG2Decode / JPXDecode cleanly (including pre-filter stages like FlateDecode)
+	if len(specs) >= 1 && (specs[len(specs) - 1].kind == .DCTDecode || specs[len(specs) - 1].kind == .JBIG2Decode || specs[len(specs) - 1].kind == .JPXDecode) {
+		term_spec := specs[len(specs) - 1]
+		term_src, owns_term_src, ok_pre := decode_pre_filter_stages(specs, src_bytes, context.temp_allocator)
+		if !ok_pre {
 			return nil, false, false
 		}
-		defer codec.dct_result_destroy(&dres)
-		eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, dres.channels)
-		defer if owns_eff { delete(eff_dec, context.temp_allocator) }
-		bpc_d := 16 if dres.depth > 8 else 8
-		return pack_decoded_bytes_to_sampler(eng, dres.width, dres.height, dres.channels, bpc_d, dst_w, dst_h, dres.pixels, eff_cs, eff_dec, im_mask, dict, owner, ctm, depth)
-	}
-	if len(specs) == 1 && specs[0].kind == .JBIG2Decode {
-		jbmp, jerr := codec.decode_jbig2_bitmap(src_bytes, max_buf, specs[0].params.jbig2, context.temp_allocator)
-		if jerr != .None || jbmp.width <= 0 || jbmp.height <= 0 {
-			return nil, false, false
+		defer if owns_term_src { delete(term_src, context.temp_allocator) }
+
+		#partial switch term_spec.kind {
+		case .DCTDecode:
+			dres, derr := codec.decode_dct(term_src, max_buf * 2, term_spec.params.dct, context.temp_allocator)
+			if derr != .None || dres.width <= 0 || dres.height <= 0 || dres.channels < 1 || dres.channels > gfx.MAX_COLOR_COMPONENTS {
+				return nil, false, false
+			}
+			defer codec.dct_result_destroy(&dres)
+			eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, dres.channels)
+			defer if owns_eff { delete(eff_dec, context.temp_allocator) }
+			bpc_d := 16 if dres.depth > 8 else 8
+			return pack_decoded_bytes_to_sampler(eng, dres.width, dres.height, dres.channels, bpc_d, dst_w, dst_h, dres.pixels, eff_cs, eff_dec, im_mask, dict, owner, ctm, depth)
+		case .JBIG2Decode:
+			jbmp, jerr := codec.decode_jbig2_bitmap(term_src, max_buf, term_spec.params.jbig2, context.temp_allocator)
+			if jerr != .None || jbmp.width <= 0 || jbmp.height <= 0 {
+				return nil, false, false
+			}
+			defer delete(jbmp.data, context.temp_allocator)
+			return pack_decoded_bytes_to_sampler(eng, jbmp.width, jbmp.height, 1, 1, dst_w, dst_h, jbmp.data, cs, decode_arr, im_mask, dict, owner, ctm, depth)
+		case .JPXDecode:
+			jres, jerr := codec.decode_jpx(term_src, max_buf * 2, term_spec.params.jpx, context.temp_allocator)
+			if jerr != .None || jres.width <= 0 || jres.height <= 0 || jres.channels < 1 || jres.channels > gfx.MAX_COLOR_COMPONENTS {
+				return nil, false, false
+			}
+			defer delete(jres.pixels, context.temp_allocator)
+			eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, jres.channels)
+			defer if owns_eff { delete(eff_dec, context.temp_allocator) }
+			return pack_decoded_bytes_to_sampler(eng, jres.width, jres.height, jres.channels, jres.depth, dst_w, dst_h, jres.pixels, eff_cs, eff_dec, im_mask, dict, owner, ctm, depth)
 		}
-		defer delete(jbmp.data, context.temp_allocator)
-		return pack_decoded_bytes_to_sampler(eng, jbmp.width, jbmp.height, 1, 1, dst_w, dst_h, jbmp.data, cs, decode_arr, im_mask, dict, owner, ctm, depth)
-	}
-	if len(specs) == 1 && specs[0].kind == .JPXDecode {
-		jres, jerr := codec.decode_jpx(src_bytes, max_buf * 2, specs[0].params.jpx, context.temp_allocator)
-		if jerr != .None || jres.width <= 0 || jres.height <= 0 || jres.channels < 1 || jres.channels > gfx.MAX_COLOR_COMPONENTS {
-			return nil, false, false
-		}
-		defer delete(jres.pixels, context.temp_allocator)
-		eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, jres.channels)
-		defer if owns_eff { delete(eff_dec, context.temp_allocator) }
-		return pack_decoded_bytes_to_sampler(eng, jres.width, jres.height, jres.channels, jres.depth, dst_w, dst_h, jres.pixels, eff_cs, eff_dec, im_mask, dict, owner, ctm, depth)
 	}
 
 	dec_out, cerr := codec.decode_pipeline(specs, src_bytes, max_buf, context.temp_allocator)
@@ -2447,13 +2668,6 @@ pack_decoded_bytes_to_sampler :: proc(
 		return nil, false, false
 	}
 	row_bytes := int((bits_row + 7) / 8)
-	out_w := clamp(dst_w, 1, w)
-	out_h := clamp(dst_h, 1, h)
-
-	rgba_buf, aerr := make([]gfx.RGBA_F64, out_w * out_h, eng.allocator)
-	if aerr != nil {
-		return nil, false, false
-	}
 
 	pushed_owner := false
 	if owner.num != 0 {
@@ -2483,7 +2697,7 @@ pack_decoded_bytes_to_sampler :: proc(
 			} else if m_ref, is_mr := m_obj.(pdf.Obj_Ref); is_mr {
 				if m_res, m_own, ok_mr := resolve_to_arena(eng, m_ref); ok_mr {
 					if m_stm, is_ms := m_res.(pdf.Stream_Ref); is_ms {
-						ms, _, ok_ms := decode_image_to_sampler(eng, m_stm.dict, nil, false, m_stm, m_own, ctm, depth + 1)
+						ms, _, ok_ms := decode_image_to_sampler(eng, m_stm.dict, nil, false, m_stm, m_own, ctm, depth + 1, allow_default_cs = false)
 						if ok_ms {
 							mask_img_sampler = ms
 						}
@@ -2513,13 +2727,31 @@ pack_decoded_bytes_to_sampler :: proc(
 							}
 						}
 					}
-					sm_samp, _, ok_ss := decode_image_to_sampler(eng, sm_stm.dict, nil, false, sm_stm, sm_own, ctm, depth + 1)
+					sm_samp, _, ok_ss := decode_image_to_sampler(eng, sm_stm.dict, nil, false, sm_stm, sm_own, ctm, depth + 1, allow_default_cs = false)
 					if ok_ss {
 						smask_sampler = sm_samp
 					}
 				}
 			}
 		}
+	}
+
+	eff_src_w := w
+	eff_src_h := h
+	if smask_sampler != nil {
+		eff_src_w = max(eff_src_w, smask_sampler.width)
+		eff_src_h = max(eff_src_h, smask_sampler.height)
+	}
+	if mask_img_sampler != nil {
+		eff_src_w = max(eff_src_w, mask_img_sampler.width)
+		eff_src_h = max(eff_src_h, mask_img_sampler.height)
+	}
+	out_w := clamp(dst_w, 1, eff_src_w)
+	out_h := clamp(dst_h, 1, eff_src_h)
+
+	rgba_buf, aerr := make([]gfx.RGBA_F64, out_w * out_h, eng.allocator)
+	if aerr != nil {
+		return nil, false, false
 	}
 
 	has_any_alpha := im_mask || has_color_key_mask || mask_img_sampler != nil || smask_sampler != nil
@@ -2893,6 +3125,24 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 
 	if len(p.verbs) > 0 && eng.oc_hidden_depth == 0 {
 		semantic_sink_record_rule_from_path(eng, p, gs, do_fill, do_stroke)
+		need_knockout_group := do_fill && do_stroke && (
+			gs.alpha_fill < 1.0 ||
+			gs.alpha_stroke < 1.0 ||
+			gs.blend_mode != .Normal ||
+			gs.alpha_is_shape ||
+			ef.has_smask ||
+			ef.fill_is_pattern ||
+			ef.stroke_is_pattern
+		)
+		if need_knockout_group {
+			append(&eng.cmds, raster.Render_Cmd{
+				kind        = .Begin_Group,
+				isolated    = false,
+				knockout    = true,
+				group_alpha = 1.0,
+				blend_mode  = .Normal,
+			})
+		}
 		if do_fill {
 			if ef.fill_is_pattern && ef.fill_shading_pat != nil {
 				append(&eng.cmds, raster.Render_Cmd{
@@ -2966,6 +3216,9 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 			})
 			emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, gs)
 		}
+		if need_knockout_group {
+			append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
+		}
 	}
 
 	if eng.pending_clip != .None && len(p.verbs) > 0 {
@@ -2987,32 +3240,45 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 // ---------- Main Content Stream Execution Loop ----------
 
 exec_content_stream :: proc(eng: ^Engine_Context, contents: pdf.Object) {
-	csr: Content_Stream_Reader
-	if !content_stream_reader_init(&csr, eng.doc, contents, eng.allocator) {
+	f, ferr := new(Stream_Exec_Frame, eng.allocator)
+	if ferr != .None {
 		return
 	}
-	defer content_stream_reader_destroy(&csr)
-	exec_content_stream_with_csr(eng, &csr)
+	if !content_stream_reader_init(&f.csr, eng.doc, contents, eng.allocator) {
+		free(f, eng.allocator)
+		return
+	}
+	f.operands = make([dynamic]Content_Token, 0, 32, eng.allocator)
+	f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
+	frames := make([dynamic]^Stream_Exec_Frame, 0, 16, eng.allocator)
+	append(&frames, f)
+	exec_stream_frames_loop(eng, &frames)
 }
 
 exec_content_stream_bytes :: proc(eng: ^Engine_Context, decoded: []u8) {
-	csr: Content_Stream_Reader
-	if !content_stream_reader_init_bytes(&csr, eng.doc, decoded, eng.allocator) {
+	f, ferr := new(Stream_Exec_Frame, eng.allocator)
+	if ferr != .None {
 		return
 	}
-	defer content_stream_reader_destroy(&csr)
-	exec_content_stream_with_csr(eng, &csr)
+	if !content_stream_reader_init_bytes(&f.csr, eng.doc, decoded, eng.allocator) {
+		free(f, eng.allocator)
+		return
+	}
+	f.operands = make([dynamic]Content_Token, 0, 32, eng.allocator)
+	f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
+	frames := make([dynamic]^Stream_Exec_Frame, 0, 16, eng.allocator)
+	append(&frames, f)
+	exec_stream_frames_loop(eng, &frames)
 }
 
 @(private)
-exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_Reader) {
-	operands := make([dynamic]Content_Token, 0, 32, eng.allocator)
-	defer delete(operands)
-
-	tok_mark := virtual.arena_temp_begin(&eng.tok_arena)
-	defer virtual.arena_temp_end(tok_mark)
-
-	bx_depth := 0
+exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_Exec_Frame) {
+	defer {
+		for len(frames^) > 0 {
+			finish_stream_exec_frame(eng, pop(frames))
+		}
+		delete(frames^)
+	}
 
 	tok_num :: #force_inline proc "contextless" (tok: Content_Token) -> (f64, bool) {
 		#partial switch tok.kind {
@@ -3022,10 +3288,13 @@ exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_
 		return 0, false
 	}
 
-	for {
-		tok := content_stream_next_token(csr, eng.tok_alloc)
+	for len(frames^) > 0 {
+		f := frames[len(frames^) - 1]
+		tok := content_stream_next_token(&f.csr, eng.tok_alloc)
 		if tok.kind == .EOF || tok.kind == .Error {
-			break
+			_ = pop(frames)
+			finish_stream_exec_frame(eng, f)
+			continue
 		}
 
 		if tok.kind == .Inline_Image {
@@ -3044,15 +3313,15 @@ exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_
 					emit_image_commands(eng, samp, is_im)
 				}
 			}
-			clear(&operands)
-			virtual.arena_temp_end(tok_mark)
-			tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
+			clear(&f.operands)
+			virtual.arena_temp_end(f.tok_mark)
+			f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
 			continue
 		}
 
 		if tok.kind != .Keyword {
-			if len(operands) < MAX_OPERAND_STACK {
-				append(&operands, tok)
+			if len(f.operands) < MAX_OPERAND_STACK {
+				append(&f.operands, tok)
 			}
 			continue
 		}
@@ -3060,14 +3329,18 @@ exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_
 		op := tok.text
 		gs := gfx.gstate_current(&eng.gstate_stack)
 		ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+		operands := f.operands[:]
 		n_ops := len(operands)
+		pending_form := false
+		pending_form_stm: pdf.Stream_Ref
+		pending_form_owner: pdf.Obj_Ref
 
 		switch op {
 		case "BX":
-			bx_depth += 1
+			f.bx_depth += 1
 		case "EX":
-			if bx_depth > 0 {
-				bx_depth -= 1
+			if f.bx_depth > 0 {
+				f.bx_depth -= 1
 			}
 
 		// Graphics state stack
@@ -3253,7 +3526,8 @@ exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_
 			if n_ops >= 1 {
 				if g_val, ok := tok_num(operands[n_ops - 1]); ok {
 					ef.fill_is_pattern = false
-					gfx.gstate_set_fill_cs(gs, &gfx.DEVICE_GRAY_CS)
+					cs, _, _ := resolve_device_cs(eng, "DefaultGray", &gfx.DEVICE_GRAY_CS, true, 0)
+					gfx.gstate_set_fill_cs(gs, cs)
 					gfx.gstate_set_fill_color(gs, []f64{g_val})
 				}
 			}
@@ -3261,7 +3535,8 @@ exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_
 			if n_ops >= 1 {
 				if g_val, ok := tok_num(operands[n_ops - 1]); ok {
 					ef.stroke_is_pattern = false
-					gfx.gstate_set_stroke_cs(gs, &gfx.DEVICE_GRAY_CS)
+					cs, _, _ := resolve_device_cs(eng, "DefaultGray", &gfx.DEVICE_GRAY_CS, true, 0)
+					gfx.gstate_set_stroke_cs(gs, cs)
 					gfx.gstate_set_stroke_color(gs, []f64{g_val})
 				}
 			}
@@ -3272,7 +3547,8 @@ exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_
 				b, ok2 := tok_num(operands[n_ops - 1])
 				if ok0 && ok1 && ok2 {
 					ef.fill_is_pattern = false
-					gfx.gstate_set_fill_cs(gs, &gfx.DEVICE_RGB_CS)
+					cs, _, _ := resolve_device_cs(eng, "DefaultRGB", &gfx.DEVICE_RGB_CS, true, 0)
+					gfx.gstate_set_fill_cs(gs, cs)
 					gfx.gstate_set_fill_color(gs, []f64{r, g, b})
 				}
 			}
@@ -3283,7 +3559,8 @@ exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_
 				b, ok2 := tok_num(operands[n_ops - 1])
 				if ok0 && ok1 && ok2 {
 					ef.stroke_is_pattern = false
-					gfx.gstate_set_stroke_cs(gs, &gfx.DEVICE_RGB_CS)
+					cs, _, _ := resolve_device_cs(eng, "DefaultRGB", &gfx.DEVICE_RGB_CS, true, 0)
+					gfx.gstate_set_stroke_cs(gs, cs)
 					gfx.gstate_set_stroke_color(gs, []f64{r, g, b})
 				}
 			}
@@ -3295,7 +3572,8 @@ exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_
 				k_v, ok3 := tok_num(operands[n_ops - 1])
 				if ok0 && ok1 && ok2 && ok3 {
 					ef.fill_is_pattern = false
-					gfx.gstate_set_fill_cs(gs, &gfx.DEVICE_CMYK_CS)
+					cs, _, _ := resolve_device_cs(eng, "DefaultCMYK", &gfx.DEVICE_CMYK_CS, true, 0)
+					gfx.gstate_set_fill_cs(gs, cs)
 					gfx.gstate_set_fill_color(gs, []f64{c, m, y, k_v})
 				}
 			}
@@ -3307,7 +3585,8 @@ exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_
 				k_v, ok3 := tok_num(operands[n_ops - 1])
 				if ok0 && ok1 && ok2 && ok3 {
 					ef.stroke_is_pattern = false
-					gfx.gstate_set_stroke_cs(gs, &gfx.DEVICE_CMYK_CS)
+					cs, _, _ := resolve_device_cs(eng, "DefaultCMYK", &gfx.DEVICE_CMYK_CS, true, 0)
+					gfx.gstate_set_stroke_cs(gs, cs)
 					gfx.gstate_set_stroke_color(gs, []f64{c, m, y, k_v})
 				}
 			}
@@ -3369,7 +3648,7 @@ exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_
 		// XObject invocation (Form / Image)
 		case "Do":
 			if eng.oc_hidden_depth == 0 && n_ops >= 1 && operands[n_ops - 1].kind == .Name {
-				exec_do_xobject(eng, operands[n_ops - 1].text)
+				pending_form_stm, pending_form_owner, pending_form = resolve_do_xobject(eng, operands[n_ops - 1].text)
 			}
 
 		// Optional Content / Marked Content
@@ -3425,9 +3704,12 @@ exec_content_stream_with_csr :: proc(eng: ^Engine_Context, csr: ^Content_Stream_
 			_ = text_exec_operator(&eng.text_state, gs, op, operands[:], eng)
 		}
 
-		clear(&operands)
-		virtual.arena_temp_end(tok_mark)
-		tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
+		clear(&f.operands)
+		virtual.arena_temp_end(f.tok_mark)
+		f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
+		if pending_form {
+			_ = push_form_xobject_frame(eng, frames, pending_form_stm, pending_form_owner, force_no_group = false, track_active = true)
+		}
 	}
 }
 
@@ -3510,47 +3792,32 @@ apply_sc_scn :: proc(eng: ^Engine_Context, is_fill: bool, is_scn: bool, operands
 }
 
 @(private)
-exec_do_xobject :: proc(eng: ^Engine_Context, name: string) {
+resolve_do_xobject :: proc(eng: ^Engine_Context, name: string) -> (form_stm: pdf.Stream_Ref, form_owner: pdf.Obj_Ref, push_form: bool) {
 	if eng.total_xobject_invocations >= MAX_XOBJECT_INVOCATIONS {
-		return
+		return {}, {}, false
 	}
 	eng.total_xobject_invocations += 1
 
 	xo_obj, _, found := lookup_resource(eng, "XObject", name)
 	if !found {
-		return
+		return {}, {}, false
 	}
 	r_obj, owner, ok_r := resolve_to_arena(eng, xo_obj)
 	if !ok_r {
-		return
+		return {}, {}, false
 	}
 	stm, is_stm := r_obj.(pdf.Stream_Ref)
 	if !is_stm {
-		return
+		return {}, {}, false
+	}
+	if oc_obj, has_oc := pdf.dict_get(stm.dict, "OC"); has_oc {
+		if !eval_oc_dict_visible(eng, oc_obj) {
+			return {}, {}, false
+		}
 	}
 	sub, _ := pdf.dict_get_name(stm.dict, "Subtype")
 	if sub == "Form" {
-		if owner.num != 0 {
-			ref_key := (u64(owner.num) << 16) | u64(owner.gen)
-			if is_emp, ok_e := eng.empty_forms[ref_key]; ok_e && is_emp {
-				return
-			}
-			for a in eng.active_xobjects {
-				if a.num == owner.num && a.gen == owner.gen {
-					return
-				}
-			}
-		}
-		if len(eng.active_xobjects) >= MAX_XOBJECT_DEPTH {
-			return
-		}
-		if owner.num != 0 {
-			append(&eng.active_xobjects, owner)
-		}
-		exec_form_xobject(eng, stm, owner)
-		if owner.num != 0 {
-			pop(&eng.active_xobjects)
-		}
+		return stm, owner, true
 	} else if sub == "Image" {
 		gs := gfx.gstate_current(&eng.gstate_stack)
 		samp, is_im, ok_img := decode_image_to_sampler(eng, stm.dict, nil, false, stm, owner, gs.ctm)
@@ -3558,4 +3825,5 @@ exec_do_xobject :: proc(eng: ^Engine_Context, name: string) {
 			emit_image_commands(eng, samp, is_im)
 		}
 	}
+	return {}, {}, false
 }

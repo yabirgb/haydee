@@ -278,8 +278,9 @@ font_resolve_pdf_font :: proc(
 	}
 	_cid_w_init(&rf.cid_w, 1000.0, allocator)
 	_cid_w2_init(&rf.cid_w2, 880.0, -1000.0, allocator)
-	defer if err != .None {
-		font_destroy(&rf)
+	fail_cleanup :: proc(r: ^Resolved_Font, e: Font_Error) -> (Resolved_Font, Font_Error) {
+		font_destroy(r)
+		return {}, e
 	}
 
 	font_dict: pdf.Dict
@@ -293,7 +294,7 @@ font_resolve_pdf_font :: proc(
 	case pdf.Obj_Ref:
 		resolved, rerr := pdf.resolve_object(doc, v, allocator)
 		if rerr != .None {
-			return rf, .Out_Of_Budget if rerr == .Budget_Exceeded else .Truncated_Data
+			return fail_cleanup(&rf, .Out_Of_Budget if rerr == .Budget_Exceeded else .Truncated_Data)
 		}
 		owned_font = resolved
 		font_owned = true
@@ -301,11 +302,11 @@ font_resolve_pdf_font :: proc(
 		d, is_d := resolved.(pdf.Dict)
 		if !is_d {
 			pdf.free_object(&owned_font, allocator)
-			return rf, .Corrupt_Header
+			return fail_cleanup(&rf, .Corrupt_Header)
 		}
 		font_dict = d
 	case:
-		return rf, .Invalid_Argument
+		return fail_cleanup(&rf, .Invalid_Argument)
 	}
 	defer if font_owned {
 		pdf.free_object(&owned_font, allocator)
@@ -313,7 +314,7 @@ font_resolve_pdf_font :: proc(
 
 	sub_name, has_sub := _dict_resolve_name(doc, font_dict, "Subtype", allocator)
 	if !has_sub {
-		return rf, .Corrupt_Header
+		return fail_cleanup(&rf, .Corrupt_Header)
 	}
 	switch sub_name {
 	case "Type1":    rf.subtype = .Type1
@@ -321,19 +322,19 @@ font_resolve_pdf_font :: proc(
 	case "TrueType": rf.subtype = .TrueType
 	case "Type0":    rf.subtype = .Type0
 	case "Type3":    rf.subtype = .Type3
-	case:            return rf, .Unsupported_Format
+	case:            return fail_cleanup(&rf, .Unsupported_Format)
 	}
 
 	if bf, has_bf := _dict_resolve_name(doc, font_dict, "BaseFont", allocator); has_bf {
 		cloned_bf, cerr := common.arena_clone_string(&rf.meta_arena, bf)
 		if cerr != nil {
-			return rf, .Out_Of_Budget
+			return fail_cleanup(&rf, .Out_Of_Budget)
 		}
 		rf.base_font = cloned_bf
 	} else if nm, has_nm := _dict_resolve_name(doc, font_dict, "Name", allocator); has_nm {
 		cloned_nm, cerr := common.arena_clone_string(&rf.meta_arena, nm)
 		if cerr != nil {
-			return rf, .Out_Of_Budget
+			return fail_cleanup(&rf, .Out_Of_Budget)
 		}
 		rf.base_font = cloned_nm
 	}
@@ -343,17 +344,23 @@ font_resolve_pdf_font :: proc(
 	_parse_to_unicode(doc, font_dict, eff_owner, &rf, allocator)
 
 	if rf.subtype == .Type0 {
-		_resolve_type0_font(doc, font_dict, eff_owner, &rf, fallbacks, allocator) or_return
+		if terr := _resolve_type0_font(doc, font_dict, eff_owner, &rf, fallbacks, allocator); terr != .None {
+			return fail_cleanup(&rf, terr)
+		}
 		return rf, .None
 	}
 
 	// Simple fonts: Type1, MMType1, TrueType, Type3
 	if rf.subtype == .Type3 {
-		_resolve_type3_font(doc, font_dict, eff_owner, &rf, allocator) or_return
+		if terr := _resolve_type3_font(doc, font_dict, eff_owner, &rf, allocator); terr != .None {
+			return fail_cleanup(&rf, terr)
+		}
 		return rf, .None
 	}
 
-	_resolve_simple_font(doc, font_dict, eff_owner, &rf, fallbacks, allocator) or_return
+	if serr := _resolve_simple_font(doc, font_dict, eff_owner, &rf, fallbacks, allocator); serr != .None {
+		return fail_cleanup(&rf, serr)
+	}
 	return rf, .None
 }
 
@@ -737,6 +744,137 @@ _resolve_simple_font :: proc(
 }
 
 @(private="file")
+_CMap_Chain_Entry :: struct {
+	stm:   pdf.Stream_Ref,
+	owner: pdf.Obj_Ref,
+	owned: pdf.Object,
+	owns:  bool,
+}
+
+@(private="file", require_results)
+_load_type0_cmap_with_usecmap :: proc(
+	doc: ^pdf.Document,
+	rf: ^Resolved_Font,
+	enc_stm: pdf.Stream_Ref,
+	enc_owner: pdf.Obj_Ref,
+	allocator: runtime.Allocator,
+) -> (err: Font_Error) {
+	MAX_USECMAP_DEPTH :: 16
+	chain: [MAX_USECMAP_DEPTH]_CMap_Chain_Entry
+	visited: [MAX_USECMAP_DEPTH]pdf.Obj_Ref
+	chain_len := 1
+	visited_len := 0
+	chain[0] = _CMap_Chain_Entry{stm = enc_stm, owner = enc_owner}
+	if enc_owner.num != 0 {
+		visited[0] = enc_owner
+		visited_len = 1
+	}
+	defer {
+		for i in 0..<chain_len {
+			if chain[i].owns {
+				pdf.free_object(&chain[i].owned, allocator)
+			}
+		}
+	}
+
+	predef_base: string
+
+	cur_stm := enc_stm
+	for {
+		use_obj, has_use := pdf.dict_get(cur_stm.dict, "UseCMap")
+		if !has_use {
+			break
+		}
+		if nm, is_nm := use_obj.(pdf.Name); is_nm {
+			if binfo, ok_b := cjk_cmap_lookup_info(string(nm)); ok_b {
+				predef_base = binfo.name
+			}
+			break
+		}
+		if s_direct, is_s := use_obj.(pdf.Stream_Ref); is_s {
+			if chain_len >= MAX_USECMAP_DEPTH {
+				return .Stack_Overflow
+			}
+			chain[chain_len] = _CMap_Chain_Entry{stm = s_direct, owner = enc_owner}
+			chain_len += 1
+			cur_stm = s_direct
+			continue
+		}
+		ref, is_ref := use_obj.(pdf.Obj_Ref)
+		if !is_ref {
+			break
+		}
+		for vi in 0..<visited_len {
+			if visited[vi].num == ref.num && visited[vi].gen == ref.gen {
+				return .Corrupt_Header
+			}
+		}
+		if chain_len >= MAX_USECMAP_DEPTH || visited_len >= MAX_USECMAP_DEPTH {
+			return .Stack_Overflow
+		}
+		visited[visited_len] = ref
+		visited_len += 1
+
+		res, rerr := pdf.resolve_object(doc, ref, allocator)
+		if rerr != .None {
+			return .Truncated_Data
+		}
+		#partial switch rv in res {
+		case pdf.Stream_Ref:
+			chain[chain_len] = _CMap_Chain_Entry{
+				stm   = rv,
+				owner = ref,
+				owned = res,
+				owns  = true,
+			}
+			chain_len += 1
+			cur_stm = rv
+		case pdf.Name:
+			if binfo, ok_b := cjk_cmap_lookup_info(string(rv)); ok_b {
+				predef_base = binfo.name
+			}
+			tmp := res
+			pdf.free_object(&tmp, allocator)
+		case:
+			tmp := res
+			pdf.free_object(&tmp, allocator)
+			return .Unsupported_Format
+		}
+		if len(predef_base) > 0 {
+			break
+		}
+	}
+
+	_cmap_init_empty(&rf.cmap, "", .Horizontal, is_identity = false, arena_cap = 4 * 1024 * 1024, allocator = allocator) or_return
+	defer if err != .None {
+		cmap_destroy(&rf.cmap)
+	}
+
+	if len(predef_base) > 0 {
+		info := _cjk_cmap_populate(&rf.cmap, predef_base, init_empty = false, build_indices = false, allocator = allocator) or_return
+		rf.cjk_info = info
+		rf.cid_collection = info.collection
+	}
+
+	for i := chain_len - 1; i >= 0; i -= 1 {
+		entry := chain[i]
+		cmap_bytes, serr := _decode_pdf_stream(doc, entry.stm, entry.owner, DEFAULT_CMAP_STREAM_MAX_BYTES, allocator)
+		if serr != .None {
+			return serr
+		}
+		resolve_inner_usecmap := (i == chain_len - 1) && (len(predef_base) == 0)
+		perr := _cmap_parse_into(&rf.cmap, cmap_bytes, DEFAULT_CMAP_MAX_TOKENS, resolve_usecmap = resolve_inner_usecmap, build_indices = (i == 0))
+		if len(cmap_bytes) > 0 {
+			delete(cmap_bytes, allocator)
+		}
+		if perr != .None {
+			return perr
+		}
+	}
+	return .None
+}
+
+@(private="file")
 _resolve_type0_font :: proc(
 	doc: ^pdf.Document,
 	font_dict: pdf.Dict,
@@ -780,14 +918,7 @@ _resolve_type0_font :: proc(
 		rf.cid_collection = info.collection
 		rf.has_cmap = true
 	case pdf.Stream_Ref:
-		cmap_bytes, serr := _decode_pdf_stream(doc, ev, enc_owner, DEFAULT_CMAP_STREAM_MAX_BYTES, allocator)
-		if serr != .None {
-			return serr
-		}
-		defer if len(cmap_bytes) > 0 {
-			delete(cmap_bytes, allocator)
-		}
-		cmap_parse(&rf.cmap, cmap_bytes, DEFAULT_CMAP_MAX_TOKENS, allocator) or_return
+		_load_type0_cmap_with_usecmap(doc, rf, ev, enc_owner, allocator) or_return
 		rf.has_cmap = true
 	case bool, i64, f64, pdf.Pdf_String, pdf.Array, pdf.Dict, pdf.Obj_Ref:
 		return .Unsupported_Format

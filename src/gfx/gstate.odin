@@ -289,18 +289,33 @@ gstate_set_alpha_stroke :: proc "contextless" (gs: ^Graphics_State, ca: f64) -> 
 	return .None
 }
 
+@(private="file")
+_default_color_for_cs :: proc "contextless" (cs: ^Color_Space) -> Color_Value {
+	n := color_space_num_components(cs)
+	cv := Color_Value{count = u8(n)}
+	switch cs.kind {
+	case .Device_CMYK:
+		cv.components[3] = 1.0
+	case .Separation, .DeviceN:
+		for i in 0..<n {
+			cv.components[i] = 1.0
+		}
+	case .Lab:
+		for i in 0..<n {
+			lo, hi := color_space_component_range(cs, i)
+			cv.components[i] = clamp(0.0, lo, hi)
+		}
+	case .Device_Gray, .Device_RGB, .Cal_Gray, .Cal_RGB, .ICC_Based, .Indexed:
+	}
+	return cv
+}
+
 gstate_set_fill_cs :: proc "contextless" (gs: ^Graphics_State, cs: ^Color_Space) {
 	if gs == nil {
 		return
 	}
 	gs.fill_cs = cs if cs != nil else &DEVICE_GRAY_CS
-	n := color_space_num_components(gs.fill_cs)
-	gs.fill_color = Color_Value{count = u8(n)}
-	if gs.fill_cs.kind == .Separation || gs.fill_cs.kind == .DeviceN {
-		for i in 0..<n {
-			gs.fill_color.components[i] = 1.0
-		}
-	}
+	gs.fill_color = _default_color_for_cs(gs.fill_cs)
 }
 
 gstate_set_stroke_cs :: proc "contextless" (gs: ^Graphics_State, cs: ^Color_Space) {
@@ -308,13 +323,7 @@ gstate_set_stroke_cs :: proc "contextless" (gs: ^Graphics_State, cs: ^Color_Spac
 		return
 	}
 	gs.stroke_cs = cs if cs != nil else &DEVICE_GRAY_CS
-	n := color_space_num_components(gs.stroke_cs)
-	gs.stroke_color = Color_Value{count = u8(n)}
-	if gs.stroke_cs.kind == .Separation || gs.stroke_cs.kind == .DeviceN {
-		for i in 0..<n {
-			gs.stroke_color.components[i] = 1.0
-		}
-	}
+	gs.stroke_color = _default_color_for_cs(gs.stroke_cs)
 }
 
 gstate_set_fill_color :: proc "contextless" (gs: ^Graphics_State, vals: []f64) {

@@ -134,7 +134,9 @@ content_stream_reader_init :: proc(
 	}
 
 	resolved := contents
+	cur_owner := pdf.Obj_Ref{}
 	if ref, is_r := contents.(pdf.Obj_Ref); is_r {
+		cur_owner = ref
 		ro, err := pdf.resolve_object(doc, ref, allocator)
 		if err != .None {
 			return false
@@ -150,7 +152,7 @@ content_stream_reader_init :: proc(
 		r.refs = refs_copy
 	} else {
 		refs_copy := make([]pdf.Object, 1, allocator)
-		refs_copy[0] = resolved
+		refs_copy[0] = pdf.Object(cur_owner) if cur_owner.num != 0 else resolved
 		r.refs = refs_copy
 	}
 	return true

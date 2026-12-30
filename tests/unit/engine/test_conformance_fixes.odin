@@ -1,0 +1,715 @@
+package test_engine
+
+import "core:crypto/aes"
+import "core:crypto/legacy/md5"
+import "core:fmt"
+import "core:strings"
+import "core:testing"
+import engine "../../../src/engine"
+import pdf "../../../src/pdf"
+import raster "../../../src/raster"
+
+_PDF_PWD_PAD :: [32]u8{
+	0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41,
+	0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+	0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80,
+	0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+}
+
+_test_rc4 :: proc(key: []u8, data: []u8, allocator := context.temp_allocator) -> []u8 {
+	s: [256]u8
+	for i in 0..<256 {
+		s[i] = u8(i)
+	}
+	j := 0
+	for i in 0..<256 {
+		j = (j + int(s[i]) + int(key[i % len(key)])) & 0xFF
+		s[i], s[j] = s[j], s[i]
+	}
+	out := make([]u8, len(data), allocator)
+	i, k := 0, 0
+	for idx in 0..<len(data) {
+		i = (i + 1) & 0xFF
+		k = (k + int(s[i])) & 0xFF
+		s[i], s[k] = s[k], s[i]
+		t := (int(s[i]) + int(s[k])) & 0xFF
+		out[idx] = data[idx] ~ s[t]
+	}
+	return out
+}
+
+_test_md5_concat :: proc(parts: ..[]u8) -> [16]u8 {
+	ctx: md5.Context
+	md5.init(&ctx)
+	for p in parts {
+		md5.update(&ctx, p)
+	}
+	d: [16]u8
+	md5.final(&ctx, d[:])
+	return d
+}
+
+_to_hex_upper :: proc(data: []u8, allocator := context.temp_allocator) -> string {
+	hex := "0123456789ABCDEF"
+	buf := make([]u8, len(data) * 2, allocator)
+	for b, i in data {
+		buf[2 * i + 0] = hex[b >> 4]
+		buf[2 * i + 1] = hex[b & 0x0F]
+	}
+	return string(buf)
+}
+
+_derive_pdf_file_key :: proc(rev: int, key_len_bytes: int, id_bytes: []u8) -> (o_val: [32]u8, u_val: [32]u8, fkey: []u8) {
+	pad := _PDF_PWD_PAD
+	o_hash := _test_md5_concat(pad[:])
+	if rev >= 3 {
+		for _ in 0..<50 {
+			o_hash = _test_md5_concat(o_hash[:key_len_bytes])
+		}
+	}
+	o_cur := _test_rc4(o_hash[:key_len_bytes], pad[:])
+	if rev >= 3 {
+		for iter in 1..<20 {
+			var_k: [16]u8
+			for idx in 0..<key_len_bytes {
+				var_k[idx] = o_hash[idx] ~ u8(iter)
+			}
+			o_cur = _test_rc4(var_k[:key_len_bytes], o_cur)
+		}
+	}
+	copy(o_val[:], o_cur[:32])
+
+	p_le := [4]u8{0xFC, 0xFF, 0xFF, 0xFF} // P = -4
+	k_hash := _test_md5_concat(pad[:], o_val[:], p_le[:], id_bytes)
+	if rev >= 3 {
+		for _ in 0..<50 {
+			k_hash = _test_md5_concat(k_hash[:key_len_bytes])
+		}
+	}
+	fkey = make([]u8, key_len_bytes, context.temp_allocator)
+	copy(fkey, k_hash[:key_len_bytes])
+
+	if rev == 2 {
+		u_dec := _test_rc4(fkey, pad[:])
+		copy(u_val[:], u_dec[:32])
+	} else {
+		u_hash := _test_md5_concat(pad[:], id_bytes)
+		u_dec := _test_rc4(fkey, u_hash[:])
+		for iter in 1..<20 {
+			var_k: [16]u8
+			for idx in 0..<key_len_bytes {
+				var_k[idx] = fkey[idx] ~ u8(iter)
+			}
+			u_dec = _test_rc4(var_k[:key_len_bytes], u_dec)
+		}
+		copy(u_val[:16], u_dec[:16])
+	}
+	return o_val, u_val, fkey
+}
+
+_derive_obj_key :: proc(fkey: []u8, obj_num: int, is_aes: bool) -> []u8 {
+	suffix := [5]u8{u8(obj_num & 0xFF), u8((obj_num >> 8) & 0xFF), u8((obj_num >> 16) & 0xFF), 0, 0}
+	salt := [4]u8{'s', 'A', 'l', 'T'}
+	h := _test_md5_concat(fkey, suffix[:], salt[:]) if is_aes else _test_md5_concat(fkey, suffix[:])
+	klen := min(len(fkey) + 5, 16)
+	out := make([]u8, klen, context.temp_allocator)
+	copy(out, h[:klen])
+	return out
+}
+
+_aes_cbc_encrypt_with_iv :: proc(key: []u8, iv_in: [16]u8, plain: []u8, allocator := context.temp_allocator) -> []u8 {
+	pad_len := 16 - (len(plain) % 16)
+	padded := make([]u8, len(plain) + pad_len, context.temp_allocator)
+	copy(padded, plain)
+	for i in len(plain)..<len(padded) {
+		padded[i] = u8(pad_len)
+	}
+
+	iv := iv_in
+	out := make([]u8, 16 + len(padded), allocator)
+	copy(out[:16], iv[:])
+
+	ecb: aes.Context_ECB
+	aes.init_ecb(&ecb, key)
+	defer aes.reset_ecb(&ecb)
+
+	prev := iv
+	for off := 0; off < len(padded); off += 16 {
+		blk: [16]u8
+		for j in 0..<16 {
+			blk[j] = padded[off + j] ~ prev[j]
+		}
+		dst := out[16 + off : 16 + off + 16]
+		aes.encrypt_ecb(&ecb, dst, blk[:])
+		copy(prev[:], dst)
+	}
+	return out
+}
+
+// Writes a minimal baseline 4:4:4 SOF0 solid color JPEG for testing multi-filter DCT downscale paths.
+_make_solid_dct_jpeg :: proc(w, h: int, dc_delta_cb_neg_1016 := true, allocator := context.allocator) -> []u8 {
+	out := make([dynamic]u8, 0, 4096, allocator)
+
+	// SOI
+	append(&out, 0xFF, 0xD8)
+	// DQT (quant=1)
+	append(&out, 0xFF, 0xDB, 0x00, 0x43, 0x00)
+	for _ in 0..<64 {
+		append(&out, 1)
+	}
+	// SOF0
+	append(&out, 0xFF, 0xC0, 0x00, 0x11, 0x08,
+		u8((h >> 8) & 0xFF), u8(h & 0xFF),
+		u8((w >> 8) & 0xFF), u8(w & 0xFF),
+		0x03,
+		0x01, 0x11, 0x00,
+		0x02, 0x11, 0x00,
+		0x03, 0x11, 0x00,
+	)
+	// DHT DC 0: 1-bit '0'->0 (cat 0), 2-bit '10'->10 (cat 10: +/-512..1023)
+	append(&out, 0xFF, 0xC4, 0x00, 0x15, 0x00)
+	append(&out, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	append(&out, 0, 10)
+	// DHT AC 0: 1-bit '0'->0x00 (EOB)
+	append(&out, 0xFF, 0xC4, 0x00, 0x14, 0x10)
+	append(&out, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	append(&out, 0x00)
+	// SOS
+	append(&out, 0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3F, 0x00)
+
+	bit_acc := u32(0)
+	bit_cnt := 0
+	emit_byte :: #force_inline proc(dst: ^[dynamic]u8, v: u8) {
+		append(dst, v)
+		if v == 0xFF {
+			append(dst, 0x00)
+		}
+	}
+	push_bits :: proc(dst: ^[dynamic]u8, acc: ^u32, cnt: ^int, val: u32, n: int) {
+		for idx := n - 1; idx >= 0; idx -= 1 {
+			acc^ = (acc^ << 1) | ((val >> uint(idx)) & 1)
+			cnt^ += 1
+			if cnt^ == 8 {
+				emit_byte(dst, u8(acc^ & 0xFF))
+				acc^ = 0
+				cnt^ = 0
+			}
+		}
+	}
+
+	mcu_x := (w + 7) / 8
+	mcu_y := (h + 7) / 8
+	total_mcus := mcu_x * mcu_y
+
+	// MCU 0: Y=0 (128), Cb=-1016 (or 0), Cr=+1016 -> bright orange-red (R~255, G~80, B~0)
+	push_bits(&out, &bit_acc, &bit_cnt, 0, 2) // Y DC cat0 ('0') + AC EOB ('0')
+	if dc_delta_cb_neg_1016 {
+		// Cb DC cat10 ('10') + ~1016 (10-bit 7) + AC EOB ('0')
+		push_bits(&out, &bit_acc, &bit_cnt, 0b10_0000000111_0, 13)
+		// Cr DC cat10 ('10') + 1016 (10-bit 1016) + AC EOB ('0')
+		push_bits(&out, &bit_acc, &bit_cnt, 0b10_1111111000_0, 13)
+	} else {
+		push_bits(&out, &bit_acc, &bit_cnt, 0, 4)
+	}
+
+	// Remaining MCUs: all 0 diffs and EOBs (6 zero bits per MCU)
+	rem := total_mcus - 1
+	rem_bits := rem * 6
+	for rem_bits > 0 && bit_cnt != 0 {
+		step := min(rem_bits, 8 - bit_cnt)
+		push_bits(&out, &bit_acc, &bit_cnt, 0, step)
+		rem_bits -= step
+	}
+	zero_bytes := rem_bits / 8
+	if zero_bytes > 0 {
+		old_len := len(out)
+		resize(&out, old_len + zero_bytes)
+		rem_bits -= zero_bytes * 8
+	}
+	if rem_bits > 0 {
+		push_bits(&out, &bit_acc, &bit_cnt, 0, rem_bits)
+	}
+	if bit_cnt > 0 {
+		pad := 8 - bit_cnt
+		push_bits(&out, &bit_acc, &bit_cnt, (u32(1) << uint(pad)) - 1, pad)
+	}
+	// EOI
+	append(&out, 0xFF, 0xD9)
+	return out[:]
+}
+
+@(test)
+test_default_cmyk_initial_black :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// ISO §8.4.1 / §8.6.4: setting /DeviceCMYK without sc/k must initialize color to [0 0 0 1] (FOGRA39 black).
+	// Paint white page first, left third filled with default /DeviceCMYK, middle third stroked with default /DeviceCMYK CS,
+	// and right third explicitly filled with 0 0 0 1 k as reference.
+	cs := "1 1 1 rg 0 0 100 100 re f " +
+		"/DeviceCMYK cs 0 0 33 100 re f " +
+		"/DeviceCMYK CS 20 w 50 0 m 50 100 l S " +
+		"0 0 0 1 k 67 0 33 100 re f"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", "", fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	fill_px := px_rgba(&fb, 10, 32)
+	stroke_px := px_rgba(&fb, 32, 32)
+	ref_px := px_rgba(&fb, 54, 32)
+	testing.expect(t, fill_px[0] <= 45 && fill_px == ref_px, "Default DeviceCMYK fill matches [0 0 0 1]")
+	testing.expect(t, stroke_px[0] <= 45 && stroke_px == ref_px, "Default DeviceCMYK stroke matches [0 0 0 1]")
+}
+
+@(test)
+test_cs_resource_overrides_abbrev_and_default_cs :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// /DefaultRGB -> 3-comp DeviceN alternating into /DeviceRGB that swaps (x, y, z) -> (z, x, 0).
+	// /RGB -> /DeviceGray resource: '/RGB cs 0.5 sc' must resolve the resource (gray 128), NOT DeviceRGB.
+	// Inline image with [/I /RGB ...] must still honor inline abbreviations.
+	def_fn := builder_add_stream(&b, "/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1]", transmute([]u8)string("{ 3 1 roll pop 0 }"))
+	cs := "1 1 1 rg 0 0 100 100 re f " +
+		"/RGB cs 0.5 sc 0 50 50 50 re f " +
+		"1 0 0 rg 50 50 50 50 re f " +
+		"q 50 0 0 50 0 0 cm BI /W 1 /H 1 /BPC 8 /CS [/I /RGB 0 <0000FF>] ID \x00 EI Q"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+
+	res := fmt.tprintf("/ColorSpace << /RGB /DeviceGray /DefaultRGB [/DeviceN [/A /B /C] /DeviceRGB %d 0 R] >>", def_fn)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	tl := px_rgba(&fb, 16, 16)
+	testing.expect(t, abs(int(tl[0]) - int(tl[1])) <= 2 && abs(int(tl[0]) - 128) <= 8, "/RGB resource overrode inline RGB name")
+
+	tr := px_rgba(&fb, 48, 16)
+	// /DefaultRGB mapped rg (1, 0, 0) via { 3 1 roll pop 0 } -> (0, 1, 0) pure green!
+	testing.expect(t, tr[0] <= 5 && tr[1] >= 245 && tr[2] <= 5, "/DefaultRGB redirected rg cleanly without infinite recursion")
+
+	bl := px_rgba(&fb, 16, 48)
+	testing.expect(t, bl[2] >= 245 && bl[0] <= 5 && bl[1] <= 5, "Inline image [/I /RGB ...] retained inline abbreviations")
+}
+
+@(test)
+test_deep_nested_350_forms_and_oc_visibility :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// Leaf form draws green quad over [0..50, 0..100]; wrap in 350 nested Form XObjects (> old 64 limit).
+	leaf_id := builder_add_stream(&b, "/Subtype /Form /BBox [0 0 100 100]", transmute([]u8)string("0 1 0 rg 0 0 50 100 re f"))
+	cur_id := leaf_id
+	for _ in 0..<350 {
+		body := fmt.tprintf("/F Do")
+		res := fmt.tprintf("/XObject << /F %d 0 R >>", cur_id)
+		cur_id = builder_add_stream(&b, fmt.tprintf("/Subtype /Form /BBox [0 0 100 100] /Resources << %s >>", res), transmute([]u8)body)
+	}
+
+	oc_off := builder_add_obj(&b, "<< /Type /OCG /Name (HiddenLayer) >>")
+	oc_on := builder_add_obj(&b, "<< /Type /OCG /Name (VisibleLayer) >>")
+
+	// Hidden Form XObject & hidden Image XObject & hidden Annotation vs visible /OC Annotation
+	hid_form := builder_add_stream(&b, fmt.tprintf("/Subtype /Form /BBox [0 0 100 100] /OC %d 0 R", oc_off), transmute([]u8)string("1 0 0 rg 50 0 50 100 re f"))
+	hid_img := builder_add_stream(&b, fmt.tprintf("/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /OC %d 0 R", oc_off), []u8{255, 0, 0})
+
+	ap_hid := builder_add_stream(&b, "/Subtype /Form /BBox [0 0 20 20]", transmute([]u8)string("1 0 0 rg 0 0 20 20 re f"))
+	ap_vis := builder_add_stream(&b, "/Subtype /Form /BBox [0 0 20 20]", transmute([]u8)string("0 0 1 rg 0 0 20 20 re f"))
+	annot_hid := builder_add_obj(&b, fmt.tprintf("<< /Type /Annot /Subtype /Widget /Rect [60 10 90 40] /OC %d 0 R /AP << /N %d 0 R >> >>", oc_off, ap_hid))
+	annot_vis := builder_add_obj(&b, fmt.tprintf("<< /Type /Annot /Subtype /Widget /Rect [60 60 90 90] /OC %d 0 R /AP << /N %d 0 R >> >>", oc_on, ap_vis))
+
+	cs := "1 1 1 rg 0 0 100 100 re f /Deep Do /HidF Do q 50 0 0 50 50 0 cm /HidI Do Q"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+
+	res := fmt.tprintf("/XObject << /Deep %d 0 R /HidF %d 0 R /HidI %d 0 R >>", cur_id, hid_form, hid_img)
+	extra_page := fmt.tprintf("/Annots [%d 0 R %d 0 R]", annot_hid, annot_vis)
+	extra_cat := fmt.tprintf("/OCProperties << /OCGs [%d 0 R %d 0 R] /D << /BaseState /ON /OFF [%d 0 R] >> >>", oc_off, oc_on, oc_off)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id), extra_page, extra_cat)
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	left := px_rgba(&fb, 16, 32)
+	testing.expect(t, left[1] >= 250 && left[0] <= 5 && left[2] <= 5, "350-deep nested Form XObject rendered green")
+
+	// Right bottom [60..90, 10..40] (top-down y ~ 48) had hidden Form, hidden Image, hidden Annot -> stays white!
+	bot_r := px_rgba(&fb, 48, 48)
+	testing.expect(t, bot_r[0] >= 250 && bot_r[1] >= 250 && bot_r[2] >= 250, "Hidden /OC Form, Image, and Annotation suppressed")
+
+	// Right top [60..90, 60..90] (top-down y ~ 16) has visible /OC Annot -> blue!
+	top_r := px_rgba(&fb, 48, 16)
+	testing.expect(t, top_r[2] >= 250 && top_r[0] <= 5 && top_r[1] <= 5, "Visible /OC Annotation rendered blue")
+}
+
+@(test)
+test_compound_fill_stroke_knockout_and_type3_tr3 :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// Knockout group B operator: blue backdrop (0, 0, 255), fill red (255, 0, 0) @ ca=0.9, stroke green (0, 255, 0) @ CA=0.4!
+	// Inside overlap stroke area: green @ 0.4 knocks out red fill and composites directly onto blue backdrop:
+	//   G = 255 * 0.4 = 102, B = 255 * 0.6 = 153, R = 0!
+	// (Without knockout, red would bleed through giving R = 255 * 0.9 * 0.6 ~ 138!)
+	gs_ko := builder_add_obj(&b, "<< /Type /ExtGState /ca 0.9 /CA 0.4 >>")
+
+	// Type 3 glyph 'A' painted red rectangle; drawn with '3 Tr' (Invisible mode, which MUST be ignored for Type 3 per ISO §9.3.6).
+	char_a := builder_add_stream(&b, "", transmute([]u8)string("500 0 d0 1 0 0 rg 50 50 700 700 re f"))
+	t3_font := builder_add_obj(&b, fmt.tprintf(
+		"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /FirstChar 65 /LastChar 65 /Widths [500] /CharProcs << /A %d 0 R >> /Encoding << /Type /Encoding /Differences [65 /A] >> >>",
+		char_a,
+	))
+
+	cs := "0 0 1 rg 0 0 100 100 re f " +
+		"q /GS_KO gs 1 0 0 rg 0 1 0 RG 20 w 0 50 100 50 re B Q " +
+		"BT /T3 40 Tf 3 Tr 10 10 Td (A) Tj ET"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+
+	res := fmt.tprintf("/ExtGState << /GS_KO %d 0 R >> /Font << /T3 %d 0 R >>", gs_ko, t3_font)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 100
+	opts.height_px = 100
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	// Center of top stroke (x=50, PDF y=100-50=50 -> wait rect is y=[50..100], bottom edge at PDF y=50, dev y=50; completely inside stroke center y=50!)
+	ko_px := px_rgba(&fb, 50, 50)
+	testing.expect(t, ko_px[0] <= 5, "Knockout stroke knocked out red fill completely")
+	testing.expect(t, abs(int(ko_px[1]) - 102) <= 5 && abs(int(ko_px[2]) - 153) <= 5, "Knockout stroke blended cleanly against initial blue backdrop")
+
+	// Type 3 'A' at PDF [10..38, 10..38] -> dev x=24, y=76
+	t3_px := px_rgba(&fb, 24, 76)
+	testing.expect(t, t3_px[0] >= 250 && t3_px[1] <= 5 && t3_px[2] <= 5, "Type 3 glyph rendered despite 3 Tr invisible text mode")
+}
+
+@(test)
+test_extgstate_font_and_stitching_1500_segments :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// 1. ExtGState /Font [font_ref 40] selects Type3 glyph without Tf operator!
+	char_a := builder_add_stream(&b, "", transmute([]u8)string("1000 0 d0 0 0 1 rg 0 0 1000 1000 re f"))
+	t3_font := builder_add_obj(&b, fmt.tprintf(
+		"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /FirstChar 65 /LastChar 65 /Widths [1000] /CharProcs << /A %d 0 R >> /Encoding << /Type /Encoding /Differences [65 /A] >> >>",
+		char_a,
+	))
+	gs_font := builder_add_obj(&b, fmt.tprintf("<< /Type /ExtGState /Font [%d 0 R 40] >>", t3_font))
+
+	// 2. Type 3 Stitching Function with 1,500 segments (> old 256 limit!) used inside Type 2 Axial Shading!
+	// Left half x=[0..0.5]: red-ish/green ramp; right half x in last segment -> green!
+	seg_fn := builder_add_obj(&b, "<< /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 1 0] /N 1.0 >>")
+	sb_f: strings.Builder
+	strings.builder_init(&sb_f)
+	defer strings.builder_destroy(&sb_f)
+	sb_b: strings.Builder
+	strings.builder_init(&sb_b)
+	defer strings.builder_destroy(&sb_b)
+	sb_e: strings.Builder
+	strings.builder_init(&sb_e)
+	defer strings.builder_destroy(&sb_e)
+
+	n_segs :: 1500
+	for i in 0..<n_segs {
+		if i > 0 { strings.write_byte(&sb_f, ' ') }
+		fmt.sbprintf(&sb_f, "%d 0 R", seg_fn)
+		if i < n_segs - 1 {
+			if i > 0 { strings.write_byte(&sb_b, ' ') }
+			fmt.sbprintf(&sb_b, "%.6f", f64(i + 1) / f64(n_segs))
+		}
+		if i > 0 { strings.write_byte(&sb_e, ' ') }
+		strings.write_string(&sb_e, "0 1")
+	}
+	stitch_fn := builder_add_obj(&b, fmt.tprintf(
+		"<< /FunctionType 3 /Domain [0 1] /Functions [%s] /Bounds [%s] /Encode [%s] >>",
+		strings.to_string(sb_f), strings.to_string(sb_b), strings.to_string(sb_e),
+	))
+	shading_id := builder_add_obj(&b, fmt.tprintf(
+		"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [50 0 100 0] /Function %d 0 R /Extend [false false] >>",
+		stitch_fn,
+	))
+
+	cs := "1 1 1 rg 0 0 100 100 re f " +
+		"/GS_F gs BT 5 5 Td (A) Tj ET " +
+		"q 50 0 50 100 re W n /SH2 sh Q"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+
+	res := fmt.tprintf("/ExtGState << /GS_F %d 0 R >> /Shading << /SH2 %d 0 R >>", gs_font, shading_id)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	// Blue square from ExtGState /Font [t3_font 40] at bottom-left PDF [5..45, 5..45] -> dev x=16, y=48
+	f_px := px_rgba(&fb, 16, 48)
+	testing.expect(t, f_px[2] >= 250 && f_px[0] <= 5 && f_px[1] <= 5, "ExtGState /Font selected Type3 font and size")
+
+	// Green shading from 1500-segment Type 3 Stitching function at right half x=48, y=32
+	s_px := px_rgba(&fb, 48, 32)
+	testing.expect(t, s_px[1] >= 250 && s_px[0] <= 5 && s_px[2] <= 5, "1500-segment Type 3 Stitching function evaluated cleanly")
+}
+
+@(test)
+test_pattern_clean_gstate_no_double_alpha_and_nested_base_ctm :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// 1. Alpha isolation (baldosa): outer stream sets 0.5 ca BEFORE /PatA scn; PatA must compile with ca=1.0 -> total alpha 0.5 (~128 red over white -> 255*0.5+255*0.5=255 R, 128 GB)!
+	// Wait simpler over BLACK backdrop [0..50, 0..100]: 0.5 alpha red = (128, 0, 0), whereas buggy 0.25 double-alpha = (64, 0, 0)!
+	pat_a := builder_add_stream(&b, "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10", transmute([]u8)string("1 0 0 rg 0 0 10 10 re f"))
+
+	// 2. Nested patterns (mosaico_y_trazo / mosaicos_encadenados):
+	// Inner pattern: XStep 20, YStep 20, fills left [0..10, 0..20] green, leaves right [10..20] transparent!
+	// Outer pattern: XStep 20, YStep 20, paints Inner pattern across full [0..20, 0..20] tile!
+	// Page scales coordinates via Matrix [0.5 0 0 0.5 ...] OR renders on 200x200 FB (page_ctm = 2.0)!
+	// If nested base_ctm wrongly inherited page_ctm (scale 2x), inner tile would double-scale to [0..20] covering the right half!
+	pat_inner := builder_add_stream(&b, "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] /XStep 20 /YStep 20", transmute([]u8)string("0 1 0 rg 0 0 10 20 re f"))
+	pat_outer := builder_add_stream(&b, fmt.tprintf("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] /XStep 20 /YStep 20 /Resources << /Pattern << /PIn %d 0 R >> >>", pat_inner), transmute([]u8)string("/Pattern cs /PIn scn 0 0 20 20 re f"))
+
+	gs_half := builder_add_obj(&b, "<< /Type /ExtGState /ca 0.5 >>")
+	cs := "0 0 0 rg 0 0 100 100 re f " +
+		"q /GS_H gs /Pattern cs /PatA scn 0 0 50 100 re f Q " +
+		"q /Pattern cs /PatOut scn 50 0 50 100 re f Q"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+
+	res := fmt.tprintf("/ExtGState << /GS_H %d 0 R >> /Pattern << /PatA %d 0 R /PatOut %d 0 R >>", gs_half, pat_a, pat_outer)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	// Render at 200x200 so page_ctm = 2.0 (catches page_ctm double-multiplication cleanly!)
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 200
+	opts.height_px = 200
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	// Left half [0..50pt -> 0..100px]: single 0.5 alpha red over black -> R ~ 128!
+	a_px := px_rgba(&fb, 50, 100)
+	testing.expect(t, a_px[0] >= 118 && a_px[0] <= 138 && a_px[1] <= 5, "Pattern stream started with clean alpha=1.0 without outer ca double-multiplication")
+
+	// Nested pattern starts at x=50pt -> 100px; outer tile period is 20pt=40px -> first inner green stripe is [60..70pt -> 120..140px] (PDF x mod 20 in [0..10]), gap is [50..60pt -> 100..120px] (PDF x=55 -> 55 mod 20 = 15 >= 10 -> black gap!)
+	// Wait: phase alignment in PDF pattern space is relative to PDF origin x=0:
+	// [60..70pt] = 60 mod 20 = 0..10 -> GREEN; [70..80pt] = 70 mod 20 = 10..20 -> BLACK!
+	in_green := px_rgba(&fb, 130, 100) // x=65pt -> 65 mod 20 = 5 -> GREEN!
+	in_gap   := px_rgba(&fb, 150, 100) // x=75pt -> 75 mod 20 = 15 -> BLACK!
+	testing.expect(t, in_green[1] >= 250 && in_green[0] <= 5, "Nested inner pattern painted green stripe at single page CTM scale")
+	testing.expect(t, in_gap[0] <= 5 && in_gap[1] <= 5 && in_gap[2] <= 5, "Nested inner pattern gap stayed aligned without double-CTM scaling")
+}
+
+@(test)
+test_high_res_smask_on_1x1_base_image_and_prefiltered_dct :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// 1. 1x1 solid red image with 64x64 split SMask (left 32 cols = 255 opaque, right 32 cols = 0 transparent).
+	smask_raw := make([]u8, 64 * 64, context.temp_allocator)
+	for y in 0..<64 {
+		for x in 0..<32 {
+			smask_raw[y * 64 + x] = 255
+		}
+	}
+	sm_id := builder_add_stream(&b, "/Subtype /Image /Width 64 /Height 64 /BitsPerComponent 8 /ColorSpace /DeviceGray", smask_raw)
+	base_im_id := builder_add_stream(&b, fmt.tprintf("/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /SMask %d 0 R", sm_id), []u8{255, 0, 0})
+
+	// 2. Multi-filter [/FlateDecode /DCTDecode] small 8x8 solid image AND >16 MiB 2400x2400 giant image (2400*2400*3 = 17.28 MB > 16 MB)!
+	jpg_small := _make_solid_dct_jpeg(8, 8)
+	defer delete(jpg_small)
+	fl_jpg_small := zlib_store_compress(jpg_small)
+	defer delete(fl_jpg_small)
+	dct_sm_id := builder_add_stream(&b, "/Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter [/FlateDecode /DCTDecode]", fl_jpg_small)
+
+	jpg_big := _make_solid_dct_jpeg(2400, 2400)
+	defer delete(jpg_big)
+	fl_jpg_big := zlib_store_compress(jpg_big)
+	defer delete(fl_jpg_big)
+	dct_big_id := builder_add_stream(&b, "/Subtype /Image /Width 2400 /Height 2400 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter [/FlateDecode /DCTDecode]", fl_jpg_big)
+
+	cs := "0 0 1 rg 0 0 100 100 re f " +
+		"q 50 0 0 100 0 0 cm /BaseIm Do Q " +
+		"q 50 0 0 50 50 50 cm /DctSm Do Q " +
+		"q 50 0 0 50 50 0 cm /DctBig Do Q"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+
+	res := fmt.tprintf("/XObject << /BaseIm %d 0 R /DctSm %d 0 R /DctBig %d 0 R >>", base_im_id, dct_sm_id, dct_big_id)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	// [0..25pt -> 0..16px]: SMask left half opaque -> red! [25..50pt -> 16..32px]: SMask right half transparent -> blue backdrop!
+	sm_left  := px_rgba(&fb, 8, 32)
+	sm_right := px_rgba(&fb, 24, 32)
+	testing.expect(t, sm_left[0] >= 250 && sm_left[2] <= 5, "64x64 SMask preserved left opaque stripe on 1x1 base image")
+	testing.expect(t, sm_right[2] >= 250 && sm_right[0] <= 5, "64x64 SMask preserved right transparent stripe on 1x1 base image")
+
+	// Pre-filtered DCT images should be bright orange-red (R > 200, G ~ 50..110, B < 25)
+	d_sm := px_rgba(&fb, 48, 16)
+	d_bg := px_rgba(&fb, 48, 48)
+	testing.expect(t, d_sm[0] >= 200 && d_sm[2] <= 25, "[/FlateDecode /DCTDecode] small JPEG decoded")
+	testing.expect(t, d_bg[0] >= 200 && d_bg[2] <= 25, "[/FlateDecode /DCTDecode] >16MiB 2400x2400 JPEG downscaled & decoded")
+}
+
+@(test)
+test_encrypted_single_contents_ref_rc4_and_aes128 :: proc(t: ^testing.T) {
+	id_bytes := [16]u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	id_hex := _to_hex_upper(id_bytes[:])
+	plain_cs := "0 1 0 rg 0 0 100 100 re f"
+
+	// Helper to build encrypted single-/Contents-ref PDF with custom trailer /Encrypt + /ID
+	build_encrypted := proc(id_hex: string, enc_dict_body: string, enc_stream: []u8) -> []u8 {
+		objs := [6]string{
+			fmt.tprintf("<< /Type /Catalog /Pages 2 0 R >>"),
+			fmt.tprintf("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+			fmt.tprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>"),
+			"",
+			enc_dict_body,
+			"",
+		}
+		buf := make([dynamic]u8, 0, 1024)
+		append(&buf, ..transmute([]u8)string("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n"))
+		offs: [5]int
+		for idx in 0..<5 {
+			offs[idx] = len(buf)
+			append(&buf, ..transmute([]u8)fmt.tprintf("%d 0 obj\n", idx + 1))
+			if idx == 3 {
+				append(&buf, ..transmute([]u8)fmt.tprintf("<< /Length %d >>\nstream\n", len(enc_stream)))
+				append(&buf, ..enc_stream)
+				append(&buf, ..transmute([]u8)string("\nendstream"))
+			} else {
+				append(&buf, ..transmute([]u8)objs[idx])
+			}
+			append(&buf, ..transmute([]u8)string("\nendobj\n"))
+		}
+		xref_off := len(buf)
+		append(&buf, ..transmute([]u8)string("xref\n0 6\n0000000000 65535 f \n"))
+		for o in offs {
+			append(&buf, ..transmute([]u8)fmt.tprintf("%010d 00000 n \n", o))
+		}
+		append(&buf, ..transmute([]u8)fmt.tprintf("trailer\n<< /Size 6 /Root 1 0 R /Encrypt 5 0 R /ID [<%s> <%s>] >>\nstartxref\n%d\n%%%%EOF\n", id_hex, id_hex, xref_off))
+		return buf[:]
+	}
+
+	// 1. RC4-40 (V=1, R=2) with single /Contents 4 0 R
+	{
+		o_val, u_val, fkey := _derive_pdf_file_key(2, 5, id_bytes[:])
+		okey := _derive_obj_key(fkey, 4, false)
+		enc_cs := _test_rc4(okey, transmute([]u8)plain_cs)
+		enc_dict := fmt.tprintf("<< /Filter /Standard /V 1 /R 2 /Length 40 /P -4 /O <%s> /U <%s> >>", _to_hex_upper(o_val[:]), _to_hex_upper(u_val[:]))
+		pdf_data := build_encrypted(id_hex, enc_dict, enc_cs)
+		defer delete(pdf_data)
+
+		doc, derr := pdf.open_bytes(pdf_data)
+		testing.expect_value(t, derr, pdf.Error.None)
+		defer pdf.close(&doc)
+
+		fb: raster.Framebuffer
+		opts := engine.DEFAULT_RENDER_OPTIONS
+		opts.width_px = 32
+		opts.height_px = 32
+		_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+		testing.expect_value(t, rerr, engine.Engine_Error.None)
+		defer raster.framebuffer_destroy(&fb)
+
+		px := px_rgba(&fb, 16, 16)
+		testing.expect(t, px[1] >= 250 && px[0] <= 5 && px[2] <= 5, "Encrypted RC4 single /Contents Obj_Ref decrypted and painted green")
+	}
+
+	// 2. AES-128 (V=4, R=4, /AESV2) with single /Contents 4 0 R
+	{
+		o_val, u_val, fkey := _derive_pdf_file_key(4, 16, id_bytes[:])
+		okey := _derive_obj_key(fkey, 4, true)
+		iv := [16]u8{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F}
+		enc_cs := _aes_cbc_encrypt_with_iv(okey, iv, transmute([]u8)plain_cs)
+		enc_dict := fmt.tprintf("<< /Filter /Standard /V 4 /R 4 /Length 128 /P -4 /O <%s> /U <%s> /CF << /StdCF << /CFM /AESV2 /AuthEvent /DocOpen /Length 16 >> >> /StmF /StdCF /StrF /StdCF >>", _to_hex_upper(o_val[:]), _to_hex_upper(u_val[:]))
+		pdf_data := build_encrypted(id_hex, enc_dict, enc_cs)
+		defer delete(pdf_data)
+
+		doc, derr := pdf.open_bytes(pdf_data)
+		testing.expect_value(t, derr, pdf.Error.None)
+		defer pdf.close(&doc)
+
+		fb: raster.Framebuffer
+		opts := engine.DEFAULT_RENDER_OPTIONS
+		opts.width_px = 32
+		opts.height_px = 32
+		_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+		testing.expect_value(t, rerr, engine.Engine_Error.None)
+		defer raster.framebuffer_destroy(&fb)
+
+		px := px_rgba(&fb, 16, 16)
+		testing.expect(t, px[1] >= 250 && px[0] <= 5 && px[2] <= 5, "Encrypted AES-128 single /Contents Obj_Ref decrypted and painted green")
+	}
+}

@@ -47,78 +47,92 @@ CJK_CMap_Info :: struct {
 cjk_cmap_lookup_info :: proc "contextless" (name: string) -> (info: CJK_CMap_Info, ok: bool) {
 	switch name {
 	case "Identity-H":
-		return CJK_CMap_Info{name, .Identity, .Identity, .Horizontal, false, false}, true
+		return CJK_CMap_Info{"Identity-H", .Identity, .Identity, .Horizontal, false, false}, true
 	case "Identity-V":
-		return CJK_CMap_Info{name, .Identity, .Identity, .Vertical, false, false}, true
+		return CJK_CMap_Info{"Identity-V", .Identity, .Identity, .Vertical, false, false}, true
 
 	case "UniJIS-UCS2-H":
-		return CJK_CMap_Info{name, .UniJIS_UCS2, .Japan1, .Horizontal, false, false}, true
+		return CJK_CMap_Info{"UniJIS-UCS2-H", .UniJIS_UCS2, .Japan1, .Horizontal, false, false}, true
 	case "UniJIS-UCS2-V":
-		return CJK_CMap_Info{name, .UniJIS_UCS2, .Japan1, .Vertical, false, false}, true
+		return CJK_CMap_Info{"UniJIS-UCS2-V", .UniJIS_UCS2, .Japan1, .Vertical, false, false}, true
 	case "UniJIS-UCS2-HW-H":
-		return CJK_CMap_Info{name, .UniJIS_UCS2, .Japan1, .Horizontal, false, true}, true
+		return CJK_CMap_Info{"UniJIS-UCS2-HW-H", .UniJIS_UCS2, .Japan1, .Horizontal, false, true}, true
 	case "UniJIS-UCS2-HW-V":
-		return CJK_CMap_Info{name, .UniJIS_UCS2, .Japan1, .Vertical, false, true}, true
+		return CJK_CMap_Info{"UniJIS-UCS2-HW-V", .UniJIS_UCS2, .Japan1, .Vertical, false, true}, true
 	case "UniJIS-UTF16-H":
-		return CJK_CMap_Info{name, .UniJIS_UCS2, .Japan1, .Horizontal, true, false}, true
+		return CJK_CMap_Info{"UniJIS-UTF16-H", .UniJIS_UCS2, .Japan1, .Horizontal, true, false}, true
 	case "UniJIS-UTF16-V":
-		return CJK_CMap_Info{name, .UniJIS_UCS2, .Japan1, .Vertical, true, false}, true
+		return CJK_CMap_Info{"UniJIS-UTF16-V", .UniJIS_UCS2, .Japan1, .Vertical, true, false}, true
 
 	case "UniGB-UCS2-H":
-		return CJK_CMap_Info{name, .UniGB_UCS2, .GB1, .Horizontal, false, false}, true
+		return CJK_CMap_Info{"UniGB-UCS2-H", .UniGB_UCS2, .GB1, .Horizontal, false, false}, true
 	case "UniGB-UCS2-V":
-		return CJK_CMap_Info{name, .UniGB_UCS2, .GB1, .Vertical, false, false}, true
+		return CJK_CMap_Info{"UniGB-UCS2-V", .UniGB_UCS2, .GB1, .Vertical, false, false}, true
 	case "UniGB-UTF16-H":
-		return CJK_CMap_Info{name, .UniGB_UCS2, .GB1, .Horizontal, true, false}, true
+		return CJK_CMap_Info{"UniGB-UTF16-H", .UniGB_UCS2, .GB1, .Horizontal, true, false}, true
 	case "UniGB-UTF16-V":
-		return CJK_CMap_Info{name, .UniGB_UCS2, .GB1, .Vertical, true, false}, true
+		return CJK_CMap_Info{"UniGB-UTF16-V", .UniGB_UCS2, .GB1, .Vertical, true, false}, true
 
 	case "UniCNS-UCS2-H":
-		return CJK_CMap_Info{name, .UniCNS_UCS2, .CNS1, .Horizontal, false, false}, true
+		return CJK_CMap_Info{"UniCNS-UCS2-H", .UniCNS_UCS2, .CNS1, .Horizontal, false, false}, true
 	case "UniCNS-UCS2-V":
-		return CJK_CMap_Info{name, .UniCNS_UCS2, .CNS1, .Vertical, false, false}, true
+		return CJK_CMap_Info{"UniCNS-UCS2-V", .UniCNS_UCS2, .CNS1, .Vertical, false, false}, true
 	case "UniCNS-UTF16-H":
-		return CJK_CMap_Info{name, .UniCNS_UCS2, .CNS1, .Horizontal, true, false}, true
+		return CJK_CMap_Info{"UniCNS-UTF16-H", .UniCNS_UCS2, .CNS1, .Horizontal, true, false}, true
 	case "UniCNS-UTF16-V":
-		return CJK_CMap_Info{name, .UniCNS_UCS2, .CNS1, .Vertical, true, false}, true
+		return CJK_CMap_Info{"UniCNS-UTF16-V", .UniCNS_UCS2, .CNS1, .Vertical, true, false}, true
 
 	case "UniKS-UCS2-H":
-		return CJK_CMap_Info{name, .UniKS_UCS2, .Korea1, .Horizontal, false, false}, true
+		return CJK_CMap_Info{"UniKS-UCS2-H", .UniKS_UCS2, .Korea1, .Horizontal, false, false}, true
 	case "UniKS-UCS2-V":
-		return CJK_CMap_Info{name, .UniKS_UCS2, .Korea1, .Vertical, false, false}, true
+		return CJK_CMap_Info{"UniKS-UCS2-V", .UniKS_UCS2, .Korea1, .Vertical, false, false}, true
 	case "UniKS-UTF16-H":
-		return CJK_CMap_Info{name, .UniKS_UCS2, .Korea1, .Horizontal, true, false}, true
+		return CJK_CMap_Info{"UniKS-UTF16-H", .UniKS_UCS2, .Korea1, .Horizontal, true, false}, true
 	case "UniKS-UTF16-V":
-		return CJK_CMap_Info{name, .UniKS_UCS2, .Korea1, .Vertical, true, false}, true
+		return CJK_CMap_Info{"UniKS-UTF16-V", .UniKS_UCS2, .Korea1, .Vertical, true, false}, true
 
-	case "90ms-RKSJ-H", "90msp-RKSJ-H", "83pv-RKSJ-H":
-		return CJK_CMap_Info{name, .RKSJ_90ms, .Japan1, .Horizontal, false, false}, true
-	case "90ms-RKSJ-V", "90msp-RKSJ-V":
-		return CJK_CMap_Info{name, .RKSJ_90ms, .Japan1, .Vertical, false, false}, true
+	case "90ms-RKSJ-H":
+		return CJK_CMap_Info{"90ms-RKSJ-H", .RKSJ_90ms, .Japan1, .Horizontal, false, false}, true
+	case "90msp-RKSJ-H":
+		return CJK_CMap_Info{"90msp-RKSJ-H", .RKSJ_90ms, .Japan1, .Horizontal, false, false}, true
+	case "83pv-RKSJ-H":
+		return CJK_CMap_Info{"83pv-RKSJ-H", .RKSJ_90ms, .Japan1, .Horizontal, false, false}, true
+	case "90ms-RKSJ-V":
+		return CJK_CMap_Info{"90ms-RKSJ-V", .RKSJ_90ms, .Japan1, .Vertical, false, false}, true
+	case "90msp-RKSJ-V":
+		return CJK_CMap_Info{"90msp-RKSJ-V", .RKSJ_90ms, .Japan1, .Vertical, false, false}, true
 
 	case "EUC-H":
-		return CJK_CMap_Info{name, .EUC_JP, .Japan1, .Horizontal, false, false}, true
+		return CJK_CMap_Info{"EUC-H", .EUC_JP, .Japan1, .Horizontal, false, false}, true
 	case "EUC-V":
-		return CJK_CMap_Info{name, .EUC_JP, .Japan1, .Vertical, false, false}, true
+		return CJK_CMap_Info{"EUC-V", .EUC_JP, .Japan1, .Vertical, false, false}, true
 
 	case "GBK-EUC-H":
-		return CJK_CMap_Info{name, .GBK_EUC, .GB1, .Horizontal, false, false}, true
+		return CJK_CMap_Info{"GBK-EUC-H", .GBK_EUC, .GB1, .Horizontal, false, false}, true
 	case "GBK-EUC-V":
-		return CJK_CMap_Info{name, .GBK_EUC, .GB1, .Vertical, false, false}, true
+		return CJK_CMap_Info{"GBK-EUC-V", .GBK_EUC, .GB1, .Vertical, false, false}, true
 
-	case "B5pc-H", "ETen-B5-H":
-		return CJK_CMap_Info{name, .B5pc, .CNS1, .Horizontal, false, false}, true
-	case "B5pc-V", "ETen-B5-V":
-		return CJK_CMap_Info{name, .B5pc, .CNS1, .Vertical, false, false}, true
+	case "B5pc-H":
+		return CJK_CMap_Info{"B5pc-H", .B5pc, .CNS1, .Horizontal, false, false}, true
+	case "ETen-B5-H":
+		return CJK_CMap_Info{"ETen-B5-H", .B5pc, .CNS1, .Horizontal, false, false}, true
+	case "B5pc-V":
+		return CJK_CMap_Info{"B5pc-V", .B5pc, .CNS1, .Vertical, false, false}, true
+	case "ETen-B5-V":
+		return CJK_CMap_Info{"ETen-B5-V", .B5pc, .CNS1, .Vertical, false, false}, true
 
-	case "KSCms-UHC-H", "KSC-EUC-H":
-		return CJK_CMap_Info{name, .KSCms_UHC, .Korea1, .Horizontal, false, false}, true
-	case "KSCms-UHC-V", "KSC-EUC-V":
-		return CJK_CMap_Info{name, .KSCms_UHC, .Korea1, .Vertical, false, false}, true
+	case "KSCms-UHC-H":
+		return CJK_CMap_Info{"KSCms-UHC-H", .KSCms_UHC, .Korea1, .Horizontal, false, false}, true
+	case "KSC-EUC-H":
+		return CJK_CMap_Info{"KSC-EUC-H", .KSCms_UHC, .Korea1, .Horizontal, false, false}, true
+	case "KSCms-UHC-V":
+		return CJK_CMap_Info{"KSCms-UHC-V", .KSCms_UHC, .Korea1, .Vertical, false, false}, true
+	case "KSC-EUC-V":
+		return CJK_CMap_Info{"KSC-EUC-V", .KSCms_UHC, .Korea1, .Vertical, false, false}, true
 	case "KSCms-UHC-HW-H":
-		return CJK_CMap_Info{name, .KSCms_UHC, .Korea1, .Horizontal, false, true}, true
+		return CJK_CMap_Info{"KSCms-UHC-HW-H", .KSCms_UHC, .Korea1, .Horizontal, false, true}, true
 	case "KSCms-UHC-HW-V":
-		return CJK_CMap_Info{name, .KSCms_UHC, .Korea1, .Vertical, false, true}, true
+		return CJK_CMap_Info{"KSCms-UHC-HW-V", .KSCms_UHC, .Korea1, .Vertical, false, true}, true
 	}
 	return {}, false
 }
@@ -129,9 +143,28 @@ cjk_cmap_is_predefined :: proc "contextless" (name: string) -> bool {
 	return ok
 }
 
-// Populates `cm` with spec-exact codespaces, writing mode, and baseline CID/Unicode ranges
+@(private="package")
+_add_cjk_cid_table :: proc(cm: ^CMap_Table, entries: []_CJK_CID_Range) -> Font_Error {
+	for e in entries {
+		_cmap_add_cid_range(cm, u64(e.lo), u64(e.hi), 2, u32(e.cid)) or_return
+	}
+	return .None
+}
+
+// Populates `cm` with spec-exact codespaces, writing mode, and baseline + full 2-byte CID tables
 // for a predefined PDF CJK CMap name.
 cjk_cmap_build :: proc(cm: ^CMap_Table, name: string, allocator := context.allocator) -> (info: CJK_CMap_Info, err: Font_Error) {
+	return _cjk_cmap_populate(cm, name, init_empty = true, build_indices = true, allocator = allocator)
+}
+
+@(private="package")
+_cjk_cmap_populate :: proc(
+	cm: ^CMap_Table,
+	name: string,
+	init_empty := true,
+	build_indices := true,
+	allocator := context.allocator,
+) -> (info: CJK_CMap_Info, err: Font_Error) {
 	if cm == nil {
 		return {}, .Invalid_Argument
 	}
@@ -142,12 +175,28 @@ cjk_cmap_build :: proc(cm: ^CMap_Table, name: string, allocator := context.alloc
 	}
 
 	if info.kind == .Identity {
-		cmap_init_identity(cm, vertical = info.wmode == .Vertical, allocator = allocator) or_return
+		if init_empty {
+			cmap_init_identity(cm, vertical = info.wmode == .Vertical, allocator = allocator) or_return
+			return info, .None
+		}
+		cm.wmode = info.wmode
+		cm.is_identity = true
+		_cmap_add_codespace(cm, {0x00, 0x00}, {0xFF, 0xFF}) or_return
+		if build_indices {
+			_cmap_build_indices(cm)
+		}
 		return info, .None
 	}
 
-	_cmap_init_empty(cm, info.name, info.wmode, is_identity = false, arena_cap = 16 * 1024, allocator = allocator) or_return
-	defer if err != .None {
+	if init_empty {
+		_cmap_init_empty(cm, info.name, info.wmode, is_identity = false, arena_cap = 16 * 1024, allocator = allocator) or_return
+	} else {
+		if len(cm.name) == 0 {
+			cm.name = info.name
+		}
+		cm.wmode = info.wmode
+	}
+	defer if err != .None && init_empty {
 		cmap_destroy(cm)
 	}
 
@@ -189,17 +238,26 @@ cjk_cmap_build :: proc(cm: ^CMap_Table, name: string, allocator := context.alloc
 		_cmap_add_codespace(cm, {0xE0, 0x80}, {0xFC, 0xFC}) or_return
 		_cmap_add_cid_range(cm, 0x20, 0x7E, 1, 1) or_return
 		_cmap_add_cid_range(cm, 0xA1, 0xDF, 1, 326) or_return
-		_cmap_add_cid_range(cm, 0x8140, 0x8140, 2, 633) or_return
+		if info.name == "83pv-RKSJ-H" {
+			_add_cjk_cid_table(cm, CJK_83PV_RKSJ_H_RANGES[:]) or_return
+		} else {
+			_add_cjk_cid_table(cm, CJK_90MS_RKSJ_H_RANGES[:]) or_return
+			if info.wmode == .Vertical {
+				_add_cjk_cid_table(cm, CJK_90MS_RKSJ_V_OVERRIDES[:]) or_return
+			}
+		}
 
 	case .EUC_JP:
 		// EUC-JP: ASCII (1 byte), SS2 halfwidth kana 0x8E (2 bytes), JIS X 0208 (2 bytes), SS3 0x8F (3 bytes)
 		_cmap_add_codespace(cm, {0x00}, {0x80}) or_return
-		_cmap_add_codespace(cm, {0x8E, 0xA1}, {0x8E, 0xDF}) or_return
+		_cmap_add_codespace(cm, {0x8E, 0xA0}, {0x8E, 0xDF}) or_return
 		_cmap_add_codespace(cm, {0xA1, 0xA1}, {0xFE, 0xFE}) or_return
 		_cmap_add_codespace(cm, {0x8F, 0xA1, 0xA1}, {0x8F, 0xFE, 0xFE}) or_return
 		_cmap_add_cid_range(cm, 0x20, 0x7E, 1, 1) or_return
-		_cmap_add_cid_range(cm, 0x8EA1, 0x8EDF, 2, 326) or_return
-		_cmap_add_cid_range(cm, 0xA1A1, 0xA1A1, 2, 633) or_return
+		_add_cjk_cid_table(cm, CJK_EUC_H_RANGES[:]) or_return
+		if info.wmode == .Vertical {
+			_add_cjk_cid_table(cm, CJK_EUC_V_OVERRIDES[:]) or_return
+		}
 
 	case .GBK_EUC:
 		// GBK / CP936
@@ -207,24 +265,52 @@ cjk_cmap_build :: proc(cm: ^CMap_Table, name: string, allocator := context.alloc
 		_cmap_add_codespace(cm, {0x81, 0x40}, {0xFE, 0x7E}) or_return
 		_cmap_add_codespace(cm, {0x81, 0x80}, {0xFE, 0xFE}) or_return
 		_cmap_add_cid_range(cm, 0x20, 0x7E, 1, 1) or_return
+		_add_cjk_cid_table(cm, CJK_GBK_EUC_H_RANGES[:]) or_return
+		if info.wmode == .Vertical {
+			_add_cjk_cid_table(cm, CJK_GBK_EUC_V_OVERRIDES[:]) or_return
+		}
 
 	case .B5pc:
-		// Big5
+		// Big5 / ETen-B5
 		_cmap_add_codespace(cm, {0x00}, {0x80}) or_return
 		_cmap_add_codespace(cm, {0xA1, 0x40}, {0xFE, 0x7E}) or_return
 		_cmap_add_codespace(cm, {0xA1, 0xA1}, {0xFE, 0xFE}) or_return
 		_cmap_add_cid_range(cm, 0x20, 0x7E, 1, 1) or_return
+		if info.name == "ETen-B5-H" || info.name == "ETen-B5-V" {
+			_add_cjk_cid_table(cm, CJK_ETEN_B5_H_RANGES[:]) or_return
+			if info.wmode == .Vertical {
+				_add_cjk_cid_table(cm, CJK_ETEN_B5_V_OVERRIDES[:]) or_return
+			}
+		} else {
+			_add_cjk_cid_table(cm, CJK_B5PC_H_RANGES[:]) or_return
+			if info.wmode == .Vertical {
+				_add_cjk_cid_table(cm, CJK_B5PC_V_OVERRIDES[:]) or_return
+			}
+		}
 
 	case .KSCms_UHC:
-		// CP949 / Unified Hangul Code
+		// CP949 / Unified Hangul Code + KSC-EUC (KS X 1001)
 		_cmap_add_codespace(cm, {0x00}, {0x80}) or_return
 		_cmap_add_codespace(cm, {0x81, 0x41}, {0xFE, 0x5A}) or_return
 		_cmap_add_codespace(cm, {0x81, 0x61}, {0xFE, 0x7A}) or_return
 		_cmap_add_codespace(cm, {0x81, 0x81}, {0xFE, 0xFE}) or_return
 		_cmap_add_cid_range(cm, 0x20, 0x7E, 1, 1) or_return
+		if info.name == "KSC-EUC-H" || info.name == "KSC-EUC-V" {
+			_add_cjk_cid_table(cm, CJK_KSC_EUC_H_RANGES[:]) or_return
+			if info.wmode == .Vertical {
+				_add_cjk_cid_table(cm, CJK_KSC_EUC_V_OVERRIDES[:]) or_return
+			}
+		} else {
+			_add_cjk_cid_table(cm, CJK_KSCMS_UHC_H_RANGES[:]) or_return
+			if info.wmode == .Vertical {
+				_add_cjk_cid_table(cm, CJK_KSCMS_UHC_V_OVERRIDES[:]) or_return
+			}
+		}
 	}
 
-	_cmap_build_indices(cm)
+	if build_indices {
+		_cmap_build_indices(cm)
+	}
 	return info, .None
 }
 

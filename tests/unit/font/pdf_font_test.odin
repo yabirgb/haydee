@@ -931,3 +931,162 @@ test_pdf_opentype_cff_and_symbol_zapf_cjk_fallback :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_cjk_predefined_2byte_tables_and_v_overrides :: proc(t: ^testing.T) {
+	pdf_bytes := _build_pdf_bytes([]_Pdf_Obj_Def{
+		{1, transmute([]u8)string("<< /Type /Catalog /Pages 2 0 R >>")},
+		{2, transmute([]u8)string("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")},
+		{3, transmute([]u8)string("<< /Type /Page /Parent 2 0 R >>")},
+		// GBK-EUC-H (GB1)
+		{10, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /GBK /Encoding /GBK-EUC-H /DescendantFonts [20 0 R] >>")},
+		{20, transmute([]u8)string("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /GBK /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /DW 1000 >>")},
+		// ETen-B5-H & ETen-B5-V (CNS1)
+		{11, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /ETenH /Encoding /ETen-B5-H /DescendantFonts [21 0 R] >>")},
+		{12, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /ETenV /Encoding /ETen-B5-V /DescendantFonts [21 0 R] >>")},
+		{21, transmute([]u8)string("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /ETen /CIDSystemInfo << /Registry (Adobe) /Ordering (CNS1) /Supplement 4 >> /DW 1000 >>")},
+		// B5pc-H (CNS1)
+		{13, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /B5pc /Encoding /B5pc-H /DescendantFonts [21 0 R] >>")},
+		// KSC-EUC-H, KSC-EUC-V, KSCms-UHC-H (Korea1)
+		{14, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /KSC_H /Encoding /KSC-EUC-H /DescendantFonts [22 0 R] >>")},
+		{15, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /KSC_V /Encoding /KSC-EUC-V /DescendantFonts [22 0 R] >>")},
+		{16, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /UHC /Encoding /KSCms-UHC-H /DescendantFonts [22 0 R] >>")},
+		{22, transmute([]u8)string("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /KSC /CIDSystemInfo << /Registry (Adobe) /Ordering (Korea1) /Supplement 2 >> /DW 1000 >>")},
+		// 90ms-RKSJ-H, 90ms-RKSJ-V, 83pv-RKSJ-H, EUC-H, EUC-V (Japan1)
+		{17, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /RKSJ_H /Encoding /90ms-RKSJ-H /DescendantFonts [23 0 R] >>")},
+		{18, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /RKSJ_V /Encoding /90ms-RKSJ-V /DescendantFonts [23 0 R] >>")},
+		{19, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /PV83 /Encoding /83pv-RKSJ-H /DescendantFonts [23 0 R] >>")},
+		{24, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /EUC_H /Encoding /EUC-H /DescendantFonts [23 0 R] >>")},
+		{25, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /EUC_V /Encoding /EUC-V /DescendantFonts [23 0 R] >>")},
+		{23, transmute([]u8)string("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Mincho /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> /DW 1000 >>")},
+	})
+
+	doc, derr := pdf.open_bytes(pdf_bytes)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	reg: font.Fallback_Registry
+	font.fallback_registry_init(&reg)
+	defer font.fallback_registry_destroy(&reg)
+
+	Check_Case :: struct {
+		obj_num: u32,
+		bytes:   [2]u8,
+		cid:     u32,
+	}
+	cases := []Check_Case{
+		{10, {0x81, 0x40}, 10072}, // GBK-EUC-H
+		{11, {0xA1, 0x4B}, 110},   // ETen-B5-H (0xA140 + 11 -> 99 + 11 = 110)
+		{12, {0xA1, 0x4B}, 13646}, // ETen-B5-V vertical override
+		{13, {0xA1, 0x40}, 99},    // B5pc-H
+		{14, {0xA1, 0xA2}, 102},   // KSC-EUC-H
+		{15, {0xA1, 0xA2}, 8056},  // KSC-EUC-V vertical override
+		{16, {0x81, 0x41}, 9333},  // KSCms-UHC-H
+		{17, {0x82, 0x9F}, 842},   // 90ms-RKSJ-H Hiragana 'ぁ'
+		{18, {0x82, 0x9F}, 7918},  // 90ms-RKSJ-V vertical override
+		{19, {0x82, 0x9F}, 842},   // 83pv-RKSJ-H
+		{24, {0xA4, 0xA1}, 842},   // EUC-H Hiragana 'ぁ'
+		{25, {0xA4, 0xA1}, 7918},  // EUC-V vertical override
+	}
+
+	for c in cases {
+		rf, ferr := font.font_resolve_pdf_font(&doc, pdf.Obj_Ref{num = c.obj_num, gen = 0}, pdf.Obj_Ref{num = c.obj_num, gen = 0}, &reg)
+		testing.expect_value(t, ferr, font.Font_Error.None)
+		buf := c.bytes
+		fc, used := font.font_next_code(&rf, buf[:])
+		testing.expect_value(t, used, 2)
+		testing.expect_value(t, fc.cid, c.cid)
+		font.font_destroy(&rf)
+	}
+}
+
+@(test)
+test_usecmap_inheritance_stream_and_cycle_guard :: proc(t: ^testing.T) {
+	// CMap A: keyword usecmap + local override on <829F> -> 7777
+	cmap_kw := "/CIDInit /ProcSet findresource begin 12 dict begin begincmap " +
+		"/90ms-RKSJ-H usecmap " +
+		"1 begincidchar <829F> 7777 endcidchar " +
+		"endcmap CMapName currentdict /CMap defineresource pop end end"
+
+	// Parent CMap stream B: dict /UseCMap /EUC-H + maps <A4A2> -> 8888
+	cmap_parent := "/CIDInit /ProcSet findresource begin 12 dict begin begincmap " +
+		"1 begincidchar <A4A2> 8888 endcidchar " +
+		"endcmap CMapName currentdict /CMap defineresource pop end end"
+
+	// Child CMap stream C: dict /UseCMap -> 31 0 R (parent B) + overrides <A4A3> -> 9999
+	cmap_child := "/CIDInit /ProcSet findresource begin 12 dict begin begincmap " +
+		"1 begincidchar <A4A3> 9999 endcidchar " +
+		"endcmap CMapName currentdict /CMap defineresource pop end end"
+
+	// Hostile cycle: 40 0 R /UseCMap 41 0 R, 41 0 R /UseCMap 40 0 R
+	cmap_cyc := "/CIDInit /ProcSet findresource begin 12 dict begin begincmap " +
+		"1 begincodespacerange <00> <FF> endcodespacerange " +
+		"1 begincidchar <41> 5 endcidchar " +
+		"endcmap CMapName currentdict /CMap defineresource pop end end"
+
+	pdf_bytes := _build_pdf_bytes([]_Pdf_Obj_Def{
+		{1, transmute([]u8)string("<< /Type /Catalog /Pages 2 0 R >>")},
+		{2, transmute([]u8)string("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")},
+		{3, transmute([]u8)string("<< /Type /Page /Parent 2 0 R >>")},
+		{10, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /F1 /Encoding 30 0 R /DescendantFonts [20 0 R] >>")},
+		{11, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /F2 /Encoding 32 0 R /DescendantFonts [20 0 R] >>")},
+		{12, transmute([]u8)string("<< /Type /Font /Subtype /Type0 /BaseFont /F3 /Encoding 40 0 R /DescendantFonts [20 0 R] >>")},
+		{20, transmute([]u8)string("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Mincho /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> /DW 1000 >>")},
+		{30, _make_pdf_stream("", transmute([]u8)cmap_kw)},
+		{31, _make_pdf_stream("/UseCMap /EUC-H", transmute([]u8)cmap_parent)},
+		{32, _make_pdf_stream("/UseCMap 31 0 R", transmute([]u8)cmap_child)},
+		{40, _make_pdf_stream("/UseCMap 41 0 R", transmute([]u8)cmap_cyc)},
+		{41, _make_pdf_stream("/UseCMap 40 0 R", transmute([]u8)cmap_cyc)},
+	})
+
+	doc, derr := pdf.open_bytes(pdf_bytes)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	reg: font.Fallback_Registry
+	font.fallback_registry_init(&reg)
+	defer font.fallback_registry_destroy(&reg)
+
+	// 1. Keyword usecmap inherits /90ms-RKSJ-H while child override wins
+	{
+		rf, ferr := font.font_resolve_pdf_font(&doc, pdf.Obj_Ref{num = 10, gen = 0}, pdf.Obj_Ref{num = 10, gen = 0}, &reg)
+		testing.expect_value(t, ferr, font.Font_Error.None)
+		defer font.font_destroy(&rf)
+
+		fc_ovr, used_o := font.font_next_code(&rf, []u8{0x82, 0x9F})
+		testing.expect_value(t, used_o, 2)
+		testing.expect_value(t, fc_ovr.cid, u32(7777))
+
+		fc_inh, used_i := font.font_next_code(&rf, []u8{0x82, 0xA0})
+		testing.expect_value(t, used_i, 2)
+		testing.expect_value(t, fc_inh.cid, u32(843))
+
+		fc_1b, used_1 := font.font_next_code(&rf, []u8{'A'})
+		testing.expect_value(t, used_1, 1)
+		testing.expect_value(t, fc_1b.cid, u32(34))
+	}
+
+	// 2. Indirect /UseCMap stream chain child -> parent -> /EUC-H
+	{
+		rf, ferr := font.font_resolve_pdf_font(&doc, pdf.Obj_Ref{num = 11, gen = 0}, pdf.Obj_Ref{num = 11, gen = 0}, &reg)
+		testing.expect_value(t, ferr, font.Font_Error.None)
+		defer font.font_destroy(&rf)
+
+		fc_c, _ := font.font_next_code(&rf, []u8{0xA4, 0xA3})
+		testing.expect_value(t, fc_c.cid, u32(9999))
+
+		fc_p, _ := font.font_next_code(&rf, []u8{0xA4, 0xA2})
+		testing.expect_value(t, fc_p.cid, u32(8888))
+
+		fc_b, _ := font.font_next_code(&rf, []u8{0xA4, 0xA1})
+		testing.expect_value(t, fc_b.cid, u32(842))
+	}
+
+	// 3. Circular /UseCMap chain terminates cleanly with error and zero memory leak
+	{
+		rf, ferr := font.font_resolve_pdf_font(&doc, pdf.Obj_Ref{num = 12, gen = 0}, pdf.Obj_Ref{num = 12, gen = 0}, &reg)
+		testing.expect_value(t, ferr, font.Font_Error.Corrupt_Header)
+		font.font_destroy(&rf)
+	}
+}
+
+
