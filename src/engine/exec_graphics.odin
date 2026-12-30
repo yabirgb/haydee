@@ -1345,8 +1345,48 @@ parse_shading_desc :: proc(eng: ^Engine_Context, sh_obj: pdf.Object) -> (^raster
 					}
 					return true
 				}
+				multi_shading_batch_eval :: proc(
+					in_vals: []f64,
+					out_vals: []f64,
+					n_samples: int,
+					raw: rawptr,
+					worker_scratch: ^rawptr,
+					scratch_alloc: mem.Allocator,
+				) -> bool {
+					mc := (^Multi_Fn_Ctx)(raw)
+					if mc == nil || n_samples <= 0 || len(mc.subs) == 0 {
+						return false
+					}
+					if len(mc.subs) == 1 && mc.subs[0].num_outputs == mc.n_out {
+						return eval_pdf_function_batch(mc.subs[0], in_vals, out_vals, n_samples, worker_scratch, scratch_alloc)
+					}
+					max_sub_out := 1
+					for sub in mc.subs {
+						if sub.num_outputs > max_sub_out {
+							max_sub_out = sub.num_outputs
+						}
+					}
+					sub_out := make([]f64, n_samples * max_sub_out, scratch_alloc)
+					defer delete(sub_out, scratch_alloc)
+					pos := 0
+					for sub in mc.subs {
+						if pos + sub.num_outputs > mc.n_out {
+							return false
+						}
+						if !eval_pdf_function_batch(sub, in_vals, sub_out[:n_samples * sub.num_outputs], n_samples, worker_scratch, scratch_alloc) {
+							return false
+						}
+						so := sub.num_outputs
+						for s in 0..<n_samples {
+							copy(out_vals[s * mc.n_out + pos : s * mc.n_out + pos + so], sub_out[s * so : (s + 1) * so])
+						}
+						pos += so
+					}
+					return true
+				}
 				desc.fn = multi_shading_eval
 				desc.fn_ctx = mctx
+				desc.batch_fn = multi_shading_batch_eval
 			} else {
 				pf, ferr := parse_pdf_function(eng.doc, fn_obj, nil, 0, eng.allocator)
 				if ferr != .None {
@@ -1354,6 +1394,7 @@ parse_shading_desc :: proc(eng: ^Engine_Context, sh_obj: pdf.Object) -> (^raster
 				}
 				append(&eng.owned_funcs, pf)
 				desc.fn, desc.fn_ctx = pdf_function_as_shading_fn(pf)
+				desc.batch_fn, _ = pdf_function_as_batch_shading_fn(pf)
 			}
 		}
 	}

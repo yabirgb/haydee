@@ -1,6 +1,8 @@
 package test_raster
 
 import "core:math"
+import "core:mem"
+import "core:slice"
 import "core:testing"
 import gfx "../../../src/gfx"
 import raster "../../../src/raster"
@@ -417,4 +419,129 @@ test_shading_alpha_zero_skipped :: proc(t: ^testing.T) {
 	testing.expect_value(t, fb.pixels[0], u8(255))
 	testing.expect_value(t, fb.pixels[1], u8(255))
 	testing.expect_value(t, fb.pixels[2], u8(255))
+}
+
+@(test)
+test_shading_batch_fn_parallel_consistency :: proc(t: ^testing.T) {
+	W :: 128
+	H :: 128
+
+	// Axial gradient with /BBox + /Background and a trap sample at t ~= 0.5 that exercises
+	// batch->scalar fallback for that single row while worker_scratch caches allocations per band.
+	batch_eval :: proc(
+		in_vals: []f64,
+		out_vals: []f64,
+		n_samples: int,
+		ctx: rawptr,
+		worker_scratch: ^rawptr,
+		scratch_alloc: mem.Allocator,
+	) -> bool {
+		_ = ctx
+		tag: ^int
+		if worker_scratch != nil {
+			if worker_scratch^ == nil {
+				p, err := new(int, scratch_alloc)
+				if err == nil {
+					p^ = 0x1234
+					worker_scratch^ = p
+				}
+			}
+			tag = (^int)(worker_scratch^)
+		}
+		if tag != nil && tag^ != 0x1234 {
+			return false
+		}
+		for i in 0..<n_samples {
+			u := in_vals[i]
+			if abs(u - 0.5) < 0.01 {
+				return false // Simulate single-sample trap to test row fallback
+			}
+			out_vals[i * 3 + 0] = clamp(u, 0.0, 1.0)
+			out_vals[i * 3 + 1] = clamp(1.0 - u, 0.0, 1.0)
+			out_vals[i * 3 + 2] = 0.25
+		}
+		return true
+	}
+
+	scalar_eval :: proc(in_vals, out_vals: []f64, ctx: rawptr) -> bool {
+		_ = ctx
+		u := in_vals[0]
+		if abs(u - 0.5) < 0.01 {
+			return false // Pixel traps -> paints /Background on this pixel only
+		}
+		out_vals[0] = clamp(u, 0.0, 1.0)
+		out_vals[1] = clamp(1.0 - u, 0.0, 1.0)
+		out_vals[2] = 0.25
+		return true
+	}
+
+	sh_axial := raster.Shading_Desc{
+		shading_type   = .Axial,
+		color_space    = &gfx.DEVICE_RGB_CS,
+		fn             = scalar_eval,
+		batch_fn       = batch_eval,
+		coords         = {16, 0, 112, 0, 0, 0},
+		domain_1d      = {0, 1},
+		extend         = {false, true},
+		has_bbox       = true,
+		bbox           = gfx.Rect_F64{8, 8, 120, 120},
+		has_background = true,
+		background     = gfx.color_value_rgb(0.9, 0.1, 0.8),
+	}
+
+	fn2_batch :: proc(
+		in_vals: []f64,
+		out_vals: []f64,
+		n_samples: int,
+		ctx: rawptr,
+		worker_scratch: ^rawptr,
+		scratch_alloc: mem.Allocator,
+	) -> bool {
+		_ = ctx
+		_ = worker_scratch
+		_ = scratch_alloc
+		for i in 0..<n_samples {
+			x := in_vals[i * 2 + 0]
+			y := in_vals[i * 2 + 1]
+			out_vals[i * 3 + 0] = clamp(x, 0.0, 1.0)
+			out_vals[i * 3 + 1] = clamp(y, 0.0, 1.0)
+			out_vals[i * 3 + 2] = 0.5
+		}
+		return true
+	}
+
+	sh_fn := raster.Shading_Desc{
+		shading_type = .Function,
+		color_space  = &gfx.DEVICE_RGB_CS,
+		batch_fn     = fn2_batch,
+		domain_2d    = {0, 1, 0, 1},
+		sh_matrix    = gfx.Matrix_2D{64, 0, 0, 64, 32, 32},
+		has_bbox     = true,
+		bbox         = gfx.Rect_F64{32, 32, 96, 96},
+	}
+
+	cmds := []raster.Render_Cmd{
+		{kind = .Fill_Shading, shading = &sh_axial, ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 0, 1}, blend_mode = .Normal},
+		{kind = .Fill_Shading, shading = &sh_fn, ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 0, 0.5}, blend_mode = .Normal},
+	}
+
+	fb1, fb8: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb1, W, H), raster.Render_Error.None)
+	testing.expect_value(t, raster.framebuffer_alloc(&fb8, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb1)
+	defer raster.framebuffer_destroy(&fb8)
+
+	_, err1 := raster.render_bands_parallel(&fb1, cmds, raster.Band_Config{band_height = 8, thread_count = 1, clear_color = {1, 1, 1, 1}})
+	_, err8 := raster.render_bands_parallel(&fb8, cmds, raster.Band_Config{band_height = 8, thread_count = 8, clear_color = {1, 1, 1, 1}})
+	testing.expect_value(t, err1, raster.Render_Error.None)
+	testing.expect_value(t, err8, raster.Render_Error.None)
+	testing.expect(t, slice.equal(fb1.pixels, fb8.pixels))
+
+	// Outside /BBox (2, 2) stays white clear color; left of coords extend[0]=false (10, 16) uses /Background (230, 26, 204)
+	p_bbox := (2 * W + 2) * 4
+	p_bg := (16 * W + 10) * 4
+	testing.expect_value(t, fb8.pixels[p_bbox + 0], u8(255))
+	testing.expect_value(t, fb8.pixels[p_bg + 0], u8(230))
+	testing.expect_value(t, fb8.pixels[p_bg + 1], u8(26))
+	testing.expect_value(t, fb8.pixels[p_bg + 2], u8(204))
 }

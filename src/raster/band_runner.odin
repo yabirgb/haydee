@@ -524,6 +524,7 @@ exec_cmds_onto_surface :: proc(
 					cov_buf,
 					sh_alpha,
 					cmd.blend_mode,
+					virtual.arena_allocator(scratch_arena),
 				)
 			} else {
 				rasterize_shading_band(
@@ -538,6 +539,7 @@ exec_cmds_onto_surface :: proc(
 					nil,
 					sh_alpha,
 					cmd.blend_mode,
+					virtual.arena_allocator(scratch_arena),
 				)
 			}
 

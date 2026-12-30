@@ -903,7 +903,6 @@ parse_pdf_function_impl :: proc(
 			return nil, .Compile_Failed
 		}
 		res.ps_compiled = comp
-		ps4.eval_scratch_init(&res.ps_scratch, &res.ps_compiled, allocator)
 		res.has_ps = true
 
 	case:
@@ -990,7 +989,14 @@ eval_sampled_kuhn :: proc(fn: ^Pdf_Function, coords: []f64, outputs: []f64) {
 	}
 }
 
-eval_pdf_function :: proc(fn: ^Pdf_Function, inputs: []f64, outputs: []f64) -> bool {
+@(private)
+eval_pdf_function_with_scratch :: proc(
+	fn: ^Pdf_Function,
+	inputs: []f64,
+	outputs: []f64,
+	sc: ^ps4.Eval_Scratch,
+	scratch_alloc := context.temp_allocator,
+) -> bool {
 	if fn == nil || len(inputs) < fn.num_inputs || len(outputs) < fn.num_outputs {
 		return false
 	}
@@ -1089,7 +1095,7 @@ eval_pdf_function :: proc(fn: ^Pdf_Function, inputs: []f64, outputs: []f64) -> b
 		e1 := fn.stitch_encode[2 * k + 1]
 		u := e0 + ((x - seg_lo) / (seg_hi - seg_lo)) * (e1 - e0) if seg_hi > seg_lo else e0
 		in_arr := [1]f64{u}
-		if !eval_pdf_function(fn.sub_funcs[k], in_arr[:], outputs) {
+		if !eval_pdf_function_with_scratch(fn.sub_funcs[k], in_arr[:], outputs, sc, scratch_alloc) {
 			return false
 		}
 
@@ -1097,9 +1103,20 @@ eval_pdf_function :: proc(fn: ^Pdf_Function, inputs: []f64, outputs: []f64) -> b
 		if !fn.has_ps {
 			return false
 		}
-		err := ps4.eval_scalar(&fn.ps_compiled, inputs[:fn.num_inputs], outputs[:fn.num_outputs], &fn.ps_scratch)
-		if err != .None {
-			return false
+		if sc != nil {
+			ps4.eval_scratch_init(sc, &fn.ps_compiled, scratch_alloc)
+			err := ps4.eval_scalar(&fn.ps_compiled, inputs[:fn.num_inputs], outputs[:fn.num_outputs], sc)
+			if err != .None {
+				return false
+			}
+		} else {
+			local_sc: ps4.Eval_Scratch
+			ps4.eval_scratch_init(&local_sc, &fn.ps_compiled, scratch_alloc)
+			defer ps4.eval_scratch_destroy(&local_sc, scratch_alloc)
+			err := ps4.eval_scalar(&fn.ps_compiled, inputs[:fn.num_inputs], outputs[:fn.num_outputs], &local_sc)
+			if err != .None {
+				return false
+			}
 		}
 	}
 
@@ -1111,9 +1128,95 @@ eval_pdf_function :: proc(fn: ^Pdf_Function, inputs: []f64, outputs: []f64) -> b
 	return true
 }
 
+eval_pdf_function :: proc(fn: ^Pdf_Function, inputs: []f64, outputs: []f64) -> bool {
+	return eval_pdf_function_with_scratch(fn, inputs, outputs, nil, context.temp_allocator)
+}
+
+eval_pdf_function_batch :: proc(
+	fn: ^Pdf_Function,
+	inputs: []f64,
+	outputs: []f64,
+	n_samples: int,
+	worker_scratch: ^rawptr = nil,
+	scratch_alloc := context.temp_allocator,
+) -> bool {
+	if fn == nil || n_samples <= 0 {
+		return false
+	}
+	m := fn.num_inputs
+	k := fn.num_outputs
+	if len(inputs) < n_samples * m || len(outputs) < n_samples * k {
+		return false
+	}
+
+	sc: ^ps4.Eval_Scratch = nil
+	if worker_scratch != nil {
+		if worker_scratch^ == nil {
+			sc_new, aerr := new(ps4.Eval_Scratch, scratch_alloc)
+			if aerr == nil {
+				worker_scratch^ = sc_new
+			}
+		}
+		sc = (^ps4.Eval_Scratch)(worker_scratch^)
+	}
+
+	if fn.kind == .PostScript {
+		if !fn.has_ps {
+			return false
+		}
+		err: ps4.Eval_Error
+		if sc != nil {
+			ps4.eval_scratch_init(sc, &fn.ps_compiled, scratch_alloc)
+			err = ps4.eval_batch(&fn.ps_compiled, inputs[:n_samples * m], outputs[:n_samples * k], sc)
+		} else {
+			local_sc: ps4.Eval_Scratch
+			ps4.eval_scratch_init(&local_sc, &fn.ps_compiled, scratch_alloc)
+			defer ps4.eval_scratch_destroy(&local_sc, scratch_alloc)
+			err = ps4.eval_batch(&fn.ps_compiled, inputs[:n_samples * m], outputs[:n_samples * k], &local_sc)
+		}
+		if err != .None {
+			return false
+		}
+		if fn.has_range && len(fn.range) >= 2 * k {
+			for s in 0..<n_samples {
+				base := s * k
+				for j in 0..<k {
+					outputs[base + j] = clamp(outputs[base + j], fn.range[2 * j], fn.range[2 * j + 1])
+				}
+			}
+		}
+		return true
+	}
+
+	for s in 0..<n_samples {
+		if !eval_pdf_function_with_scratch(
+			fn,
+			inputs[s * m : (s + 1) * m],
+			outputs[s * k : (s + 1) * k],
+			sc,
+			scratch_alloc,
+		) {
+			return false
+		}
+	}
+	return true
+}
+
 @(private)
 fn_shading_adapter :: proc(in_vals: []f64, out_vals: []f64, ctx: rawptr) -> bool {
 	return eval_pdf_function((^Pdf_Function)(ctx), in_vals, out_vals)
+}
+
+@(private)
+fn_batch_shading_adapter :: proc(
+	in_vals: []f64,
+	out_vals: []f64,
+	n_samples: int,
+	ctx: rawptr,
+	worker_scratch: ^rawptr,
+	scratch_alloc: mem.Allocator,
+) -> bool {
+	return eval_pdf_function_batch((^Pdf_Function)(ctx), in_vals, out_vals, n_samples, worker_scratch, scratch_alloc)
 }
 
 @(private)
@@ -1133,6 +1236,10 @@ fn_transfer_adapter :: proc(v: f64, ctx: rawptr) -> f64 {
 
 pdf_function_as_shading_fn :: proc "contextless" (fn: ^Pdf_Function) -> (raster.Shading_Fn, rawptr) {
 	return fn_shading_adapter, fn
+}
+
+pdf_function_as_batch_shading_fn :: proc "contextless" (fn: ^Pdf_Function) -> (raster.Batch_Shading_Fn, rawptr) {
+	return fn_batch_shading_adapter, fn
 }
 
 pdf_function_as_tint_proc :: proc "contextless" (fn: ^Pdf_Function) -> (gfx.Tint_Transform_Proc, rawptr) {

@@ -2,9 +2,12 @@ package test_engine
 
 import "core:fmt"
 import "core:math"
+import "core:slice"
 import "core:testing"
+import "core:thread"
 import engine "../../../src/engine"
 import pdf "../../../src/pdf"
+import raster "../../../src/raster"
 
 @(test)
 test_func_type0_sampled_1_4_8_16_bit :: proc(t: ^testing.T) {
@@ -239,4 +242,109 @@ test_func_type4_ps_and_adapters :: proc(t: ^testing.T) {
 
 	tr_res := tr_fn(0.5, tr_ctx)
 	testing.expect(t, math.abs(tr_res - 0.25) < 1e-6, "transfer adapter val")
+}
+
+@(test)
+test_ps4_parallel_shading_band_race_free_and_deterministic :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// 1-in -> 3-out PS4 function for Axial shading
+	ps_rgb_src := "{ dup 1 exch sub 0.25 }"
+	f_rgb_id := builder_add_stream(&b, "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]", transmute([]u8)ps_rgb_src)
+
+	// Multi_Fn_Ctx: array of 3 Type 4 PS functions
+	ps_r := "{ dup mul }"
+	ps_g := "{ 1 exch sub }"
+	ps_b := "{ pop 0.75 }"
+	fr_id := builder_add_stream(&b, "/FunctionType 4 /Domain [0 1] /Range [0 1]", transmute([]u8)ps_r)
+	fg_id := builder_add_stream(&b, "/FunctionType 4 /Domain [0 1] /Range [0 1]", transmute([]u8)ps_g)
+	fb_id := builder_add_stream(&b, "/FunctionType 4 /Domain [0 1] /Range [0 1]", transmute([]u8)ps_b)
+
+	// 2-in -> 3-out PS4 FunctionType 1 shading
+	ps_t1 := "{ 2 copy mul }"
+	f_t1_id := builder_add_stream(&b, "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]", transmute([]u8)ps_t1)
+
+	sh1_id := builder_add_obj(&b, fmt.tprintf("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 256 0] /Function %d 0 R /Extend [true true] /BBox [0 0 256 128] >>", f_rgb_id))
+	sh2_id := builder_add_obj(&b, fmt.tprintf("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 128 256 256] /Function [%d 0 R %d 0 R %d 0 R] /Extend [true true] /BBox [0 128 256 256] >>", fr_id, fg_id, fb_id))
+	sh3_id := builder_add_obj(&b, fmt.tprintf("<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Matrix [128 0 0 128 64 64] /Function %d 0 R /BBox [64 64 192 192] >>", f_t1_id))
+
+	cs_str := "/Sh1 sh /Sh2 sh /Sh3 sh"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs_str)
+
+	pages_id := builder_reserve_obj(&b)
+	res_dict := fmt.tprintf("<< /Shading << /Sh1 %d 0 R /Sh2 %d 0 R /Sh3 %d 0 R >> >>", sh1_id, sh2_id, sh3_id)
+	page_id := builder_add_obj(&b, fmt.tprintf("<< /Type /Page /Parent %d 0 R /MediaBox [0 0 256 256] /Resources %s /Contents %d 0 R >>", pages_id, res_dict, cs_id))
+	builder_set_obj(&b, pages_id, fmt.tprintf("<< /Type /Pages /Count 1 /Kids [%d 0 R] >>", page_id))
+	root_id := builder_add_obj(&b, fmt.tprintf("<< /Type /Catalog /Pages %d 0 R >>", pages_id))
+	data := builder_finish(&b, root_id)
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb1, fb8: raster.Framebuffer
+	defer raster.framebuffer_destroy(&fb1)
+	defer raster.framebuffer_destroy(&fb8)
+
+	_, e1 := engine.render_page_index(&doc, 0, &fb1, engine.Page_Render_Options{
+		width_px     = 256,
+		height_px    = 256,
+		band_height  = 8,
+		thread_count = 1,
+		clear_color  = {1, 1, 1, 1},
+	})
+	_, e8 := engine.render_page_index(&doc, 0, &fb8, engine.Page_Render_Options{
+		width_px     = 256,
+		height_px    = 256,
+		band_height  = 8,
+		thread_count = 8,
+		clear_color  = {1, 1, 1, 1},
+	})
+	testing.expect_value(t, e1, engine.Engine_Error.None)
+	testing.expect_value(t, e8, engine.Engine_Error.None)
+	testing.expect(t, slice.equal(fb1.pixels, fb8.pixels), "1T vs 8T PS4 batch shading must be bit-identical")
+
+	// Also stress concurrent scalar eval_pdf_function calls across 8 threads sharing one Type 4 Pdf_Function
+	fn4, f4err := engine.parse_pdf_function(&doc, pdf.Obj_Ref{num = u32(fr_id), gen = 0})
+	testing.expect_value(t, f4err, engine.Function_Error.None)
+	defer if fn4 != nil {
+		engine.pdf_function_destroy(fn4)
+		free(fn4)
+	}
+
+	Concurrent_Arg :: struct {
+		fn: ^engine.Pdf_Function,
+		ok: bool,
+	}
+	worker_fn :: proc(task: thread.Task) {
+		arg := (^Concurrent_Arg)(task.data)
+		ok := true
+		for i in 0..<500 {
+			x := f64(i % 100) / 100.0
+			in_v := [1]f64{x}
+			out_v := [1]f64{0}
+			if !engine.eval_pdf_function(arg.fn, in_v[:], out_v[:]) || math.abs(out_v[0] - x * x) > 1e-9 {
+				ok = false
+				break
+			}
+		}
+		arg.ok = ok
+	}
+
+	args: [8]Concurrent_Arg
+	pool: thread.Pool
+	thread.pool_init(&pool, context.allocator, 8)
+	defer thread.pool_destroy(&pool)
+	for i in 0..<8 {
+		args[i].fn = fn4
+		thread.pool_add_task(&pool, context.allocator, worker_fn, &args[i], i)
+	}
+	thread.pool_start(&pool)
+	thread.pool_finish(&pool)
+	for i in 0..<8 {
+		testing.expect(t, args[i].ok, "concurrent eval_pdf_function on shared Type 4 Pdf_Function must be race-free")
+	}
 }
