@@ -38,5 +38,5 @@ Protocol and submission details are in [adapters/pdf-arena/README.md](adapters/p
 
 ## License & Notice
 
-- Licensed under the **MIT + No Capture License (MITNC-1.1)** — see [LICENSE](LICENSE).
+- Licensed under the **MIT License** — see [LICENSE](LICENSE).
 - Third-party/fallback notices (embedded CJK fallback font data) — see [NOTICE](NOTICE).
