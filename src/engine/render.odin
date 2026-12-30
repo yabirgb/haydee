@@ -2,6 +2,7 @@ package haydee_engine
 
 import "core:math"
 import "core:mem"
+import common "../common"
 import font "../font"
 import gfx "../gfx"
 import ir "../ir"
@@ -362,6 +363,37 @@ _render_page_impl :: proc(
 		opts.semantic_sink.scale_y   = dims.height_pt / f64(dims.height_px)
 	}
 
+	cfg := raster.Band_Config{
+		band_height  = opts.band_height if opts.band_height > 0 else raster.DEFAULT_BAND_HEIGHT,
+		thread_count = opts.thread_count,
+		clear_color  = opts.clear_color,
+	}
+
+	active_ledger := opts.ledger
+	tile_ledger: ^ir.Display_Ledger = nil
+	local_ir_arena: common.Page_IR_Arena
+	local_ledger: ir.Display_Ledger
+	owns_local_ir := false
+	if active_ledger == nil || active_ledger.bucket_on_emit {
+		if active_ledger != nil && active_ledger.bucket_on_emit {
+			tile_ledger = active_ledger
+		}
+		if common.page_ir_arena_init(&local_ir_arena) != nil {
+			raster.framebuffer_destroy(fb, allocator)
+			return {}, .Out_Of_Memory
+		}
+		owns_local_ir = true
+		if ir.ledger_init(&local_ledger, &local_ir_arena, common.Rect{0, 0, f64(dims.width_px), f64(dims.height_px)}, f64(cfg.band_height), skip_tile_bucketing = true) != .None {
+			common.page_ir_arena_destroy(&local_ir_arena)
+			raster.framebuffer_destroy(fb, allocator)
+			return {}, .Out_Of_Memory
+		}
+		active_ledger = &local_ledger
+	}
+	defer if owns_local_ir {
+		common.page_ir_arena_destroy(&local_ir_arena)
+	}
+
 	eng: Engine_Context
 	dev_bbox := gfx.Rect_F64{0, 0, f64(dims.width_px), f64(dims.height_px)}
 	init_err := engine_context_init(
@@ -369,7 +401,7 @@ _render_page_impl :: proc(
 		doc,
 		dev_bbox,
 		dims.page_ctm,
-		opts.ledger,
+		active_ledger,
 		allocator,
 		shared_font_cache,
 		shared_fallbacks,
@@ -379,6 +411,7 @@ _render_page_impl :: proc(
 		raster.framebuffer_destroy(fb, allocator)
 		return {}, init_err
 	}
+	eng.tile_ledger = tile_ledger
 	defer engine_context_destroy(&eng)
 
 	if page.has_resources {
@@ -395,12 +428,7 @@ _render_page_impl :: proc(
 		exec_page_annotations(&eng, page)
 	}
 
-	cfg := raster.Band_Config{
-		band_height  = opts.band_height if opts.band_height > 0 else raster.DEFAULT_BAND_HEIGHT,
-		thread_count = opts.thread_count,
-		clear_color  = opts.clear_color,
-	}
-	_, rerr := raster.render_bands_parallel(fb, eng.cmds[:], cfg)
+	_, rerr := raster.render_ledger_parallel(fb, active_ledger, cfg)
 	if rerr != .None {
 		raster.framebuffer_destroy(fb, allocator)
 		return {}, .Render_Failed

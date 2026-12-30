@@ -171,8 +171,8 @@ Engine_Context :: struct {
 	has_cur_pt:         bool,
 	pending_clip:       Clip_Pending,
 
-	cmds:               [dynamic]raster.Render_Cmd,
 	ledger:             ^ir.Display_Ledger,
+	tile_ledger:        ^ir.Display_Ledger,
 	ir_clip_stack:      [dynamic]u32,
 	unit_rect_path:     raster.Path,
 	last_ir_ctm_valid:  bool,
@@ -313,7 +313,6 @@ engine_context_init :: proc(
 	eng.mcid_stack = make([dynamic]i64, 0, 16, allocator)
 
 	raster.path_builder_init(&eng.path_builder, allocator)
-	eng.cmds = make([dynamic]raster.Render_Cmd, 0, 256, allocator)
 	eng.ir_clip_stack = make([dynamic]u32, 0, 32, allocator)
 	append(&eng.ir_clip_stack, ir.CLIP_NONE)
 	eng.unit_rect_path = make_arena_rect_path(eng.arena_alloc, 0.0, 0.0, 1.0, 1.0)
@@ -412,7 +411,6 @@ engine_context_destroy :: proc(eng: ^Engine_Context) {
 	delete(eng.ocg_map)
 	delete(eng.oc_stack)
 	delete(eng.ir_clip_stack)
-	delete(eng.cmds)
 	raster.path_builder_destroy(&eng.path_builder)
 	delete(eng.active_patterns)
 	delete(eng.active_smask_refs)
@@ -1537,6 +1535,11 @@ parse_shading_desc :: proc(eng: ^Engine_Context, sh_obj: pdf.Object) -> (^raster
 				append(&eng.owned_funcs, pf)
 				desc.fn, desc.fn_ctx = pdf_function_as_shading_fn(pf)
 				desc.batch_fn, _ = pdf_function_as_batch_shading_fn(pf)
+				if desc.shading_type == .Function {
+					if gfn, _, gok := pdf_function_as_raa_grid_fn(pf); gok {
+						desc.grid_fn = gfn
+					}
+				}
 			}
 		}
 	}
@@ -1972,7 +1975,7 @@ emit_ir_clip_cmd :: proc(eng: ^Engine_Context, p: raster.Path, rule: ir.Fill_Rul
 	ctm_id := ir_emit_ctm(eng, ctm)
 	dev_bb := common.rect_transform(ir_to_common_mat(ctm), path_rect)
 	cur_clip := eng.ir_clip_stack[len(eng.ir_clip_stack) - 1]
-	if next_clip, cerr := ir.ledger_push_clip(eng.ledger, cur_clip, path_id, rule, path_rect, ctm_id, flatness); cerr == .None {
+	if next_clip, cerr := ir.ledger_push_clip(eng.ledger, cur_clip, path_id, rule, dev_bb, ctm_id, flatness); cerr == .None {
 		eng.ir_clip_stack[len(eng.ir_clip_stack) - 1] = next_clip
 		_, _, _ = ir.ledger_emit_clip_path(eng.ledger, next_clip, dev_bb, ctm_id)
 	}
@@ -2150,7 +2153,6 @@ ensure_smask_synced :: proc(eng: ^Engine_Context) {
 		return
 	}
 	if !ef.has_smask {
-		append(&eng.cmds, raster.Render_Cmd{kind = .Clear_SMask})
 		emit_ir_smask_cmd(eng, .Clear_SMask)
 		ef.raster_smask_id = 0
 		return
@@ -2223,7 +2225,6 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 		}
 	}
 
-	append(&eng.cmds, raster.Render_Cmd{kind = .Begin_SMask, smask = sm})
 	emit_ir_smask_cmd(eng, .Begin_SMask, sm)
 	if is_gref {
 		append(&eng.active_smask_refs, g_ref)
@@ -2242,7 +2243,6 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 	if is_gref {
 		pop(&eng.active_smask_refs)
 	}
-	append(&eng.cmds, raster.Render_Cmd{kind = .End_SMask})
 	emit_ir_smask_cmd(eng, .End_SMask)
 }
 
@@ -2290,11 +2290,11 @@ finish_stream_exec_frame :: proc(eng: ^Engine_Context, f: ^Stream_Exec_Frame) {
 		content_stream_reader_destroy(&f.csr)
 	}
 	if f.is_form {
-		if f.owner.num != 0 && !f.has_group && eng.oc_hidden_depth == 0 && len(eng.cmds) == f.cmds_before_body {
+		cur_prims := int(eng.ledger.prim_count) if eng.ledger != nil else 0
+		if f.owner.num != 0 && !f.has_group && eng.oc_hidden_depth == 0 && cur_prims == f.cmds_before_body {
 			eng.empty_forms[f.ref_key] = true
 		}
 		if f.has_group {
-			append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
 			emit_ir_group_end(eng)
 		}
 		if f.pushed_res {
@@ -2338,10 +2338,29 @@ render_form_offscreen_rgba :: proc(
 	top_ef.smask_dict = {}
 	append(&eng.eng_frames, top_ef)
 
-	saved_cmds := eng.cmds
-	eng.cmds = make([dynamic]raster.Render_Cmd, 0, 32, context.temp_allocator)
+	off_ir_arena: common.Page_IR_Arena
+	if common.page_ir_arena_init(&off_ir_arena) != nil {
+		if len(eng.eng_frames) > 1 { pop(&eng.eng_frames) }
+		_ = gfx.gstate_pop(&eng.gstate_stack)
+		return nil, false, false, false
+	}
+	off_ledger: ir.Display_Ledger
+	if ir.ledger_init(&off_ledger, &off_ir_arena, common.Rect{0, 0, f64(tex_w), f64(tex_h)}, f64(tex_h), skip_tile_bucketing = true) != .None {
+		common.page_ir_arena_destroy(&off_ir_arena)
+		if len(eng.eng_frames) > 1 { pop(&eng.eng_frames) }
+		_ = gfx.gstate_pop(&eng.gstate_stack)
+		return nil, false, false, false
+	}
+
 	saved_ledger := eng.ledger
-	eng.ledger = nil
+	eng.ledger = &off_ledger
+	saved_tile_ledger := eng.tile_ledger
+	eng.tile_ledger = nil
+	saved_clip_stack := eng.ir_clip_stack
+	eng.ir_clip_stack = make([dynamic]u32, 0, 16, context.temp_allocator)
+	append(&eng.ir_clip_stack, ir.CLIP_NONE)
+	saved_ctm_valid := eng.last_ir_ctm_valid
+	eng.last_ir_ctm_valid = false
 	saved_sink := eng.sink
 	eng.sink = nil
 	saved_pb := eng.path_builder
@@ -2408,9 +2427,12 @@ render_form_offscreen_rgba :: proc(
 		raster.path_builder_destroy(&eng.path_builder)
 		eng.path_builder = saved_pb
 		eng.sink = saved_sink
+		delete(eng.ir_clip_stack)
+		eng.ir_clip_stack = saved_clip_stack
+		eng.last_ir_ctm_valid = saved_ctm_valid
+		eng.tile_ledger = saved_tile_ledger
 		eng.ledger = saved_ledger
-		delete(eng.cmds)
-		eng.cmds = saved_cmds
+		common.page_ir_arena_destroy(&off_ir_arena)
 		if len(eng.eng_frames) > 1 {
 			pop(&eng.eng_frames)
 		}
@@ -2419,43 +2441,43 @@ render_form_offscreen_rgba :: proc(
 
 	use_grp := has_group && !skip_group_wrap
 	if use_grp {
-		append(&eng.cmds, raster.Render_Cmd{
-			kind        = .Begin_Group,
-			isolated    = isolated,
-			knockout    = knockout,
-			group_alpha = 1.0,
-			blend_mode  = .Normal,
-		})
+		emit_ir_group_begin(eng, isolated, knockout, 1.0, .Normal, common.Rect{0, 0, f64(tex_w), f64(tex_h)})
 	}
 	clip_path := make_arena_rect_path(eng.arena_alloc, bbox.x0, bbox.y0, bw, bh)
-	append(&eng.cmds, raster.Render_Cmd{
-		kind = .Clip_Path,
-		path = clip_path,
-		rule = .Non_Zero,
-		ctm  = off_ctm,
-	})
-	draw_base := len(eng.cmds)
+	emit_ir_clip_cmd(eng, clip_path, .Non_Zero, 1.0, off_ctm)
+	draw_base := int(off_ledger.prim_count)
 
 	form_target := pdf.Object(owner) if owner.num != 0 else pdf.Object(stm)
 	exec_content_stream(eng, form_target)
 
 	if use_grp {
-		append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
+		emit_ir_group_end(eng)
 	}
 
 	has_draw := false
-	for i in draw_base..<len(eng.cmds) {
-		c := eng.cmds[i]
-		if c.blend_mode != .Normal {
-			saw_non_normal_bm = true
+	cur := ir.ledger_iter_prims(&off_ledger)
+	for {
+		v, ok_v := ir.ledger_prim_cursor_next(&cur)
+		if !ok_v {
+			break
 		}
-		#partial switch c.kind {
+		if int(v.z_order) < draw_base {
+			continue
+		}
+		#partial switch v.kind {
 		case .Begin_Group:
-			if !c.isolated {
-				saw_non_normal_bm = true
+			if gd, ok_g := ir.ledger_get_group(&off_ledger, v.payload_id); ok_g {
+				if !gd.isolated || gd.blend_mode != .Normal {
+					saw_non_normal_bm = true
+				}
 			}
-		case .Fill_Path, .Stroke_Path, .Fill_Shading, .Fill_Pattern:
+		case .Path_Fill, .Path_Stroke, .Shading, .Fill_Pattern, .Glyph_Run, .Image:
 			has_draw = true
+			if v.style_id != ir.STYLE_NONE {
+				if st, ok_s := ir.ledger_get_style(&off_ledger, v.style_id); ok_s && st.blend_mode != .Normal {
+					saw_non_normal_bm = true
+				}
+			}
 		}
 	}
 	if !has_draw {
@@ -2473,7 +2495,7 @@ render_form_offscreen_rgba :: proc(
 		thread_count = 1,
 		clear_color  = {0, 0, 0, 0},
 	}
-	if _, rerr := raster.render_bands_parallel(&fb, eng.cmds[:], cfg); rerr != .None {
+	if _, rerr := raster.render_ledger_parallel(&fb, &off_ledger, cfg); rerr != .None {
 		return nil, saw_non_normal_bm, false, false
 	}
 
@@ -2504,7 +2526,8 @@ push_form_xobject_frame :: proc(
 	force_no_group := false,
 	track_active := false,
 ) -> bool {
-	if len(eng.active_xobjects) >= MAX_XOBJECT_DEPTH || len(eng.cmds) >= MAX_RENDER_CMDS || !engine_arena_within_budget(eng) {
+	cur_prims := int(eng.ledger.prim_count) if eng.ledger != nil else 0
+	if len(eng.active_xobjects) >= MAX_XOBJECT_DEPTH || cur_prims >= MAX_RENDER_CMDS || !engine_arena_within_budget(eng) {
 		return false
 	}
 	ref_key := (u64(owner.num) << 16) | u64(owner.gen)
@@ -2628,16 +2651,6 @@ push_form_xobject_frame :: proc(
 				emit_c := conv.rgba
 				emit_c.a = gfx.clamp01(emit_c.a * gs_cur.alpha_fill)
 				rpath := make_arena_rect_path(eng.arena_alloc, bbox.x0, bbox.y0, bw, bh)
-				append(&eng.cmds, raster.Render_Cmd{
-					kind           = .Fill_Path,
-					path           = rpath,
-					rule           = .Non_Zero,
-					ctm            = next_ctm,
-					flatness       = gs_cur.flatness,
-					color          = emit_c,
-					blend_mode     = gs_cur.blend_mode,
-					alpha_is_shape = gs_cur.alpha_is_shape,
-				})
 				emit_ir_path_draw(eng, rpath, .Path_Fill, .Non_Zero, gs_cur, next_ctm, &emit_c)
 				return false
 			}
@@ -2762,13 +2775,6 @@ push_form_xobject_frame :: proc(
 	}
 
 	if has_group {
-		append(&eng.cmds, raster.Render_Cmd{
-			kind        = .Begin_Group,
-			isolated    = isolated,
-			knockout    = knockout,
-			group_alpha = gs.alpha_fill,
-			blend_mode  = gs.blend_mode,
-		})
 		ir_bb := common.Rect{dev_bb.x0, dev_bb.y0, dev_bb.x1, dev_bb.y1} if has_bb else (eng.ledger.bounds if eng.ledger != nil else common.RECT_EMPTY)
 		emit_ir_group_begin(eng, isolated, knockout, gs.alpha_fill, gs.blend_mode, ir_bb)
 		// Inside a transparency group, outer ca/BM belong to the group composite itself
@@ -2782,16 +2788,10 @@ push_form_xobject_frame :: proc(
 			gs.clip_bbox = gfx.rect_intersect(gs.clip_bbox, dev_bb)
 		}
 		clip_path := make_arena_rect_path(eng.arena_alloc, bbox.x0, bbox.y0, bbox.x1 - bbox.x0, bbox.y1 - bbox.y0)
-		append(&eng.cmds, raster.Render_Cmd{
-			kind = .Clip_Path,
-			path = clip_path,
-			rule = .Non_Zero,
-			ctm  = gs.ctm,
-		})
 		emit_ir_clip_cmd(eng, clip_path, .Non_Zero, gs.flatness, gs.ctm)
 	}
 
-	cmds_before_body := len(eng.cmds)
+	cmds_before_body := int(eng.ledger.prim_count) if eng.ledger != nil else 0
 
 	f.operands = make([dynamic]Content_Token, 0, 32, eng.allocator)
 	f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
@@ -2820,6 +2820,198 @@ exec_form_xobject :: proc(eng: ^Engine_Context, stm: pdf.Stream_Ref, owner: pdf.
 	} else {
 		delete(frames)
 	}
+}
+
+@(private)
+ledger_to_render_cmds_arena :: proc(l: ^ir.Display_Ledger, alloc: mem.Allocator) -> []raster.Render_Cmd {
+	if l == nil || l.prim_count == 0 {
+		return nil
+	}
+	ir_to_gfx_bm :: proc "contextless" (bm: ir.Blend_Mode) -> gfx.Blend_Mode {
+		switch bm {
+		case .Normal:      return .Normal
+		case .Multiply:    return .Multiply
+		case .Screen:      return .Screen
+		case .Overlay:     return .Overlay
+		case .Darken:      return .Darken
+		case .Lighten:     return .Lighten
+		case .Color_Dodge: return .Color_Dodge
+		case .Color_Burn:  return .Color_Burn
+		case .Hard_Light:  return .Hard_Light
+		case .Soft_Light:  return .Soft_Light
+		case .Difference:  return .Difference
+		case .Exclusion:   return .Exclusion
+		case .Hue:         return .Hue
+		case .Saturation:  return .Saturation
+		case .Color:       return .Color
+		case .Luminosity:  return .Luminosity
+		}
+		return .Normal
+	}
+	mat_path :: proc(l: ^ir.Display_Ledger, pid: u32, alloc: mem.Allocator) -> raster.Path {
+		pd, ok := ir.ledger_get_path(l, pid)
+		if !ok || pd.verb_count == 0 {
+			return {}
+		}
+		verbs := make([]raster.Path_Verb, pd.verb_count, alloc)
+		pts := make([]gfx.Vec2, pd.point_count, alloc)
+		for vi in 0..<pd.verb_count {
+			if vb, ok_v := ir.ledger_get_path_verb(l, pd.verb_offset + vi); ok_v {
+				verbs[vi] = raster.Path_Verb(vb)
+			}
+		}
+		for pi in 0..<pd.point_count {
+			if pt, ok_p := ir.ledger_get_path_point(l, pd.point_offset + pi); ok_p {
+				pts[pi] = gfx.Vec2{pt.x, pt.y}
+			}
+		}
+		return raster.Path{verbs = verbs, points = pts}
+	}
+	mat_ctm :: proc "contextless" (l: ^ir.Display_Ledger, cid: u32) -> gfx.Matrix_2D {
+		if cid == ir.CTM_IDENTITY {
+			return gfx.MATRIX_IDENTITY
+		}
+		if m, ok := ir.ledger_get_ctm(l, cid); ok {
+			return gfx.Matrix_2D{m.a, m.b, m.c, m.d, m.e, m.f}
+		}
+		return gfx.MATRIX_IDENTITY
+	}
+
+	out := make([dynamic]raster.Render_Cmd, 0, int(l.prim_count), alloc)
+	cur := ir.ledger_iter_prims(l)
+	for {
+		v, ok := ir.ledger_prim_cursor_next(&cur)
+		if !ok {
+			break
+		}
+		#partial switch v.kind {
+		case .Save_State:
+			append(&out, raster.Render_Cmd{kind = .Save_State})
+		case .Restore_State:
+			append(&out, raster.Render_Cmd{kind = .Restore_State})
+		case .End_Group:
+			append(&out, raster.Render_Cmd{kind = .End_Group})
+		case .End_SMask:
+			append(&out, raster.Render_Cmd{kind = .End_SMask})
+		case .Clear_SMask:
+			append(&out, raster.Render_Cmd{kind = .Clear_SMask})
+		case .Begin_Group:
+			if gd, ok_g := ir.ledger_get_group(l, v.payload_id); ok_g {
+				append(&out, raster.Render_Cmd{
+					kind        = .Begin_Group,
+					isolated    = gd.isolated,
+					knockout    = gd.knockout,
+					group_alpha = f64(gd.alpha),
+					blend_mode  = ir_to_gfx_bm(gd.blend_mode),
+				})
+			}
+		case .Begin_SMask:
+			if sm, ok_sm := ir.ledger_get_smask(l, v.payload_id); ok_sm {
+				append(&out, raster.Render_Cmd{
+					kind = .Begin_SMask,
+					smask = gfx.Soft_Mask{
+						kind         = .Alpha if sm.kind == .Alpha else .Luminosity,
+						has_bc       = sm.has_bc,
+						bc           = sm.bc,
+						tr_proc      = gfx.Transfer_Proc(sm.tr_proc),
+						tr_user_data = sm.tr_user_data,
+					},
+				})
+			}
+		case .Clip_Path:
+			if cn, ok_c := ir.ledger_get_clip(l, v.payload_id); ok_c {
+				append(&out, raster.Render_Cmd{
+					kind     = .Clip_Path,
+					path     = mat_path(l, cn.path_id, alloc),
+					rule     = raster.Fill_Rule(cn.rule),
+					ctm      = mat_ctm(l, cn.ctm_id),
+					flatness = cn.flatness,
+				})
+			}
+		case .Path_Fill, .Path_Stroke:
+			st, _ := ir.ledger_get_style(l, v.style_id)
+			p := mat_path(l, v.payload_id, alloc)
+			ctm := mat_ctm(l, v.ctm_id)
+			if v.kind == .Path_Fill {
+				rule := raster.Fill_Rule.Non_Zero if .Non_Zero_Fill in v.flags else raster.Fill_Rule.Even_Odd
+				append(&out, raster.Render_Cmd{
+					kind           = .Fill_Path,
+					path           = p,
+					rule           = rule,
+					ctm            = ctm,
+					flatness       = st.flatness,
+					color          = gfx.RGBA_F64{f64(st.fill_color[0]), f64(st.fill_color[1]), f64(st.fill_color[2]), f64(st.fill_color[3])},
+					blend_mode     = ir_to_gfx_bm(st.blend_mode),
+					alpha_is_shape = .Alpha_Is_Shape in v.flags || st.alpha_is_shape,
+				})
+			} else {
+				dash_copy: []f64 = nil
+				if st.dash_count > 0 {
+					dash_copy = make([]f64, st.dash_count, alloc)
+					for di in 0..<st.dash_count {
+						if dv, ok_d := ir.ledger_get_dash(l, st.dash_start + di); ok_d {
+							dash_copy[di] = dv
+						}
+					}
+				}
+				append(&out, raster.Render_Cmd{
+					kind = .Stroke_Path,
+					path = p,
+					stroke_style = raster.Stroke_Style{
+						line_width   = st.line_width,
+						line_cap     = gfx.Line_Cap(st.line_cap),
+						line_join    = gfx.Line_Join(st.line_join),
+						miter_limit  = st.miter_limit,
+						dash_pattern = dash_copy,
+						dash_phase   = st.dash_offset,
+					},
+					ctm            = ctm,
+					flatness       = st.flatness,
+					color          = gfx.RGBA_F64{f64(st.stroke_color[0]), f64(st.stroke_color[1]), f64(st.stroke_color[2]), f64(st.stroke_color[3])},
+					blend_mode     = ir_to_gfx_bm(st.blend_mode),
+					alpha_is_shape = .Alpha_Is_Shape in v.flags || st.alpha_is_shape,
+				})
+			}
+		case .Shading:
+			if sd, ok_sd := ir.ledger_get_shading_draw(l, v.payload_id); ok_sd && sd.shading_ptr != nil {
+				st, _ := ir.ledger_get_style(l, v.style_id)
+				p := mat_path(l, sd.path_id, alloc) if sd.has_shape else raster.Path{}
+				append(&out, raster.Render_Cmd{
+					kind                 = .Fill_Shading,
+					path                 = p,
+					rule                 = raster.Fill_Rule(sd.rule),
+					ctm                  = mat_ctm(l, v.ctm_id),
+					flatness             = st.flatness,
+					color                = gfx.RGBA_F64{0, 0, 0, f64(st.fill_color[3])},
+					blend_mode           = ir_to_gfx_bm(st.blend_mode),
+					alpha_is_shape       = .Alpha_Is_Shape in v.flags || st.alpha_is_shape,
+					shading              = (^raster.Shading_Desc)(sd.shading_ptr),
+					has_shading_shape    = sd.has_shape,
+					has_pattern_base_ctm = sd.has_pattern_base_ctm,
+					pattern_base_ctm     = gfx.Matrix_2D{sd.pattern_base_ctm.a, sd.pattern_base_ctm.b, sd.pattern_base_ctm.c, sd.pattern_base_ctm.d, sd.pattern_base_ctm.e, sd.pattern_base_ctm.f},
+				})
+			}
+		case .Fill_Pattern:
+			if pd, ok_pd := ir.ledger_get_pattern_draw(l, v.payload_id); ok_pd && pd.pattern_ptr != nil {
+				st, _ := ir.ledger_get_style(l, v.style_id)
+				append(&out, raster.Render_Cmd{
+					kind                 = .Fill_Pattern,
+					path                 = mat_path(l, pd.path_id, alloc),
+					rule                 = raster.Fill_Rule(pd.rule),
+					ctm                  = mat_ctm(l, v.ctm_id),
+					flatness             = st.flatness,
+					color                = gfx.RGBA_F64{f64(st.fill_color[0]), f64(st.fill_color[1]), f64(st.fill_color[2]), f64(st.fill_color[3])},
+					blend_mode           = ir_to_gfx_bm(st.blend_mode),
+					alpha_is_shape       = .Alpha_Is_Shape in v.flags || st.alpha_is_shape,
+					pattern              = (^raster.Tiling_Pattern_Desc)(pd.pattern_ptr),
+					has_pattern_base_ctm = pd.has_base_ctm,
+					pattern_base_ctm     = gfx.Matrix_2D{pd.base_ctm.a, pd.base_ctm.b, pd.base_ctm.c, pd.base_ctm.d, pd.base_ctm.e, pd.base_ctm.f},
+				})
+			}
+		case .Glyph_Run, .Image:
+		}
+	}
+	return out[:]
 }
 
 @(private)
@@ -2854,11 +3046,25 @@ compile_tiling_pattern :: proc(
 
 	pat_matrix := read_matrix_2d(eng, stm.dict, "Matrix", gfx.MATRIX_IDENTITY)
 
-	// Compile pattern stream commands with isolated command list, path builder, base CTM, and XObject recursion stack.
-	saved_cmds := eng.cmds
-	eng.cmds = make([dynamic]raster.Render_Cmd, 0, 32, eng.arena_alloc)
+	// Compile pattern stream commands into an isolated Display_Ledger, then materialize Tiling_Pattern_Desc.cmds.
+	pat_ir_arena: common.Page_IR_Arena
+	if common.page_ir_arena_init(&pat_ir_arena) != nil {
+		return nil, false
+	}
+	pat_ledger: ir.Display_Ledger
+	if ir.ledger_init(&pat_ledger, &pat_ir_arena, common.Rect{-1e6, -1e6, 1e6, 1e6}, 1e6, skip_tile_bucketing = true) != .None {
+		common.page_ir_arena_destroy(&pat_ir_arena)
+		return nil, false
+	}
 	saved_ledger := eng.ledger
-	eng.ledger = nil
+	eng.ledger = &pat_ledger
+	saved_tile_ledger := eng.tile_ledger
+	eng.tile_ledger = nil
+	saved_clip_stack := eng.ir_clip_stack
+	eng.ir_clip_stack = make([dynamic]u32, 0, 16, context.temp_allocator)
+	append(&eng.ir_clip_stack, ir.CLIP_NONE)
+	saved_ctm_valid := eng.last_ir_ctm_valid
+	eng.last_ir_ctm_valid = false
 	saved_active_xo := eng.active_xobjects
 	eng.active_xobjects = make([dynamic]pdf.Obj_Ref, 0, 16, eng.allocator)
 	saved_pb := eng.path_builder
@@ -2870,7 +3076,12 @@ compile_tiling_pattern :: proc(
 	defer {
 		delete(eng.active_xobjects)
 		eng.active_xobjects = saved_active_xo
+		delete(eng.ir_clip_stack)
+		eng.ir_clip_stack = saved_clip_stack
+		eng.last_ir_ctm_valid = saved_ctm_valid
+		eng.tile_ledger = saved_tile_ledger
 		eng.ledger = saved_ledger
+		common.page_ir_arena_destroy(&pat_ir_arena)
 		raster.path_builder_destroy(&eng.path_builder)
 		eng.path_builder = saved_pb
 		eng.cur_pt = saved_cur_pt
@@ -2921,8 +3132,7 @@ compile_tiling_pattern :: proc(
 		pop(&eng.active_patterns)
 	}
 
-	pat_cmds := eng.cmds[:]
-	eng.cmds = saved_cmds
+	pat_cmds := ledger_to_render_cmds_arena(&pat_ledger, eng.arena_alloc)
 
 	pat, _ := new(raster.Tiling_Pattern_Desc, eng.arena_alloc)
 	pat^ = raster.Tiling_Pattern_Desc{
@@ -3779,15 +3989,15 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 	m_ir := ir_to_common_mat(gs.ctm)
 	box_ir := common.rect_transform(m_ir, common.Rect{0, 0, 1, 1})
 
-	// Preserve tiled semantic IR image primitive when ledger is in tiled query mode
-	if eng.ledger != nil && eng.ledger.bucket_on_emit {
-		if idx_img, err_i := ir.ledger_add_image_draw(eng.ledger, ir.Image_Draw_Desc{
-			image_id    = u32(eng.ledger.image_count + 1),
+	// Preserve tiled semantic IR image primitive when caller passed a tiled Display_Ledger
+	if eng.tile_ledger != nil {
+		if idx_img, err_i := ir.ledger_add_image_draw(eng.tile_ledger, ir.Image_Draw_Desc{
+			image_id    = u32(eng.tile_ledger.image_count + 1),
 			transform   = m_ir,
 			src_rect    = common.Rect{0, 0, f64(samp.width), f64(samp.height)},
 			interpolate = samp.interpolate,
 		}); err_i == .None {
-			_, _, _ = ir.ledger_add_primitive(eng.ledger, .Image, box_ir, idx_img, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1])
+			_, _, _ = ir.ledger_add_primitive(eng.tile_ledger, .Image, box_ir, idx_img, ir.CLIP_NONE)
 		}
 	}
 
@@ -3810,91 +4020,26 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 			domain_2d    = {0, 1, 0, 1},
 			sh_matrix    = gfx.MATRIX_IDENTITY,
 		}
-		append(&eng.cmds, raster.Render_Cmd{
-			kind        = .Begin_Group,
-			isolated    = true,
-			knockout    = false,
-			group_alpha = gs.alpha_fill,
-			blend_mode  = gs.blend_mode,
-		})
 		emit_ir_group_begin(eng, true, false, gs.alpha_fill, gs.blend_mode, box_ir)
 
 		sm_lum := gfx.Soft_Mask{kind = .Luminosity, has_bc = true, bc = {0, 0, 0}}
-		append(&eng.cmds, raster.Render_Cmd{kind = .Begin_SMask, smask = sm_lum})
 		emit_ir_smask_cmd(eng, .Begin_SMask, sm_lum)
-
-		append(&eng.cmds, raster.Render_Cmd{
-			kind                 = .Fill_Shading,
-			path                 = unit_rect,
-			rule                 = .Non_Zero,
-			ctm                  = gs.ctm,
-			color                = gfx.RGBA_F64{0, 0, 0, 1.0},
-			shading              = mask_sh,
-			has_shading_shape    = true,
-			has_pattern_base_ctm = true,
-			pattern_base_ctm     = gs.ctm,
-			blend_mode           = .Normal,
-		})
-		if ir_is_unified(eng) {
-			emit_ir_shading_draw(eng, mask_sh, gs.ctm, 1.0, .Normal, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
-		}
-
-		append(&eng.cmds, raster.Render_Cmd{kind = .End_SMask})
+		emit_ir_shading_draw(eng, mask_sh, gs.ctm, 1.0, .Normal, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
 		emit_ir_smask_cmd(eng, .End_SMask)
 
 		if ef.fill_is_pattern && ef.fill_shading_pat != nil {
 			pat_ctm := gfx.matrix_multiply(ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1])
-			append(&eng.cmds, raster.Render_Cmd{
-				kind                 = .Fill_Shading,
-				path                 = unit_rect,
-				rule                 = .Non_Zero,
-				ctm                  = gs.ctm,
-				color                = gfx.RGBA_F64{0, 0, 0, 1.0},
-				blend_mode           = .Normal,
-				alpha_is_shape       = gs.alpha_is_shape,
-				shading              = ef.fill_shading_pat,
-				has_shading_shape    = true,
-				has_pattern_base_ctm = true,
-				pattern_base_ctm     = pat_ctm,
-			})
-			if ir_is_unified(eng) {
-				emit_ir_shading_draw(eng, ef.fill_shading_pat, gs.ctm, 1.0, .Normal, gs.alpha_is_shape, unit_rect, .Non_Zero, true, true, pat_ctm, gs.flatness)
-			}
+			emit_ir_shading_draw(eng, ef.fill_shading_pat, gs.ctm, 1.0, .Normal, gs.alpha_is_shape, unit_rect, .Non_Zero, true, true, pat_ctm, gs.flatness)
 		} else if ef.fill_is_pattern && ef.fill_pattern != nil {
 			c_pat := ef.fill_uncol_rgba
 			c_pat.a = 1.0
 			base_ctm := eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]
-			append(&eng.cmds, raster.Render_Cmd{
-				kind                 = .Fill_Pattern,
-				path                 = unit_rect,
-				rule                 = .Non_Zero,
-				ctm                  = gs.ctm,
-				color                = c_pat,
-				blend_mode           = .Normal,
-				alpha_is_shape       = gs.alpha_is_shape,
-				pattern              = ef.fill_pattern,
-				has_pattern_base_ctm = true,
-				pattern_base_ctm     = base_ctm,
-			})
-			if ir_is_unified(eng) {
-				emit_ir_pattern_draw(eng, unit_rect, .Non_Zero, gs.ctm, gs.flatness, c_pat, .Normal, gs.alpha_is_shape, ef.fill_pattern, true, base_ctm)
-			}
+			emit_ir_pattern_draw(eng, unit_rect, .Non_Zero, gs.ctm, gs.flatness, c_pat, .Normal, gs.alpha_is_shape, ef.fill_pattern, true, base_ctm)
 		} else {
 			fill_c := gfx.gstate_resolve_fill_rgba(gs)
 			fill_c.a = 1.0
-			append(&eng.cmds, raster.Render_Cmd{
-				kind       = .Fill_Path,
-				path       = unit_rect,
-				rule       = .Non_Zero,
-				ctm        = gs.ctm,
-				color      = fill_c,
-				blend_mode = .Normal,
-			})
-			if ir_is_unified(eng) {
-				emit_ir_path_draw(eng, unit_rect, .Path_Fill, .Non_Zero, gs, gs.ctm, &fill_c)
-			}
+			emit_ir_path_draw(eng, unit_rect, .Path_Fill, .Non_Zero, gs, gs.ctm, &fill_c)
 		}
-		append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
 		emit_ir_group_end(eng)
 		return
 	}
@@ -3920,72 +4065,17 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 			sh_matrix    = gfx.MATRIX_IDENTITY,
 		}
 		// Isolated group preserves any outer gs SMask while applying the image's own SMask!
-		append(&eng.cmds, raster.Render_Cmd{
-			kind        = .Begin_Group,
-			isolated    = true,
-			knockout    = false,
-			group_alpha = gs.alpha_fill,
-			blend_mode  = gs.blend_mode,
-		})
 		emit_ir_group_begin(eng, true, false, gs.alpha_fill, gs.blend_mode, box_ir)
 
 		sm_lum := gfx.Soft_Mask{kind = .Luminosity, has_bc = true, bc = {0, 0, 0}}
-		append(&eng.cmds, raster.Render_Cmd{kind = .Begin_SMask, smask = sm_lum})
 		emit_ir_smask_cmd(eng, .Begin_SMask, sm_lum)
-
-		append(&eng.cmds, raster.Render_Cmd{
-			kind                 = .Fill_Shading,
-			path                 = unit_rect,
-			rule                 = .Non_Zero,
-			ctm                  = gs.ctm,
-			color                = gfx.RGBA_F64{0, 0, 0, 1.0},
-			shading              = alpha_sh,
-			has_shading_shape    = true,
-			has_pattern_base_ctm = true,
-			pattern_base_ctm     = gs.ctm,
-			blend_mode           = .Normal,
-		})
-		if ir_is_unified(eng) {
-			emit_ir_shading_draw(eng, alpha_sh, gs.ctm, 1.0, .Normal, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
-		}
-
-		append(&eng.cmds, raster.Render_Cmd{kind = .End_SMask})
+		emit_ir_shading_draw(eng, alpha_sh, gs.ctm, 1.0, .Normal, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
 		emit_ir_smask_cmd(eng, .End_SMask)
 
-		append(&eng.cmds, raster.Render_Cmd{
-			kind                 = .Fill_Shading,
-			path                 = unit_rect,
-			rule                 = .Non_Zero,
-			ctm                  = gs.ctm,
-			color                = gfx.RGBA_F64{0, 0, 0, 1.0},
-			shading              = rgb_sh,
-			has_shading_shape    = true,
-			has_pattern_base_ctm = true,
-			pattern_base_ctm     = gs.ctm,
-			blend_mode           = .Normal,
-		})
-		if ir_is_unified(eng) {
-			emit_ir_shading_draw(eng, rgb_sh, gs.ctm, 1.0, .Normal, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
-		}
-
-		append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
+		emit_ir_shading_draw(eng, rgb_sh, gs.ctm, 1.0, .Normal, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
 		emit_ir_group_end(eng)
 	} else {
-		append(&eng.cmds, raster.Render_Cmd{
-			kind                 = .Fill_Shading,
-			path                 = unit_rect,
-			rule                 = .Non_Zero,
-			ctm                  = gs.ctm,
-			color                = gfx.RGBA_F64{0, 0, 0, gs.alpha_fill},
-			shading              = rgb_sh,
-			has_shading_shape    = true,
-			has_pattern_base_ctm = true,
-			pattern_base_ctm     = gs.ctm,
-			blend_mode           = gs.blend_mode,
-		})
-		if ir_is_unified(eng) {
-			emit_ir_shading_draw(eng, rgb_sh, gs.ctm, gs.alpha_fill, gs.blend_mode, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
-		}
+		emit_ir_shading_draw(eng, rgb_sh, gs.ctm, gs.alpha_fill, gs.blend_mode, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
 	}
 }
 
@@ -3996,7 +4086,6 @@ push_graphics_state :: proc(eng: ^Engine_Context) {
 	if gfx.gstate_push(&eng.gstate_stack) == .None {
 		top_ef := eng.eng_frames[len(eng.eng_frames) - 1]
 		append(&eng.eng_frames, top_ef)
-		append(&eng.cmds, raster.Render_Cmd{kind = .Save_State})
 		emit_ir_state_cmd(eng, true)
 		if eng.ledger != nil {
 			append(&eng.ir_clip_stack, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1])
@@ -4010,7 +4099,6 @@ pop_graphics_state :: proc(eng: ^Engine_Context) {
 		if len(eng.eng_frames) > 1 {
 			pop(&eng.eng_frames)
 		}
-		append(&eng.cmds, raster.Render_Cmd{kind = .Restore_State})
 		emit_ir_state_cmd(eng, false)
 		if eng.ledger != nil && len(eng.ir_clip_stack) > 1 {
 			pop(&eng.ir_clip_stack)
@@ -4078,6 +4166,34 @@ emit_ir_path_draw :: proc(
 		flags += {.Alpha_Is_Shape}
 	}
 	_, _, _ = ir.ledger_add_primitive(eng.ledger, kind, dev_bb, path_id, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1], style_id, ir.SEMANTIC_NONE, flags, ctm_id)
+
+	// Optional tiled semantic IR mirror when caller supplied a bucketed Display_Ledger
+	if eng.tile_ledger != nil && fill_override == nil {
+		ir_verbs := make([]ir.Path_Verb, len(p.verbs), context.temp_allocator)
+		ir_pts := make([]common.Vec2, len(p.points), context.temp_allocator)
+		defer delete(ir_verbs, context.temp_allocator)
+		defer delete(ir_pts, context.temp_allocator)
+		for v, i in p.verbs { ir_verbs[i] = ir.Path_Verb(v) }
+		for pt, i in p.points { ir_pts[i] = common.Vec2{pt.x, pt.y} }
+		if tpid, tperr := ir.ledger_add_path(eng.tile_ledger, ir_verbs, ir_pts, path_rect); tperr == .None {
+			if tsid, tserr := ir.ledger_add_style(eng.tile_ledger, ir.Style_Input{
+				fill_color     = {f32(fill_c.r), f32(fill_c.g), f32(fill_c.b), f32(fill_c.a)},
+				stroke_color   = {f32(strk_c.r), f32(strk_c.g), f32(strk_c.b), f32(strk_c.a)},
+				line_width     = gs.line_width,
+				miter_limit    = gs.miter_limit,
+				dash_offset    = gs.dash_phase,
+				dashes         = gfx.gstate_dash_slice(gs),
+				line_cap       = ir.Line_Cap(gs.line_cap),
+				line_join      = ir.Line_Join(gs.line_join),
+				fill_rule      = rule,
+				blend_mode     = gfx_to_ir_blend_mode(gs.blend_mode),
+				flatness       = gs.flatness,
+				alpha_is_shape = gs.alpha_is_shape,
+			}); tserr == .None {
+				_, _, _ = ir.ledger_add_primitive(eng.tile_ledger, kind, dev_bb, tpid, ir.CLIP_NONE, tsid, ir.SEMANTIC_NONE, flags)
+			}
+		}
+	}
 }
 
 @(private)
@@ -4103,13 +4219,6 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 			ef.stroke_is_pattern
 		)
 		if need_knockout_group {
-			append(&eng.cmds, raster.Render_Cmd{
-				kind        = .Begin_Group,
-				isolated    = false,
-				knockout    = true,
-				group_alpha = 1.0,
-				blend_mode  = .Normal,
-			})
 			pbbox := raster.path_compute_bbox(p)
 			dev_bb := gfx.matrix_transform_rect(gs.ctm, pbbox)
 			emit_ir_group_begin(eng, false, true, 1.0, .Normal, common.Rect{dev_bb.x0, dev_bb.y0, dev_bb.x1, dev_bb.y1})
@@ -4117,82 +4226,21 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 		if do_fill {
 			if ef.fill_is_pattern && ef.fill_shading_pat != nil {
 				pat_ctm := gfx.matrix_multiply(ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1])
-				append(&eng.cmds, raster.Render_Cmd{
-					kind                 = .Fill_Shading,
-					path                 = p,
-					rule                 = rule,
-					ctm                  = gs.ctm,
-					flatness             = gs.flatness,
-					color                = gfx.RGBA_F64{0, 0, 0, gs.alpha_fill},
-					blend_mode           = gs.blend_mode,
-					alpha_is_shape       = gs.alpha_is_shape,
-					shading              = ef.fill_shading_pat,
-					has_shading_shape    = true,
-					has_pattern_base_ctm = true,
-					pattern_base_ctm     = pat_ctm,
-				})
 				emit_ir_shading_draw(eng, ef.fill_shading_pat, gs.ctm, gs.alpha_fill, gs.blend_mode, gs.alpha_is_shape, p, ir.Fill_Rule(rule), true, true, pat_ctm, gs.flatness)
 			} else if ef.fill_is_pattern && ef.fill_pattern != nil {
 				c_pat := ef.fill_uncol_rgba
 				c_pat.a = gs.alpha_fill
 				base_ctm := eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]
-				append(&eng.cmds, raster.Render_Cmd{
-					kind                 = .Fill_Pattern,
-					path                 = p,
-					rule                 = rule,
-					ctm                  = gs.ctm,
-					flatness             = gs.flatness,
-					color                = c_pat,
-					blend_mode           = gs.blend_mode,
-					alpha_is_shape       = gs.alpha_is_shape,
-					pattern              = ef.fill_pattern,
-					has_pattern_base_ctm = true,
-					pattern_base_ctm     = base_ctm,
-				})
 				emit_ir_pattern_draw(eng, p, ir.Fill_Rule(rule), gs.ctm, gs.flatness, c_pat, gs.blend_mode, gs.alpha_is_shape, ef.fill_pattern, true, base_ctm)
 			} else {
-				append(&eng.cmds, raster.Render_Cmd{
-					kind           = .Fill_Path,
-					path           = p,
-					rule           = rule,
-					ctm            = gs.ctm,
-					flatness       = gs.flatness,
-					color          = gfx.gstate_resolve_fill_rgba(gs),
-					blend_mode     = gs.blend_mode,
-					alpha_is_shape = gs.alpha_is_shape,
-				})
 				emit_ir_path_draw(eng, p, .Path_Fill, ir.Fill_Rule(rule), gs, gs.ctm)
 			}
 		}
 
 		if do_stroke {
-			dash_src := gfx.gstate_dash_slice(gs)
-			dash_copy: []f64 = nil
-			if len(dash_src) > 0 {
-				dash_copy = make([]f64, len(dash_src), eng.arena_alloc)
-				copy(dash_copy, dash_src)
-			}
-			append(&eng.cmds, raster.Render_Cmd{
-				kind = .Stroke_Path,
-				path = p,
-				stroke_style = raster.Stroke_Style{
-					line_width   = gs.line_width,
-					line_cap     = gs.line_cap,
-					line_join    = gs.line_join,
-					miter_limit  = gs.miter_limit,
-					dash_pattern = dash_copy,
-					dash_phase   = gs.dash_phase,
-				},
-				ctm            = gs.ctm,
-				flatness       = gs.flatness,
-				color          = gfx.gstate_resolve_stroke_rgba(gs),
-				blend_mode     = gs.blend_mode,
-				alpha_is_shape = gs.alpha_is_shape,
-			})
 			emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, gs, gs.ctm)
 		}
 		if need_knockout_group {
-			append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
 			emit_ir_group_end(eng)
 		}
 	}
@@ -4212,13 +4260,6 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 				gs.clip_bbox = gfx.rect_intersect(gs.clip_bbox, clip_bb)
 			}
 		}
-		append(&eng.cmds, raster.Render_Cmd{
-			kind     = .Clip_Path,
-			path     = p,
-			rule     = clip_rule,
-			ctm      = gs.ctm,
-			flatness = gs.flatness,
-		})
 		emit_ir_clip_cmd(eng, p, ir.Fill_Rule(clip_rule), gs.flatness, gs.ctm)
 	}
 
@@ -4712,15 +4753,6 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 					if sh_desc, ok_sh := parse_shading_desc(eng, sh_obj); ok_sh {
 						ensure_smask_synced(eng)
 						gs = gfx.gstate_current(&eng.gstate_stack)
-						append(&eng.cmds, raster.Render_Cmd{
-							kind              = .Fill_Shading,
-							ctm               = gs.ctm,
-							color             = gfx.RGBA_F64{0, 0, 0, gs.alpha_fill},
-							blend_mode        = gs.blend_mode,
-							alpha_is_shape    = gs.alpha_is_shape,
-							shading           = sh_desc,
-							has_shading_shape = false,
-						})
 						emit_ir_shading_draw(eng, sh_desc, gs.ctm, gs.alpha_fill, gs.blend_mode, gs.alpha_is_shape, {}, .Non_Zero, false, false, gfx.MATRIX_IDENTITY, gs.flatness)
 					}
 				}
