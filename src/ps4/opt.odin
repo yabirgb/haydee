@@ -740,6 +740,25 @@ simplify_block :: proc(
 			if b_info.has_const && transmute(u64)b_info.const_val.r == 0 {
 				vregs[ins.dst].alias = ins.a; ins.op = .Nop; ins.flags = SSA_FLAG_DEAD; changed^ = true; continue
 			}
+			// Exact IEEE-754 identity for bounded outputs (`|y1| <= 1e12 < 2^52`):
+			// if y1 = fl(1.0 - z) and y2 = fl(1.0 - y1), then fl(1.0 - y2) == y1 bit-for-bit.
+			if a_info != nil && a_info.has_const && a_info.const_val.kind == .Real && a_info.const_val.r == 1.0 &&
+			   ins.b != INVALID_REG && int(ins.b) < len(def_idx) && def_idx[ins.b] >= 0 {
+				prev := &fn.instrs[def_idx[ins.b]]
+				if prev.op == .Sub_F64 && prev.a != INVALID_REG && prev.b != INVALID_REG &&
+				   vregs[prev.a].has_const && vregs[prev.a].const_val.kind == .Real && vregs[prev.a].const_val.r == 1.0 {
+					y1 := resolve_alias(vregs, prev.b)
+					if y1 != INVALID_REG && int(y1) < len(def_idx) && def_idx[y1] >= 0 {
+						prev2 := &fn.instrs[def_idx[y1]]
+						if prev2.op == .Sub_F64 && prev2.a != INVALID_REG &&
+						   vregs[prev2.a].has_const && vregs[prev2.a].const_val.kind == .Real && vregs[prev2.a].const_val.r == 1.0 &&
+						   vregs[y1].has_range && vregs[y1].min_val >= -1e12 && vregs[y1].max_val <= 1e12 {
+							vregs[ins.dst].alias = y1
+							ins.op = .Nop; ins.flags = SSA_FLAG_DEAD; changed^ = true; continue
+						}
+					}
+				}
+			}
 		case .Mul_F64:
 			if b_info.has_const && b_info.const_val.r == 1.0 {
 				vregs[ins.dst].alias = ins.a; ins.op = .Nop; ins.flags = SSA_FLAG_DEAD; changed^ = true; continue
