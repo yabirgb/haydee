@@ -840,3 +840,135 @@ test_ccitt_damaged_rows_and_all_filter_dispatch_leaks :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
+@(test)
+test_dct_arena_and_temp_allocator_8_conforme_cases :: proc(t: ^testing.T) {
+	// Regression test for #102 (`8 cierre` crashes in `decode_dct`):
+	// `exec_graphics.odin` calls `decode_dct` with `context.temp_allocator` (an arena allocator).
+	// Previously `img.pixels = nil` wiped `img.pixels.allocator`, making `jpeg.destroy(img)` call
+	// `_heap_free` on arena-allocated `Image` and `JPEG_Info` -> ASan SEGV/BUS!
+	// Testing against a `mem.Arena` guarantees any allocator mismatch crashes immediately.
+	arena_buf := make([]u8, 4 * 1024 * 1024)
+	defer delete(arena_buf)
+	arena: mem.Arena
+	mem.arena_init(&arena, arena_buf)
+	arena_alloc := mem.arena_allocator(&arena)
+
+	// Generate all 8 representative JPEG streams matching the 8 crashing conforme vectors:
+	// 1. filtro_dct (baseline YCbCr 4:2:0)
+	rgb_img := make_test_image(32, 24, 3, 8)
+	defer delete(rgb_img.pixels)
+	j_filtro_dct: [dynamic]u8
+	defer delete(j_filtro_dct)
+	testing.expect(t, jpeg.save_to_buffer(&j_filtro_dct, &rgb_img, {}, 90, .S420, .Baseline) == nil)
+
+	// 2. jpeg_cmyk (4-channel CMYK + YCCK)
+	cmyk_img := make_test_image(24, 24, 4, 8)
+	defer delete(cmyk_img.pixels)
+	j_cmyk: [dynamic]u8
+	defer delete(j_cmyk)
+	testing.expect(t, jpeg.save_to_buffer(&j_cmyk, &cmyk_img, {}, 92, .S444, .Baseline, image.JPEG_Save_Options{color_space = .CMYK}) == nil)
+
+	// 3. jpeg_color (4:4:4 RGB/YCbCr)
+	j_color: [dynamic]u8
+	defer delete(j_color)
+	testing.expect(t, jpeg.save_to_buffer(&j_color, &rgb_img, {}, 95, .S444, .Baseline, image.JPEG_Save_Options{color_space = .RGB}) == nil)
+
+	// 4. jpeg_colortransform (YCCK forced to raw CMYK via ColorTransform=0 override)
+	j_ct: [dynamic]u8
+	defer delete(j_ct)
+	testing.expect(t, jpeg.save_to_buffer(&j_ct, &cmyk_img, {}, 92, .S444, .Baseline, image.JPEG_Save_Options{color_space = .YCCK}) == nil)
+
+	// 5. jpeg_progresivo (SOF2 progressive RGB)
+	j_prog: [dynamic]u8
+	defer delete(j_prog)
+	testing.expect(t, jpeg.save_to_buffer(&j_prog, &rgb_img, {}, 90, .S420, .Progressive) == nil)
+
+	// 6. mascara_jpeg (8-bit Grayscale SMask)
+	gray_img := make_test_image(24, 24, 1, 8)
+	defer delete(gray_img.pixels)
+	j_mask: [dynamic]u8
+	defer delete(j_mask)
+	testing.expect(t, jpeg.save_to_buffer(&j_mask, &gray_img, {}, 95, .S444, .Baseline) == nil)
+
+	// 7. mascara_jpeg_fina (narrow 1x32 grayscale mask)
+	thin_img := make_test_image(1, 32, 1, 8)
+	defer delete(thin_img.pixels)
+	j_mask_thin: [dynamic]u8
+	defer delete(j_mask_thin)
+	testing.expect(t, jpeg.save_to_buffer(&j_mask_thin, &thin_img, {}, 95, .S444, .Baseline) == nil)
+
+	// 8. progresivo_repetido (progressive grayscale + RGB repeated across arena & temp_allocator)
+	j_prog_rep: [dynamic]u8
+	defer delete(j_prog_rep)
+	testing.expect(t, jpeg.save_to_buffer(&j_prog_rep, &gray_img, {}, 92, .S444, .Progressive) == nil)
+
+	Case :: struct {
+		name:     string,
+		data:     []u8,
+		params:   codec.DCT_Params,
+		want_w:   int,
+		want_h:   int,
+		want_ch:  int,
+		want_cs:  image.JPEG_Color_Space,
+		budget:   int,
+	}
+	dp_ct0 := codec.default_dct_params()
+	dp_ct0.color_transform = 0
+	dp_gray := codec.default_dct_params()
+	dp_gray.expand_grayscale_to_rgb = false
+
+	cases := [?]Case{
+		{"filtro_dct",          j_filtro_dct[:], codec.DEFAULT_DCT_PARAMS, 32, 24, 3, .YCbCr, 32 * 24 * 3},
+		{"jpeg_cmyk",           j_cmyk[:],       codec.DEFAULT_DCT_PARAMS, 24, 24, 4, .CMYK,  24 * 24 * 4},
+		{"jpeg_color",          j_color[:],      codec.DEFAULT_DCT_PARAMS, 32, 24, 3, .RGB,   32 * 24 * 3},
+		{"jpeg_colortransform", j_ct[:],         dp_ct0,                   24, 24, 4, .CMYK,  24 * 24 * 4},
+		{"jpeg_progresivo",     j_prog[:],       codec.DEFAULT_DCT_PARAMS, 32, 24, 3, .YCbCr, 32 * 24 * 3},
+		{"mascara_jpeg",        j_mask[:],       dp_gray,                  24, 24, 1, .Gray,  24 * 24 * 1},
+		{"mascara_jpeg_fina",   j_mask_thin[:],  dp_gray,                   1, 32, 1, .Gray,   1 * 32 * 1},
+		{"progresivo_repetido", j_prog_rep[:],   dp_gray,                  24, 24, 1, .Gray,  24 * 24 * 1},
+	}
+
+	// Run all 8 under (a) mem.Arena, (b) context.temp_allocator, and (c) Tracking_Allocator.
+	for tc in cases {
+		mem.arena_free_all(&arena)
+		res_a, err_a := codec.decode_dct(tc.data, tc.budget, tc.params, arena_alloc)
+		testing.expect_value(t, err_a, codec.Error.None)
+		testing.expect_value(t, res_a.width, tc.want_w)
+		testing.expect_value(t, res_a.height, tc.want_h)
+		testing.expect_value(t, res_a.channels, tc.want_ch)
+		testing.expect_value(t, res_a.color_space, tc.want_cs)
+		testing.expect_value(t, len(res_a.pixels), tc.budget)
+		codec.dct_result_destroy(&res_a)
+
+		// Also verify repeated temp_allocator path used by exec_graphics.odin + decode_filter dispatch.
+		for _ in 0 ..< 2 {
+			res_t, err_t := codec.decode_dct(tc.data, tc.budget, tc.params, context.temp_allocator)
+			testing.expect_value(t, err_t, codec.Error.None)
+			testing.expect_value(t, len(res_t.pixels), tc.budget)
+			codec.dct_result_destroy(&res_t)
+
+			fp := codec.default_decode_params()
+			fp.dct = tc.params
+			out_f, err_f := codec.decode_filter(.DCTDecode, tc.data, tc.budget, fp, context.temp_allocator)
+			testing.expect_value(t, err_f, codec.Error.None)
+			testing.expect_value(t, len(out_f), tc.budget)
+			delete(out_f, context.temp_allocator)
+		}
+
+		// Budget-exceeded error cleanup path under mem.Arena too.
+		res_over, err_over := codec.decode_dct(tc.data, tc.budget - 1, tc.params, arena_alloc)
+		testing.expect_value(t, err_over, codec.Error.Output_Budget_Exceeded)
+		codec.dct_result_destroy(&res_over)
+
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		tr_alloc := mem.tracking_allocator(&track)
+		res_tr, err_tr := codec.decode_dct(tc.data, tc.budget, tc.params, tr_alloc)
+		testing.expect_value(t, err_tr, codec.Error.None)
+		codec.dct_result_destroy(&res_tr)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
+}
+

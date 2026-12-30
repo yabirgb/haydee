@@ -146,7 +146,18 @@ _app14_override_proc :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []u8,
 				}
 			}
 
-			take := min(len(p) - written, len(r.src) - r.pos)
+			avail := len(r.src) - r.pos
+			if !r.in_ecs {
+				for k := 0; k < avail; k += 1 {
+					if r.src[r.pos + k] == 0xFF {
+						if k > 0 {
+							avail = k
+						}
+						break
+					}
+				}
+			}
+			take := min(len(p) - written, avail)
 			copy(p[written:], r.src[r.pos:r.pos + take])
 			written += take
 			r.pos += take
@@ -395,8 +406,16 @@ decode_dct :: proc(
 	cs := jmeta.color_space if has_meta else info.color_space
 	ft := jmeta.frame_type if has_meta else info.frame_type
 
-	pixels := img.pixels[:]
-	img.pixels = nil // Transfer ownership of pixels slice directly without double copy.
+	// Transfer pixel buffer ownership without clearing img.pixels.allocator so
+	// jpeg.destroy(img) frees Image and JPEG_Info using the caller's allocator.
+	pixels: []u8
+	raw_pix := (^runtime.Raw_Dynamic_Array)(&img.pixels)
+	if raw_pix.data != nil && raw_pix.len > 0 {
+		pixels = ([^]u8)(raw_pix.data)[:raw_pix.len]
+		raw_pix.data = nil
+		raw_pix.len = 0
+		raw_pix.cap = 0
+	}
 
 	return DCT_Image_Result{
 		width       = img.width,
