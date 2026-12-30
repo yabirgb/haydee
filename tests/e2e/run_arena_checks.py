@@ -180,7 +180,7 @@ def run_arena_evaluator(arena_dir, rel_script, extra_args):
     script = os.path.join(arena_dir, rel_script)
     uv = shutil.which("uv")
     if uv:
-        cmd = [uv, "run", "--with", "numpy", "python3", script, *extra_args]
+        cmd = [uv, "run", "--with", "numpy", "--with", "pillow", "python3", script, *extra_args]
     else:
         cmd = [sys.executable, script, *extra_args]
     print(f"==> Running: {' '.join(cmd)}")
@@ -189,7 +189,13 @@ def run_arena_evaluator(arena_dir, rel_script, extra_args):
         raise SystemExit(proc.returncode)
 
 
-def run_monstruos(arena_dir, limit_s):
+ARENA_MONSTER_NAMES = {
+    "fractal", "gigapixel", "abismo", "malla", "infinito", "babel",
+    "oraculo", "firmamento", "enigma", "guiones", "ovillo", "cebolla", "helipuerto",
+}
+
+
+def run_monstruos(arena_dir, limit_s, only_pdfs=None):
     out_dir = os.path.join(arena_dir, "out")
     pdfs = sorted(glob.glob(os.path.join(out_dir, "singularidad_*.pdf")))
     if not pdfs:
@@ -198,16 +204,19 @@ def run_monstruos(arena_dir, limit_s):
     for p in pdfs:
         base = os.path.basename(p)
         m = re.match(r"singularidad_(.+)\.pdf$", base)
-        if m:
-            names.append(m.group(1))
-    print(f"==> Found {len(names)} monster PDFs: {', '.join(names)}")
+        if m and m.group(1) in ARENA_MONSTER_NAMES:
+            if not only_pdfs or m.group(1) in only_pdfs:
+                names.append(m.group(1))
+    if not names:
+        raise SystemExit(f"no matching arena.py monster PDFs found under {out_dir}")
+    print(f"==> Running arena.py for {len(names)} monster PDFs: {', '.join(names)}")
     run_arena_evaluator(arena_dir, os.path.join("medir", "arena.py"),
                         ["medir", "--lectores", "haydee", "--pdfs", *names, "--limite", str(limit_s)])
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--suite", choices=("smoke", "conforme", "hostil", "corrientes", "monstruos", "all"),
+    ap.add_argument("--suite", choices=("smoke", "conforme", "hostil", "corrientes", "monstruos", "interactividad", "all"),
                     default="smoke")
     ap.add_argument("--arena-dir", default="/tmp/pdf-arena")
     ap.add_argument("--bin", default=os.path.join(REPO_ROOT, "build", "haydee-arena"))
@@ -219,6 +228,7 @@ def main():
     ap.add_argument("--limite", type=int, default=30, help="Per-session timeout in seconds for arena evaluators")
     ap.add_argument("--pruebas", nargs="+", default=None, help="Subset of conformance pruebas")
     ap.add_argument("--casos", nargs="+", default=None, help="Subset of hostile cases")
+    ap.add_argument("--pdfs", nargs="+", default=None, help="Subset of monster PDFs")
     args = ap.parse_args()
 
     validate_contrincante_json()
@@ -254,7 +264,11 @@ def main():
                             ["medir", "--lectores", "haydee"])
 
     if args.suite in ("monstruos", "all"):
-        run_monstruos(args.arena_dir, args.limite)
+        run_monstruos(args.arena_dir, args.limite, args.pdfs)
+
+    if args.suite in ("interactividad", "all"):
+        run_arena_evaluator(args.arena_dir, os.path.join("medir", "interactividad.py"),
+                            ["medir", "--lectores", "haydee", "--limite", str(args.limite)])
 
 
 if __name__ == "__main__":
