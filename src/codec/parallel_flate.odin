@@ -2,9 +2,11 @@
 // symbolic 32 KiB back-reference resolution, bounded worker memory, and streaming row sinks.
 package haydee_codec
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:os"
+import "core:simd"
 import "core:sync"
 import "core:thread"
 
@@ -41,37 +43,57 @@ Flate_Row_Sink_Proc   :: #type proc(ctx: rawptr, row_index: int, row: []u8) -> E
 // ============================================================================
 
 @(private="file")
-_adler32_update :: proc "contextless" (adler: u32, data: []u8) -> u32 {
+_adler32_update :: proc "contextless" (adler: u32, data: []u8) -> u32 #no_bounds_check {
 	BASE :: u32(65521)
-	NMAX :: 5552
 	s1 := adler & 0xFFFF
 	s2 := (adler >> 16) & 0xFFFF
 	pos := 0
-	for pos < len(data) {
-		n := min(len(data) - pos, NMAX)
-		end := pos + n
-		i := pos
-		for ; i + 8 <= end; i += 8 {
-			b0 := u32(data[i + 0])
-			b1 := u32(data[i + 1])
-			b2 := u32(data[i + 2])
-			b3 := u32(data[i + 3])
-			b4 := u32(data[i + 4])
-			b5 := u32(data[i + 5])
-			b6 := u32(data[i + 6])
-			b7 := u32(data[i + 7])
-			s2 += 8 * s1 + 8 * b0 + 7 * b1 + 6 * b2 + 5 * b3 + 4 * b4 + 3 * b5 + 2 * b6 + b7
-			s1 += b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+	n := len(data)
+	w_lo := simd.u16x8{16, 15, 14, 13, 12, 11, 10, 9}
+	w_hi := simd.u16x8{8, 7, 6, 5, 4, 3, 2, 1}
+
+	for pos < n {
+		// Process up to 5552 bytes (347 * 16 = 5552) per mod reduction (zero u32 overflow).
+		blk := min(n - pos, 5552)
+		end := pos + blk
+
+		for pos + 16 <= end {
+			v := intrinsics.unaligned_load((^simd.u8x16)(&data[pos]))
+			v16 := (simd.u16x16)(v)
+			lo := simd.swizzle(v16, 0, 1, 2, 3, 4, 5, 6, 7)
+			hi := simd.swizzle(v16, 8, 9, 10, 11, 12, 13, 14, 15)
+			bsum := u32(simd.reduce_add_ordered(simd.add(lo, hi)))
+			wsum := u32(simd.reduce_add_ordered(simd.add(simd.mul(lo, w_lo), simd.mul(hi, w_hi))))
+			s2 += 16 * s1 + wsum
+			s1 += bsum
+			pos += 16
 		}
-		for ; i < end; i += 1 {
-			s1 += u32(data[i])
+
+		for pos < end {
+			s1 += u32(data[pos])
 			s2 += s1
+			pos += 1
 		}
 		s1 %= BASE
 		s2 %= BASE
-		pos = end
 	}
 	return (s2 << 16) | s1
+}
+
+@(private="file")
+_adler32_combine :: proc "contextless" (adler1, adler2: u32, len2: int) -> u32 {
+	if len2 <= 0 {
+		return adler1
+	}
+	BASE :: u64(65521)
+	rem := u64(len2) % BASE
+	sum1 := u64(adler1 & 0xFFFF)
+	sum2 := (rem * sum1) % BASE
+	sum1 += u64(adler2 & 0xFFFF) + BASE - 1
+	sum2 += u64(adler1 >> 16) + u64(adler2 >> 16) + BASE - rem
+	sum1 %= BASE
+	sum2 %= BASE
+	return u32((sum2 << 16) | sum1)
 }
 
 @(private="file")
@@ -737,6 +759,8 @@ _Flate_Task :: struct {
 	last_marker_pos: int,
 	switched:        bool,
 	con:             [dynamic]u8,
+	con_adler:       u32,
+	has_con_adler:   bool,
 	state:           _Inflate_State,
 }
 
@@ -1112,6 +1136,45 @@ _emitter_flush :: proc(em: ^_Concrete_Emitter) -> Error {
 }
 
 @(private="file")
+_emitter_push_concrete_with_adler :: proc(em: ^_Concrete_Emitter, data: []u8, chunk_adler: u32, has_adler: bool) -> Error {
+	if len(data) == 0 {
+		return .None
+	}
+	if !em.track_adler || !has_adler {
+		return _emitter_push_concrete(em, data)
+	}
+	_emitter_flush(em) or_return
+	budget_consume(&em.budget, len(data)) or_return
+	em.adler = _adler32_combine(em.adler, chunk_adler, len(data))
+
+	// Stream directly in slab_limit slices without copying into em.slab.
+	if em.sink != nil {
+		off := 0
+		for off < len(data) {
+			take := min(len(data) - off, em.slab_limit)
+			em.sink(em.sink_ctx, data[off:off + take]) or_return
+			off += take
+		}
+	}
+	em.total_out += len(data)
+
+	// Maintain trailing 32 KiB history window in em.slab[0..<_FLATE_WIN_SIZE].
+	if len(data) >= _FLATE_WIN_SIZE {
+		copy(em.slab[:_FLATE_WIN_SIZE], data[len(data) - _FLATE_WIN_SIZE:])
+		em.win_filled = _FLATE_WIN_SIZE
+	} else {
+		keep := min(_FLATE_WIN_SIZE, em.win_filled + len(data))
+		old_keep := keep - len(data)
+		if old_keep > 0 {
+			copy(em.slab[_FLATE_WIN_SIZE - keep:_FLATE_WIN_SIZE - len(data)], em.slab[_FLATE_WIN_SIZE - old_keep:_FLATE_WIN_SIZE])
+		}
+		copy(em.slab[_FLATE_WIN_SIZE - len(data):_FLATE_WIN_SIZE], data)
+		em.win_filled = keep
+	}
+	return .None
+}
+
+@(private="file")
 _emitter_push_concrete :: proc(em: ^_Concrete_Emitter, data: []u8) -> Error {
 	if len(data) == 0 {
 		return .None
@@ -1367,6 +1430,7 @@ _Decode_Coord :: struct {
 	raw:           []u8,
 	tasks:         []_Flate_Task,
 	max_task_out:  int,
+	compute_adler: bool,
 	alloc:         runtime.Allocator,
 	mutex:         sync.Mutex,
 	cond_worker:   sync.Cond,
@@ -1394,6 +1458,10 @@ _decode_worker_proc :: proc(raw_arg: rawptr) {
 		sync.mutex_unlock(&c.mutex)
 
 		_decode_task_speculative(&c.tasks[tidx], c.raw, c.max_task_out, c.alloc, &c.abort)
+		if c.compute_adler && c.tasks[tidx].err == .None && len(c.tasks[tidx].con) > 0 {
+			c.tasks[tidx].con_adler = _adler32_update(1, c.tasks[tidx].con[:])
+			c.tasks[tidx].has_con_adler = true
+		}
 
 		sync.mutex_lock(&c.mutex)
 		c.tasks[tidx].done = true
@@ -1554,11 +1622,12 @@ decode_flate_parallel_stream :: proc(
 			end_byte_pos = (end_bit + 7) >> 3
 		} else {
 			coord := _Decode_Coord{
-				raw          = raw,
-				tasks        = tasks[:],
-				max_task_out = min(eff_out_cap, max_output_bytes),
-				alloc        = allocator,
-				max_inflight = min(len(tasks), eff_threads * 2),
+				raw           = raw,
+				tasks         = tasks[:],
+				max_task_out  = min(eff_out_cap, max_output_bytes),
+				compute_adler = is_zlib,
+				alloc         = allocator,
+				max_inflight  = min(len(tasks), eff_threads * 2),
 			}
 			nw := min(eff_threads, len(tasks))
 			workers := make([]^thread.Thread, nw, allocator)
@@ -1631,7 +1700,7 @@ decode_flate_parallel_stream :: proc(
 					_emitter_push_resolved_sym(&em, tk.sym[:]) or_return
 				}
 				if len(tk.con) > 0 {
-					_emitter_push_concrete(&em, tk.con[:]) or_return
+					_emitter_push_concrete_with_adler(&em, tk.con[:], tk.con_adler, tk.has_con_adler) or_return
 				}
 				delete(tk.sym)
 				tk.sym = nil
@@ -1764,15 +1833,140 @@ _row_sink_destroy :: proc(rs: ^_Row_Sink_State) {
 }
 
 @(private="file")
+_pf_unfilter_png_row :: proc(dst, prev, src: []u8, filter_byte: u8, bpp: int) -> Error #no_bounds_check {
+	n := len(dst)
+	switch filter_byte {
+	case 0: // None
+		copy(dst, src)
+		return .None
+	case 1: // Sub
+		if bpp == 3 {
+			a0, a1, a2: u8 = 0, 0, 0
+			i := 0
+			for ; i + 3 <= n; i += 3 {
+				a0 += src[i + 0]
+				a1 += src[i + 1]
+				a2 += src[i + 2]
+				dst[i + 0] = a0
+				dst[i + 1] = a1
+				dst[i + 2] = a2
+			}
+			for ; i < n; i += 1 {
+				left := dst[i - 3] if i >= 3 else 0
+				dst[i] = src[i] + left
+			}
+		} else {
+			first := min(bpp, n)
+			for i in 0 ..< first {
+				dst[i] = src[i]
+			}
+			for i := bpp; i < n; i += 1 {
+				dst[i] = src[i] + dst[i - bpp]
+			}
+		}
+		return .None
+	case 2: // Up
+		i := 0
+		for ; i + 32 <= n; i += 32 {
+			s := intrinsics.unaligned_load((^simd.u8x32)(&src[i]))
+			p := intrinsics.unaligned_load((^simd.u8x32)(&prev[i]))
+			intrinsics.unaligned_store((^simd.u8x32)(&dst[i]), simd.add(s, p))
+		}
+		for ; i + 16 <= n; i += 16 {
+			s := intrinsics.unaligned_load((^simd.u8x16)(&src[i]))
+			p := intrinsics.unaligned_load((^simd.u8x16)(&prev[i]))
+			intrinsics.unaligned_store((^simd.u8x16)(&dst[i]), simd.add(s, p))
+		}
+		for ; i < n; i += 1 {
+			dst[i] = src[i] + prev[i]
+		}
+		return .None
+	case 3: // Average
+		if bpp == 3 {
+			a0, a1, a2: u16 = 0, 0, 0
+			i := 0
+			for ; i + 3 <= n; i += 3 {
+				a0 = u16(u8(u16(src[i + 0]) + ((a0 + u16(prev[i + 0])) >> 1)))
+				a1 = u16(u8(u16(src[i + 1]) + ((a1 + u16(prev[i + 1])) >> 1)))
+				a2 = u16(u8(u16(src[i + 2]) + ((a2 + u16(prev[i + 2])) >> 1)))
+				dst[i + 0] = u8(a0)
+				dst[i + 1] = u8(a1)
+				dst[i + 2] = u8(a2)
+			}
+			for ; i < n; i += 1 {
+				left := u16(dst[i - 3]) if i >= 3 else 0
+				dst[i] = src[i] + u8((left + u16(prev[i])) >> 1)
+			}
+		} else {
+			first := min(bpp, n)
+			for i in 0 ..< first {
+				dst[i] = src[i] + (prev[i] >> 1)
+			}
+			for i := bpp; i < n; i += 1 {
+				dst[i] = src[i] + u8((u16(dst[i - bpp]) + u16(prev[i])) >> 1)
+			}
+		}
+		return .None
+	case 4: // Paeth
+		paeth_step :: #force_inline proc "contextless" (a, b, c: i32) -> u8 {
+			p := a + b - c
+			pa := abs(p - a)
+			pb := abs(p - b)
+			pc := abs(p - c)
+			if pa <= pb && pa <= pc {
+				return u8(a)
+			}
+			if pb <= pc {
+				return u8(b)
+			}
+			return u8(c)
+		}
+		if bpp == 3 {
+			a0, a1, a2: i32 = 0, 0, 0
+			c0, c1, c2: i32 = 0, 0, 0
+			i := 0
+			for ; i + 3 <= n; i += 3 {
+				b0 := i32(prev[i + 0])
+				b1 := i32(prev[i + 1])
+				b2 := i32(prev[i + 2])
+				a0 = i32(src[i + 0] + paeth_step(a0, b0, c0))
+				a1 = i32(src[i + 1] + paeth_step(a1, b1, c1))
+				a2 = i32(src[i + 2] + paeth_step(a2, b2, c2))
+				c0 = b0
+				c1 = b1
+				c2 = b2
+				dst[i + 0] = u8(a0)
+				dst[i + 1] = u8(a1)
+				dst[i + 2] = u8(a2)
+			}
+			for ; i < n; i += 1 {
+				a := i32(dst[i - 3]) if i >= 3 else 0
+				c := i32(prev[i - 3]) if i >= 3 else 0
+				dst[i] = src[i] + paeth_step(a, i32(prev[i]), c)
+			}
+		} else {
+			first := min(bpp, n)
+			for i in 0 ..< first {
+				dst[i] = src[i] + prev[i]
+			}
+			for i := bpp; i < n; i += 1 {
+				dst[i] = src[i] + paeth_step(i32(dst[i - bpp]), i32(prev[i]), i32(prev[i - bpp]))
+			}
+		}
+		return .None
+	}
+	return .Invalid_Predictor_Filter
+}
+
+@(private="file")
 _row_sink_emit_row :: proc(rs: ^_Row_Sink_State, raw_row: []u8) -> Error {
 	budget_consume(&rs.budget, rs.row_bytes) or_return
 	if rs.is_png {
-		copy(rs.curr_row, raw_row[1:1 + rs.row_bytes])
-		_unfilter_png_row(rs.curr_row, rs.prev_row, raw_row[0], rs.bpp_bytes) or_return
+		_pf_unfilter_png_row(rs.curr_row, rs.prev_row, raw_row[1:1 + rs.row_bytes], raw_row[0], rs.bpp_bytes) or_return
 		if rs.row_sink != nil {
 			rs.row_sink(rs.sink_ctx, rs.row_idx, rs.curr_row) or_return
 		}
-		copy(rs.prev_row, rs.curr_row)
+		rs.curr_row, rs.prev_row = rs.prev_row, rs.curr_row
 	} else if rs.pred.predictor == 2 {
 		copy(rs.curr_row, raw_row[:rs.row_bytes])
 		_unfilter_tiff2_row(rs.curr_row, rs.pred.columns, rs.pred.colors, rs.pred.bits_per_component)
