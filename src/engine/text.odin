@@ -1,0 +1,1076 @@
+package haydee_engine
+
+import "core:mem"
+import "core:strings"
+import "core:unicode/utf8"
+import font "../font"
+import gfx "../gfx"
+import pdf "../pdf"
+import raster "../raster"
+import sem "../semantic"
+
+// Full ISO 32000-1 §9 text execution wired to `package haydee_font`:
+// - Text state machine (BT, ET, Tf, Tm, Td, TD, T*, Tc, Tw, Tz, TL, Tr 0..7, Ts, Tj, TJ, ', ")
+// - Horizontal and vertical (`WMode == 1`, `Identity-V`) text matrix & origin transforms
+// - Text rendering modes 0..7 (fill, stroke in user space, fill+stroke, invisible, clip union at ET)
+// - Type 3 `/CharProcs` execution with `/FontMatrix`, `/Resources`, and recursion/cycle guards
+// - Optional zero-overhead `Semantic_Sink` capturing `Text_Span`, `Vector_Rule`, and `Image_Region`
+
+MAX_TYPE3_DEPTH       :: 16
+MAX_TYPE3_CALLS       :: 65_536
+MAX_TEXT_CLIP_POINTS  :: 1_000_000
+
+Glyph_Cache_Key :: struct {
+	rf:       ^font.Resolved_Font,
+	cid:      u32,
+	byte_len: u8,
+	b0, b1, b2, b3: u8,
+}
+
+Cached_Glyph_Path :: struct {
+	path:        raster.Path,
+	bbox_1pt:    gfx.Rect_F64,
+	has_outline: bool,
+}
+
+Font_Res_Cache_Key :: struct {
+	epoch: u64,
+	name:  string,
+}
+
+Font_Res_Cache_Val :: struct {
+	rf:         ^font.Resolved_Font,
+	owned_name: string,
+}
+
+Type3_Active_Key :: struct {
+	rf:   ^font.Resolved_Font,
+	code: u8,
+}
+
+// Semantic_Sink captures page-space semantic primitives in a single render pass when requested.
+Semantic_Sink :: struct {
+	allocator:       mem.Allocator,
+	spans:           [dynamic]sem.Text_Span,
+	rules:           [dynamic]sem.Vector_Rule,
+	images:          [dynamic]sem.Image_Region,
+	outlined_glyphs: int,
+	strings:         [dynamic]string,
+	width_pt:        f64,
+	height_pt:       f64,
+	scale_x:         f64,
+	scale_y:         f64,
+}
+
+semantic_sink_init :: proc(s: ^Semantic_Sink, allocator := context.allocator) {
+	if s == nil {
+		return
+	}
+	s^ = Semantic_Sink{
+		allocator = allocator,
+		spans     = make([dynamic]sem.Text_Span, 0, 64, allocator),
+		rules     = make([dynamic]sem.Vector_Rule, 0, 32, allocator),
+		images    = make([dynamic]sem.Image_Region, 0, 16, allocator),
+		strings   = make([dynamic]string, 0, 64, allocator),
+		scale_x   = 1.0,
+		scale_y   = 1.0,
+	}
+}
+
+semantic_sink_destroy :: proc(s: ^Semantic_Sink) {
+	if s == nil {
+		return
+	}
+	for str in s.strings {
+		delete(str, s.allocator)
+	}
+	delete(s.strings)
+	delete(s.spans)
+	delete(s.rules)
+	delete(s.images)
+	s^ = {}
+}
+
+@(require_results)
+semantic_sink_as_page_input :: proc "contextless" (
+	s: ^Semantic_Sink,
+	page_index: i64,
+	page_obj_num: u32 = 0,
+) -> sem.Page_Input {
+	if s == nil {
+		return {}
+	}
+	return sem.Page_Input{
+		page_index      = page_index,
+		page_obj_num    = page_obj_num,
+		width           = s.width_pt,
+		height          = s.height_pt,
+		coords_top_down = true,
+		spans           = s.spans[:],
+		rules           = s.rules[:],
+		images          = s.images[:],
+		outlined_glyphs = s.outlined_glyphs,
+	}
+}
+
+@(private)
+semantic_sink_clone_str :: proc(s: ^Semantic_Sink, val: string) -> string {
+	if s == nil || len(val) == 0 {
+		return ""
+	}
+	c := strings.clone(val, s.allocator)
+	append(&s.strings, c)
+	return c
+}
+
+@(private)
+semantic_sink_dev_to_page_pt :: #force_inline proc "contextless" (s: ^Semantic_Sink, p: gfx.Vec2) -> gfx.Vec2 {
+	if s == nil {
+		return p
+	}
+	return gfx.Vec2{p.x * s.scale_x, p.y * s.scale_y}
+}
+
+@(private)
+semantic_sink_dev_rect_to_page :: #force_inline proc "contextless" (s: ^Semantic_Sink, r: gfx.Rect_F64) -> sem.Rect_F64 {
+	p0 := semantic_sink_dev_to_page_pt(s, gfx.Vec2{r.x0, r.y0})
+	p1 := semantic_sink_dev_to_page_pt(s, gfx.Vec2{r.x1, r.y1})
+	return sem.rect_normalize(sem.Rect_F64{p0.x, p0.y, p1.x, p1.y})
+}
+
+@(private)
+semantic_sink_record_rule_from_path :: proc(
+	eng: ^Engine_Context,
+	p: raster.Path,
+	gs: ^gfx.Graphics_State,
+	do_fill: bool,
+	do_stroke: bool,
+) {
+	s := eng.sink
+	if s == nil || eng.oc_hidden_depth > 0 || len(p.verbs) < 2 {
+		return
+	}
+	if do_stroke && gs.alpha_stroke > 0.0 {
+		pt_idx := 0
+		has_cur := false
+		cur := gfx.Vec2{}
+		sub_start := gfx.Vec2{}
+		thick := gs.line_width * gfx.matrix_rms_scale(gs.ctm) * min(s.scale_x, s.scale_y)
+		if thick <= 0.0 {
+			thick = 0.5
+		}
+		for v in p.verbs {
+			switch v {
+			case .Move_To:
+				if pt_idx < len(p.points) {
+					cur = semantic_sink_dev_to_page_pt(s, gfx.matrix_transform_point(gs.ctm, p.points[pt_idx]))
+					sub_start = cur
+					has_cur = true
+					pt_idx += 1
+				}
+			case .Line_To:
+				if pt_idx < len(p.points) {
+					nxt := semantic_sink_dev_to_page_pt(s, gfx.matrix_transform_point(gs.ctm, p.points[pt_idx]))
+					if has_cur {
+						dx := abs(nxt.x - cur.x)
+						dy := abs(nxt.y - cur.y)
+						if (dy <= 0.5 && dx >= 6.0) || (dx <= 0.5 && dy >= 6.0) {
+							append(&s.rules, sem.Vector_Rule{
+								x0        = min(cur.x, nxt.x),
+								y0        = min(cur.y, nxt.y),
+								x1        = max(cur.x, nxt.x),
+								y1        = max(cur.y, nxt.y),
+								thickness = thick,
+							})
+						}
+					}
+					cur = nxt
+					pt_idx += 1
+				}
+			case .Quad_To:
+				pt_idx += 2
+			case .Cubic_To:
+				pt_idx += 3
+			case .Close:
+				if has_cur {
+					dx := abs(sub_start.x - cur.x)
+					dy := abs(sub_start.y - cur.y)
+					if (dy <= 0.5 && dx >= 6.0) || (dx <= 0.5 && dy >= 6.0) {
+						append(&s.rules, sem.Vector_Rule{
+							x0        = min(cur.x, sub_start.x),
+							y0        = min(cur.y, sub_start.y),
+							x1        = max(cur.x, sub_start.x),
+							y1        = max(cur.y, sub_start.y),
+							thickness = thick,
+						})
+					}
+					cur = sub_start
+				}
+			}
+		}
+	} else if do_fill && gs.alpha_fill > 0.0 {
+		if r_dev, is_rect := _rect_from_path_ctm(p, gs.ctm); is_rect {
+			pr := semantic_sink_dev_rect_to_page(s, r_dev)
+			rw := pr.x1 - pr.x0
+			rh := pr.y1 - pr.y0
+			if rh > 0.0 && rh <= 4.0 && rw >= 6.0 {
+				yc := 0.5 * (pr.y0 + pr.y1)
+				append(&s.rules, sem.Vector_Rule{x0 = pr.x0, y0 = yc, x1 = pr.x1, y1 = yc, thickness = rh})
+			} else if rw > 0.0 && rw <= 4.0 && rh >= 6.0 {
+				xc := 0.5 * (pr.x0 + pr.x1)
+				append(&s.rules, sem.Vector_Rule{x0 = xc, y0 = pr.y0, x1 = xc, y1 = pr.y1, thickness = rw})
+			}
+		}
+	}
+}
+
+@(private="file")
+_rect_from_path_ctm :: proc "contextless" (path: raster.Path, ctm: gfx.Matrix_2D) -> (gfx.Rect_F64, bool) {
+	if len(path.verbs) != 5 || len(path.points) != 4 ||
+	   path.verbs[0] != .Move_To || path.verbs[1] != .Line_To ||
+	   path.verbs[2] != .Line_To || path.verbs[3] != .Line_To ||
+	   path.verbs[4] != .Close {
+		return {}, false
+	}
+	p0 := gfx.matrix_transform_point(ctm, path.points[0])
+	p1 := gfx.matrix_transform_point(ctm, path.points[1])
+	p2 := gfx.matrix_transform_point(ctm, path.points[2])
+	p3 := gfx.matrix_transform_point(ctm, path.points[3])
+	horiz_first := abs(p0.y - p1.y) <= 1e-12 && abs(p1.x - p2.x) <= 1e-12 &&
+	               abs(p2.y - p3.y) <= 1e-12 && abs(p3.x - p0.x) <= 1e-12
+	vert_first  := abs(p0.x - p1.x) <= 1e-12 && abs(p1.y - p2.y) <= 1e-12 &&
+	               abs(p2.x - p3.x) <= 1e-12 && abs(p3.y - p0.y) <= 1e-12
+	if !horiz_first && !vert_first {
+		return {}, false
+	}
+	return gfx.rect_normalize(gfx.Rect_F64{p0.x, p0.y, p2.x, p2.y}), true
+}
+
+@(private)
+semantic_sink_record_image :: proc(eng: ^Engine_Context, gs: ^gfx.Graphics_State) {
+	s := eng.sink
+	if s == nil || eng.oc_hidden_depth > 0 {
+		return
+	}
+	dev_rect := gfx.matrix_transform_rect(gs.ctm, gfx.Rect_F64{0, 0, 1, 1})
+	append(&s.images, sem.Image_Region{
+		bbox = semantic_sink_dev_rect_to_page(s, dev_rect),
+		mcid = eng.cur_mcid,
+	})
+}
+
+// Text_Engine_State tracks ISO 32000-1 §9.3–9.4 text object matrices and text clipping accumulation.
+Text_Engine_State :: struct {
+	in_text_obj:     bool,
+	tm:              gfx.Matrix_2D,
+	tlm:             gfx.Matrix_2D,
+	clip_pb:         raster.Path_Builder,
+	has_clip_pb:     bool,
+	scratch_outline: font.Outline,
+	has_scratch:     bool,
+}
+
+text_state_init :: proc(ts: ^Text_Engine_State, arena_alloc, std_alloc: mem.Allocator) {
+	ts^ = Text_Engine_State{
+		in_text_obj = false,
+		tm          = gfx.MATRIX_IDENTITY,
+		tlm         = gfx.MATRIX_IDENTITY,
+	}
+	raster.path_builder_init(&ts.clip_pb, arena_alloc)
+	font.outline_init(&ts.scratch_outline, std_alloc)
+	ts.has_scratch = true
+}
+
+text_state_reset :: proc "contextless" (ts: ^Text_Engine_State) {
+	ts.in_text_obj = false
+	ts.tm = gfx.MATRIX_IDENTITY
+	ts.tlm = gfx.MATRIX_IDENTITY
+	ts.has_clip_pb = false
+}
+
+text_state_destroy :: proc(ts: ^Text_Engine_State) {
+	if ts == nil {
+		return
+	}
+	if ts.has_scratch {
+		font.outline_destroy(&ts.scratch_outline)
+		ts.has_scratch = false
+	}
+	ts.in_text_obj = false
+	ts.has_clip_pb = false
+}
+
+@(private)
+text_flush_clip :: proc(eng: ^Engine_Context) {
+	ts := &eng.text_state
+	if !ts.has_clip_pb || len(ts.clip_pb.verbs) == 0 {
+		raster.path_builder_reset(&ts.clip_pb)
+		ts.has_clip_pb = false
+		return
+	}
+
+	src := raster.path_builder_as_path(&ts.clip_pb)
+	verbs := make([]raster.Path_Verb, len(src.verbs), eng.arena_alloc)
+	pts := make([]gfx.Vec2, len(src.points), eng.arena_alloc)
+	copy(verbs, src.verbs)
+	copy(pts, src.points)
+	append(&eng.cmds, raster.Render_Cmd{
+		kind     = .Clip_Path,
+		path     = raster.Path{verbs = verbs, points = pts},
+		rule     = .Non_Zero,
+		ctm      = gfx.MATRIX_IDENTITY,
+		flatness = gfx.gstate_current(&eng.gstate_stack).flatness,
+	})
+	raster.path_builder_reset(&ts.clip_pb)
+	ts.has_clip_pb = false
+}
+
+// text_exec_operator handles BT/ET/Tf/Tm/Td/TD/T*/Tc/Tw/Tz/TL/Tr/Ts/Tj/TJ/'/"
+// updating graphics text state cleanly and executing glyph rendering when `eng != nil`.
+text_exec_operator :: proc(
+	ts: ^Text_Engine_State,
+	gs: ^gfx.Graphics_State,
+	op: string,
+	operands: []Content_Token,
+	eng: ^Engine_Context = nil,
+) -> bool {
+	op_num :: proc "contextless" (tok: Content_Token) -> (f64, bool) {
+		#partial switch tok.kind {
+		case .Int:  return f64(tok.int_val), true
+		case .Real: return tok.real_val, gfx.is_finite_f64(tok.real_val)
+		}
+		return 0, false
+	}
+
+	switch op {
+	case "BT":
+		if eng != nil && ts.has_clip_pb {
+			text_flush_clip(eng)
+		}
+		ts.in_text_obj = true
+		ts.tm = gfx.MATRIX_IDENTITY
+		ts.tlm = gfx.MATRIX_IDENTITY
+		return true
+
+	case "ET":
+		if eng != nil {
+			text_flush_clip(eng)
+		}
+		ts.in_text_obj = false
+		return true
+
+	case "Tc":
+		if len(operands) >= 1 {
+			if v, ok := op_num(operands[len(operands) - 1]); ok {
+				gs.text.char_spacing = v
+			}
+		}
+		return true
+
+	case "Tw":
+		if len(operands) >= 1 {
+			if v, ok := op_num(operands[len(operands) - 1]); ok {
+				gs.text.word_spacing = v
+			}
+		}
+		return true
+
+	case "Tz":
+		if len(operands) >= 1 {
+			if v, ok := op_num(operands[len(operands) - 1]); ok {
+				gs.text.horizontal_scaling = v
+			}
+		}
+		return true
+
+	case "TL":
+		if len(operands) >= 1 {
+			if v, ok := op_num(operands[len(operands) - 1]); ok {
+				gs.text.leading = v
+			}
+		}
+		return true
+
+	case "Tf":
+		if len(operands) >= 2 {
+			if sz, ok := op_num(operands[len(operands) - 1]); ok {
+				gs.text.font_size = sz
+			}
+			if eng != nil && operands[len(operands) - 2].kind == .Name {
+				_text_select_font(eng, operands[len(operands) - 2].text)
+			}
+		}
+		return true
+
+	case "Tr":
+		if len(operands) >= 1 && operands[len(operands) - 1].kind == .Int {
+			m := operands[len(operands) - 1].int_val
+			if m >= 0 && m <= 7 {
+				gs.text.render_mode = gfx.Text_Render_Mode(m)
+			}
+		}
+		return true
+
+	case "Ts":
+		if len(operands) >= 1 {
+			if v, ok := op_num(operands[len(operands) - 1]); ok {
+				gs.text.rise = v
+			}
+		}
+		return true
+
+	case "Tm":
+		if len(operands) >= 6 {
+			base := len(operands) - 6
+			a, ok0 := op_num(operands[base + 0])
+			b, ok1 := op_num(operands[base + 1])
+			c, ok2 := op_num(operands[base + 2])
+			d, ok3 := op_num(operands[base + 3])
+			e, ok4 := op_num(operands[base + 4])
+			f, ok5 := op_num(operands[base + 5])
+			if ok0 && ok1 && ok2 && ok3 && ok4 && ok5 {
+				m := gfx.Matrix_2D{a, b, c, d, e, f}
+				if gfx.matrix_is_finite(m) {
+					ts.tm = m
+					ts.tlm = m
+				}
+			}
+		}
+		return true
+
+	case "Td", "TD":
+		if len(operands) >= 2 {
+			tx, ok0 := op_num(operands[len(operands) - 2])
+			ty, ok1 := op_num(operands[len(operands) - 1])
+			if ok0 && ok1 {
+				if op == "TD" {
+					gs.text.leading = -ty
+				}
+				m := gfx.Matrix_2D{1, 0, 0, 1, tx, ty}
+				next := gfx.matrix_multiply(m, ts.tlm)
+				if gfx.matrix_is_finite(next) {
+					ts.tlm = next
+					ts.tm = ts.tlm
+				}
+			}
+		}
+		return true
+
+	case "T*":
+		m := gfx.Matrix_2D{1, 0, 0, 1, 0, -gs.text.leading}
+		next := gfx.matrix_multiply(m, ts.tlm)
+		if gfx.matrix_is_finite(next) {
+			ts.tlm = next
+			ts.tm = ts.tlm
+		}
+		return true
+
+	case "'":
+		m := gfx.Matrix_2D{1, 0, 0, 1, 0, -gs.text.leading}
+		next := gfx.matrix_multiply(m, ts.tlm)
+		if gfx.matrix_is_finite(next) {
+			ts.tlm = next
+			ts.tm = ts.tlm
+		}
+		if eng != nil && len(operands) >= 1 && operands[len(operands) - 1].kind == .String {
+			_text_show_bytes(eng, operands[len(operands) - 1].str_bytes)
+		}
+		return true
+
+	case "\"":
+		if len(operands) >= 3 {
+			if aw, ok0 := op_num(operands[len(operands) - 3]); ok0 {
+				gs.text.word_spacing = aw
+			}
+			if ac, ok1 := op_num(operands[len(operands) - 2]); ok1 {
+				gs.text.char_spacing = ac
+			}
+		}
+		m := gfx.Matrix_2D{1, 0, 0, 1, 0, -gs.text.leading}
+		next := gfx.matrix_multiply(m, ts.tlm)
+		if gfx.matrix_is_finite(next) {
+			ts.tlm = next
+			ts.tm = ts.tlm
+		}
+		if eng != nil && len(operands) >= 1 && operands[len(operands) - 1].kind == .String {
+			_text_show_bytes(eng, operands[len(operands) - 1].str_bytes)
+		}
+		return true
+
+	case "Tj":
+		if eng != nil && len(operands) >= 1 && operands[len(operands) - 1].kind == .String {
+			_text_show_bytes(eng, operands[len(operands) - 1].str_bytes)
+		}
+		return true
+
+	case "TJ":
+		if eng != nil && len(operands) >= 1 && operands[len(operands) - 1].kind == .Array {
+			_text_show_array(eng, operands[len(operands) - 1].arr)
+		}
+		return true
+	}
+	return false
+}
+
+// -----------------------------------------------------------------------------
+// Font Selection, Glyph Rendering, Clip Accumulation & Type 3 Recursion
+// -----------------------------------------------------------------------------
+
+@(private="file")
+_text_select_font :: proc(eng: ^Engine_Context, name: string) {
+	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+	if eng.last_tf_font != nil && eng.last_tf_epoch == eng.res_epoch && eng.last_tf_name == name {
+		ef.cur_font = eng.last_tf_font
+		return
+	}
+
+	rkey := Font_Res_Cache_Key{epoch = eng.res_epoch, name = name}
+	if cached, ok := eng.font_res_cache[rkey]; ok {
+		ef.cur_font = cached.rf
+		eng.last_tf_name = cached.owned_name
+		eng.last_tf_epoch = eng.res_epoch
+		eng.last_tf_font = cached.rf
+		return
+	}
+
+	font_obj, owner, found := lookup_resource(eng, "Font", name)
+	if !found || eng.font_cache == nil {
+		ef.cur_font = nil
+		return
+	}
+
+	rf, ferr := font.font_cache_get_or_resolve(eng.font_cache, eng.doc, font_obj, owner, eng.fallbacks)
+	if ferr != .None {
+		ef.cur_font = nil
+		return
+	}
+
+	name_clone := strings.clone(name, eng.arena_alloc)
+	eng.font_res_cache[Font_Res_Cache_Key{epoch = eng.res_epoch, name = name_clone}] = Font_Res_Cache_Val{
+		rf         = rf,
+		owned_name = name_clone,
+	}
+	ef.cur_font = rf
+	eng.last_tf_name = name_clone
+	eng.last_tf_epoch = eng.res_epoch
+	eng.last_tf_font = rf
+}
+
+@(private="file")
+_text_show_array :: proc(eng: ^Engine_Context, arr: pdf.Array) {
+	gs := gfx.gstate_current(&eng.gstate_stack)
+	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+	rf := ef.cur_font
+	vertical := rf != nil && font.font_is_vertical(rf)
+	t_fs := gs.text.font_size
+	t_h  := gs.text.horizontal_scaling / 100.0
+
+	for item in arr.items {
+		#partial switch v in item {
+		case pdf.Pdf_String:
+			_text_show_bytes(eng, v.bytes)
+		case i64:
+			_text_apply_tj_adjust(&eng.text_state, f64(v), t_fs, t_h, vertical)
+		case f64:
+			if gfx.is_finite_f64(v) {
+				_text_apply_tj_adjust(&eng.text_state, v, t_fs, t_h, vertical)
+			}
+		}
+	}
+}
+
+@(private="file")
+_text_apply_tj_adjust :: proc "contextless" (ts: ^Text_Engine_State, adj, t_fs, t_h: f64, vertical: bool) {
+	delta := (-adj / 1000.0) * t_fs
+	tx, ty := 0.0, 0.0
+	if vertical {
+		ty = delta
+	} else {
+		tx = delta * t_h
+	}
+	next := gfx.matrix_multiply(gfx.Matrix_2D{1, 0, 0, 1, tx, ty}, ts.tm)
+	if gfx.matrix_is_finite(next) {
+		ts.tm = next
+	}
+}
+
+@(private="file")
+_text_show_bytes :: proc(eng: ^Engine_Context, raw: []u8) {
+	if len(raw) == 0 {
+		return
+	}
+	gs := gfx.gstate_current(&eng.gstate_stack)
+	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+	rf := ef.cur_font
+	if rf == nil {
+		return
+	}
+	ts := &eng.text_state
+
+	t_fs := gs.text.font_size
+	if !gfx.is_finite_f64(t_fs) {
+		return
+	}
+	t_h := gs.text.horizontal_scaling / 100.0
+	if !gfx.is_finite_f64(t_h) {
+		t_h = 1.0
+	}
+	t_rise := gs.text.rise if gfx.is_finite_f64(gs.text.rise) else 0.0
+	t_text := gfx.Matrix_2D{t_fs * t_h, 0, 0, t_fs, 0, t_rise}
+
+	mode := gs.text.render_mode
+	has_fill   := mode == .Fill || mode == .Fill_Stroke || mode == .Fill_Clip || mode == .Fill_Stroke_Clip
+	has_stroke := mode == .Stroke || mode == .Fill_Stroke || mode == .Stroke_Clip || mode == .Fill_Stroke_Clip
+	has_clip   := mode == .Fill_Clip || mode == .Stroke_Clip || mode == .Fill_Stroke_Clip || mode == .Clip
+	vertical   := font.font_is_vertical(rf)
+
+	// Optional semantic span accumulation
+	capture_sem := eng.sink != nil && eng.oc_hidden_depth == 0
+	sem_buf: [dynamic]u8
+	sem_bbox := gfx.RECT_EMPTY
+	sem_start_pt := gfx.matrix_transform_point(gfx.matrix_multiply(t_text, gfx.matrix_multiply(ts.tm, gs.ctm)), gfx.Vec2{0, 0})
+	sem_missing_tu := false
+	if capture_sem {
+		sem_buf = make([dynamic]u8, 0, len(raw) * 2, context.temp_allocator)
+	}
+	defer if capture_sem {
+		delete(sem_buf)
+	}
+
+	pos := 0
+	for pos < len(raw) {
+		code, used := font.font_next_code(rf, raw[pos:])
+		if used <= 0 {
+			pos += 1
+			continue
+		}
+		pos += used
+
+		adv_text := font.font_code_advance_text(rf, code, eng.fallbacks)
+		v_orig   := font.font_code_vertical_origin_text(rf, code)
+		t_v := gfx.Matrix_2D{1, 0, 0, 1, v_orig.x, v_orig.y} if vertical else gfx.MATRIX_IDENTITY
+
+		t_glyph_to_user := gfx.matrix_multiply(t_v, gfx.matrix_multiply(t_text, ts.tm))
+		t_rm := gfx.matrix_multiply(t_glyph_to_user, gs.ctm)
+
+		// Capture Unicode + bbox for Semantic_Sink if active
+		if capture_sem {
+			runes: [8]rune
+			rcnt := font.font_code_to_unicode(rf, code, runes[:])
+			if rcnt > 0 {
+				for r in runes[:rcnt] {
+					enc, n := utf8.encode_rune(r)
+					append(&sem_buf, ..enc[:n])
+				}
+			} else {
+				sem_missing_tu = true
+			}
+			asc_1pt := (rf.ascent * 0.001) if rf.ascent > 0 else 0.75
+			dsc_1pt := (rf.descent * 0.001) if rf.descent < 0 else -0.22
+			gw := abs(adv_text.x) if !vertical else 1.0
+			if gw <= 1e-6 {
+				gw = 0.5
+			}
+			gbox_1pt := gfx.Rect_F64{0, dsc_1pt, gw, asc_1pt}
+			gbox_dev := gfx.matrix_transform_rect(t_rm, gbox_1pt)
+			sem_bbox = gfx.rect_union(sem_bbox, gbox_dev)
+		}
+
+		// Render glyph
+		if mode != .Invisible || has_clip {
+			if rf.subtype == .Type3 {
+				if mode != .Invisible && eng.oc_hidden_depth == 0 {
+					_exec_type3_glyph(eng, rf, code.bytes[0], t_glyph_to_user)
+				}
+			} else if len(eng.cmds) < MAX_RENDER_CMDS {
+				ppem := abs(t_fs) * gfx.matrix_max_scale(gs.ctm)
+				glyph_path, ok_gp := _get_or_extract_glyph_path(eng, rf, code, ppem)
+				if ok_gp && glyph_path.has_outline {
+					if eng.oc_hidden_depth == 0 {
+						if has_fill && !has_stroke {
+							_emit_glyph_fill(eng, glyph_path.path, t_rm, gs, ef)
+						} else if has_stroke {
+							user_path := _transform_path_to_arena(eng.arena_alloc, glyph_path.path, t_glyph_to_user)
+							if has_fill {
+								_emit_glyph_fill(eng, user_path, gs.ctm, gs, ef)
+							}
+							_emit_glyph_stroke(eng, user_path, gs.ctm, gs)
+						}
+					}
+					if has_clip {
+						_append_path_transformed(&ts.clip_pb, glyph_path.path, t_rm)
+						ts.has_clip_pb = true
+					}
+				}
+			}
+		}
+
+		// Advance text matrix T_m per ISO 32000-1 §9.4.4
+		word_sp := gs.text.word_spacing if (code.byte_len == 1 && code.bytes[0] == 0x20) else 0.0
+		tx, ty := 0.0, 0.0
+		if vertical {
+			ty = adv_text.y * t_fs + gs.text.char_spacing + word_sp
+		} else {
+			tx = (adv_text.x * t_fs + gs.text.char_spacing + word_sp) * t_h
+			ty = adv_text.y * t_fs
+		}
+		next_tm := gfx.matrix_multiply(gfx.Matrix_2D{1, 0, 0, 1, tx, ty}, ts.tm)
+		if gfx.matrix_is_finite(next_tm) {
+			ts.tm = next_tm
+		}
+	}
+
+	if capture_sem && len(sem_buf) > 0 {
+		s := eng.sink
+		page_bb := semantic_sink_dev_rect_to_page(s, sem_bbox)
+		base_pg := semantic_sink_dev_to_page_pt(s, sem_start_pt)
+		fill_c := gfx.gstate_resolve_stroke_rgba(gs) if (has_stroke && !has_fill) else gfx.gstate_resolve_fill_rgba(gs)
+		eff_size := abs(t_fs) * gfx.matrix_rms_scale(gs.ctm) * s.scale_y
+		if eff_size <= 0.0 {
+			eff_size = abs(t_fs)
+		}
+
+		is_bold, is_italic, is_mono := _classify_font_style(rf)
+		append(&s.spans, sem.Text_Span{
+			text               = semantic_sink_clone_str(s, string(sem_buf[:])),
+			bbox               = page_bb,
+			font_size          = eff_size,
+			baseline_y         = base_pg.y,
+			is_bold            = is_bold,
+			is_italic          = is_italic,
+			is_monospaced      = is_mono,
+			fg_rgb             = {fill_c.r, fill_c.g, fill_c.b},
+			mcid               = eng.cur_mcid,
+			font_name          = semantic_sink_clone_str(s, rf.base_font),
+			missing_to_unicode = sem_missing_tu,
+		})
+	}
+}
+
+@(private="file", require_results)
+_classify_font_style :: proc(rf: ^font.Resolved_Font) -> (bold, italic, mono: bool) {
+	if rf == nil {
+		return false, false, false
+	}
+	bf := rf.base_font
+	switch rf.std14_id {
+	case .Times_Bold, .Helvetica_Bold, .Courier_Bold:
+		bold = true
+	case .Times_Italic, .Helvetica_Oblique, .Courier_Oblique:
+		italic = true
+	case .Times_BoldItalic, .Helvetica_BoldOblique, .Courier_BoldOblique:
+		bold = true
+		italic = true
+	case .Courier:
+		mono = true
+	case .None, .Times_Roman, .Helvetica, .Symbol, .ZapfDingbats:
+	}
+	if rf.std14_id == .Courier_Bold || rf.std14_id == .Courier_Oblique || rf.std14_id == .Courier_BoldOblique {
+		mono = true
+	}
+	if !bold {
+		bold = (rf.flags & (1 << 18)) != 0 || strings.contains(bf, "Bold") || strings.contains(bf, "Black") || strings.contains(bf, "Heavy") || strings.contains(bf, "Demi")
+	}
+	if !italic {
+		italic = (rf.flags & (1 << 6)) != 0 || rf.italic_angle != 0.0 || strings.contains(bf, "Italic") || strings.contains(bf, "Oblique")
+	}
+	if !mono {
+		mono = (rf.flags & 0x01) != 0 || strings.contains(bf, "Mono") || strings.contains(bf, "Courier")
+	}
+	return bold, italic, mono
+}
+
+@(private="file")
+_get_or_extract_glyph_path :: proc(
+	eng: ^Engine_Context,
+	rf: ^font.Resolved_Font,
+	code: font.Font_Code,
+	ppem: f64,
+) -> (entry: Cached_Glyph_Path, ok: bool) {
+	key := Glyph_Cache_Key{
+		rf       = rf,
+		cid      = code.cid,
+		byte_len = code.byte_len,
+		b0       = code.bytes[0],
+		b1       = code.bytes[1],
+		b2       = code.bytes[2],
+		b3       = code.bytes[3],
+	}
+	if hit, found := eng.glyph_path_cache[key]; found {
+		return hit, true
+	}
+
+	out := &eng.text_state.scratch_outline
+	ferr := font.font_extract_code_outline(rf, code, out, ppem, .Auto_Fallback, eng.fallbacks)
+	if ferr != .None {
+		eng.glyph_path_cache[key] = Cached_Glyph_Path{has_outline = false}
+		return {}, false
+	}
+
+	if len(out.segments) == 0 {
+		res := Cached_Glyph_Path{has_outline = false}
+		eng.glyph_path_cache[key] = res
+		return res, true
+	}
+
+	pb: raster.Path_Builder
+	raster.path_builder_init(&pb, eng.arena_alloc)
+	for seg in out.segments {
+		switch seg.kind {
+		case .Move_To:  raster.path_move_to(&pb, seg.p0.x, seg.p0.y)
+		case .Line_To:  raster.path_line_to(&pb, seg.p0.x, seg.p0.y)
+		case .Quad_To:  raster.path_quad_to(&pb, seg.p0.x, seg.p0.y, seg.p1.x, seg.p1.y)
+		case .Cubic_To: raster.path_cubic_to(&pb, seg.p0.x, seg.p0.y, seg.p1.x, seg.p1.y, seg.p2.x, seg.p2.y)
+		case .Close:    raster.path_close(&pb)
+		}
+	}
+
+	path := raster.path_builder_as_path(&pb)
+	bb := gfx.Rect_F64{out.bbox.x0, out.bbox.y0, out.bbox.x1, out.bbox.y1} if out.has_bounds else gfx.RECT_EMPTY
+	res := Cached_Glyph_Path{
+		path        = path,
+		bbox_1pt    = bb,
+		has_outline = len(path.verbs) > 0,
+	}
+	eng.glyph_path_cache[key] = res
+	return res, true
+}
+
+@(private="file")
+_emit_glyph_fill :: proc(
+	eng: ^Engine_Context,
+	p: raster.Path,
+	ctm: gfx.Matrix_2D,
+	gs: ^gfx.Graphics_State,
+	ef: ^Engine_State_Frame,
+) {
+	if gs.alpha_fill <= 0.0 || len(p.verbs) == 0 || len(eng.cmds) >= MAX_RENDER_CMDS {
+		return
+	}
+	if ef.fill_is_pattern && ef.fill_shading_pat != nil {
+		append(&eng.cmds, raster.Render_Cmd{
+			kind                 = .Fill_Shading,
+			path                 = p,
+			rule                 = .Non_Zero,
+			ctm                  = ctm,
+			flatness             = gs.flatness,
+			color                = gfx.RGBA_F64{0, 0, 0, gs.alpha_fill},
+			blend_mode           = gs.blend_mode,
+			alpha_is_shape       = gs.alpha_is_shape,
+			shading              = ef.fill_shading_pat,
+			has_shading_shape    = true,
+			has_pattern_base_ctm = true,
+			pattern_base_ctm     = gfx.matrix_multiply(ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]),
+		})
+	} else if ef.fill_is_pattern && ef.fill_pattern != nil {
+		c_pat := ef.fill_uncol_rgba
+		c_pat.a = gs.alpha_fill
+		append(&eng.cmds, raster.Render_Cmd{
+			kind                 = .Fill_Pattern,
+			path                 = p,
+			rule                 = .Non_Zero,
+			ctm                  = ctm,
+			flatness             = gs.flatness,
+			color                = c_pat,
+			blend_mode           = gs.blend_mode,
+			alpha_is_shape       = gs.alpha_is_shape,
+			pattern              = ef.fill_pattern,
+			has_pattern_base_ctm = true,
+			pattern_base_ctm     = eng.base_ctm_stack[len(eng.base_ctm_stack) - 1],
+		})
+	} else {
+		append(&eng.cmds, raster.Render_Cmd{
+			kind           = .Fill_Path,
+			path           = p,
+			rule           = .Non_Zero,
+			ctm            = ctm,
+			flatness       = gs.flatness,
+			color          = gfx.gstate_resolve_fill_rgba(gs),
+			blend_mode     = gs.blend_mode,
+			alpha_is_shape = gs.alpha_is_shape,
+		})
+	}
+}
+
+@(private="file")
+_emit_glyph_stroke :: proc(
+	eng: ^Engine_Context,
+	p: raster.Path,
+	ctm: gfx.Matrix_2D,
+	gs: ^gfx.Graphics_State,
+) {
+	if gs.alpha_stroke <= 0.0 || len(p.verbs) == 0 || len(eng.cmds) >= MAX_RENDER_CMDS {
+		return
+	}
+	dash_src := gfx.gstate_dash_slice(gs)
+	dash_copy: []f64 = nil
+	if len(dash_src) > 0 {
+		dash_copy = make([]f64, len(dash_src), eng.arena_alloc)
+		copy(dash_copy, dash_src)
+	}
+	append(&eng.cmds, raster.Render_Cmd{
+		kind = .Stroke_Path,
+		path = p,
+		stroke_style = raster.Stroke_Style{
+			line_width   = gs.line_width,
+			line_cap     = gs.line_cap,
+			line_join    = gs.line_join,
+			miter_limit  = gs.miter_limit,
+			dash_pattern = dash_copy,
+			dash_phase   = gs.dash_phase,
+		},
+		ctm            = ctm,
+		flatness       = gs.flatness,
+		color          = gfx.gstate_resolve_stroke_rgba(gs),
+		blend_mode     = gs.blend_mode,
+		alpha_is_shape = gs.alpha_is_shape,
+	})
+}
+
+@(private="file")
+_transform_path_to_arena :: proc(alloc: mem.Allocator, src: raster.Path, m: gfx.Matrix_2D) -> raster.Path {
+	if len(src.verbs) == 0 {
+		return {}
+	}
+	verbs := make([]raster.Path_Verb, len(src.verbs), alloc)
+	pts   := make([]gfx.Vec2, len(src.points), alloc)
+	copy(verbs, src.verbs)
+	for p, i in src.points {
+		pts[i] = gfx.matrix_transform_point(m, p)
+	}
+	return raster.Path{verbs = verbs, points = pts}
+}
+
+@(private="file")
+_append_path_transformed :: proc(dst: ^raster.Path_Builder, src: raster.Path, m: gfx.Matrix_2D) {
+	if len(src.verbs) == 0 || len(dst.points) + len(src.points) > MAX_TEXT_CLIP_POINTS {
+		return
+	}
+	pt_i := 0
+	for v in src.verbs {
+		switch v {
+		case .Move_To:
+			if pt_i < len(src.points) {
+				tp := gfx.matrix_transform_point(m, src.points[pt_i])
+				raster.path_move_to(dst, tp.x, tp.y)
+				pt_i += 1
+			}
+		case .Line_To:
+			if pt_i < len(src.points) {
+				tp := gfx.matrix_transform_point(m, src.points[pt_i])
+				raster.path_line_to(dst, tp.x, tp.y)
+				pt_i += 1
+			}
+		case .Quad_To:
+			if pt_i + 1 < len(src.points) {
+				p1 := gfx.matrix_transform_point(m, src.points[pt_i])
+				p2 := gfx.matrix_transform_point(m, src.points[pt_i + 1])
+				raster.path_quad_to(dst, p1.x, p1.y, p2.x, p2.y)
+				pt_i += 2
+			}
+		case .Cubic_To:
+			if pt_i + 2 < len(src.points) {
+				p1 := gfx.matrix_transform_point(m, src.points[pt_i])
+				p2 := gfx.matrix_transform_point(m, src.points[pt_i + 1])
+				p3 := gfx.matrix_transform_point(m, src.points[pt_i + 2])
+				raster.path_cubic_to(dst, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y)
+				pt_i += 3
+			}
+		case .Close:
+			raster.path_close(dst)
+		}
+	}
+}
+
+@(private="file")
+_exec_type3_glyph :: proc(
+	eng: ^Engine_Context,
+	rf: ^font.Resolved_Font,
+	code: u8,
+	t_glyph_to_user: gfx.Matrix_2D,
+) {
+	if eng.type3_depth >= MAX_TYPE3_DEPTH || eng.total_type3_calls >= MAX_TYPE3_CALLS || len(eng.cmds) >= MAX_RENDER_CMDS {
+		return
+	}
+	for act in eng.active_type3 {
+		if act.rf == rf && act.code == code {
+			return // Cyclic Type 3 glyph recursion (`type3_anidado`)
+		}
+	}
+	gp, has_gp := font.font_type3_charproc(rf, code)
+	if !has_gp {
+		return
+	}
+
+	eng.total_type3_calls += 1
+	eng.type3_depth += 1
+	append(&eng.active_type3, Type3_Active_Key{rf = rf, code = code})
+	defer {
+		pop(&eng.active_type3)
+		eng.type3_depth -= 1
+	}
+
+	push_graphics_state(eng)
+	defer pop_graphics_state(eng)
+
+	gs := gfx.gstate_current(&eng.gstate_stack)
+	fm := gfx.Matrix_2D{
+		rf.font_matrix.a, rf.font_matrix.b,
+		rf.font_matrix.c, rf.font_matrix.d,
+		rf.font_matrix.e, rf.font_matrix.f,
+	}
+	// CTM_char = FontMatrix * T_glyph_to_user * CTM_outer
+	next_ctm := gfx.matrix_multiply(fm, gfx.matrix_multiply(t_glyph_to_user, gs.ctm))
+	if !gfx.matrix_is_finite(next_ctm) {
+		return
+	}
+	gs.ctm = next_ctm
+
+	append(&eng.base_ctm_stack, gs.ctm)
+	defer pop(&eng.base_ctm_stack)
+
+	pushed_res := false
+	if t3_res, has_res := font.font_type3_resources(rf); has_res {
+		push_resources(eng, t3_res)
+		pushed_res = true
+	}
+	defer if pushed_res {
+		pop_resources(eng)
+	}
+
+	// Isolate inner text object and path builder cleanly around CharProc execution
+	saved_ts := eng.text_state
+	text_state_reset(&eng.text_state)
+	raster.path_builder_init(&eng.text_state.clip_pb, eng.arena_alloc)
+	eng.text_state.scratch_outline = saved_ts.scratch_outline
+	eng.text_state.has_scratch     = saved_ts.has_scratch
+	defer {
+		saved_ts.scratch_outline = eng.text_state.scratch_outline
+		eng.text_state = saved_ts
+	}
+
+	raster.path_builder_reset(&eng.path_builder)
+	eng.has_cur_pt = false
+	eng.pending_clip = .None
+	defer {
+		raster.path_builder_reset(&eng.path_builder)
+		eng.has_cur_pt = false
+		eng.pending_clip = .None
+	}
+
+	if gp.owner_ref.num != 0 {
+		ref_key := (u64(gp.owner_ref.num) << 16) | u64(gp.owner_ref.gen)
+		if cached_bytes, hit := eng.form_stream_cache[ref_key]; hit {
+			exec_content_stream_bytes(eng, cached_bytes)
+		} else {
+			if dec_bytes, ok_dec := decode_pdf_stream_via_codec(eng.doc, gp.stream, gp.owner_ref, MAX_FORM_CACHE_BYTES, eng.arena_alloc); ok_dec {
+				eng.form_stream_cache[ref_key] = dec_bytes
+				exec_content_stream_bytes(eng, dec_bytes)
+			} else {
+				exec_content_stream(eng, pdf.Object(gp.stream))
+			}
+		}
+	} else {
+		exec_content_stream(eng, pdf.Object(gp.stream))
+	}
+}
