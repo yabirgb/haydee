@@ -844,7 +844,7 @@ stroke_polyline_segments :: proc(
 
 			use_miter := false
 			if style.line_join == .Miter {
-				half_sin2 := 0.5 * (1.0 + dot_u)
+				half_sin2 := 0.5 * (1.0 + dot_u) if dot_u >= 0.0 else (0.5 * (cross_u * cross_u) / max(1.0 - dot_u, 1e-18))
 				if half_sin2 > 1e-18 && (half_sin2 * miter_lim * miter_lim) >= 1.0 {
 					use_miter = true
 				}
@@ -853,7 +853,7 @@ stroke_polyline_segments :: proc(
 			if use_miter {
 				// Intersect line through p_a dir s_in.u and line through p_b dir s_out.u
 				denom := s_in.u.x * s_out.u.y - s_in.u.y * s_out.u.x
-				if abs(denom) > 1e-12 {
+				if abs(denom) > 1e-18 {
 					dx := p_b.x - p_a.x
 					dy := p_b.y - p_a.y
 					t := (dx * s_out.u.y - dy * s_out.u.x) / denom

@@ -6,6 +6,7 @@ import "core:math"
 import "core:mem"
 import "core:mem/virtual"
 import "core:os"
+import "core:simd"
 import "core:sync"
 import "core:thread"
 import gfx "../gfx"
@@ -258,6 +259,141 @@ clip_intersect_surf_window :: proc(win: Surf_Window, clip: ^Band_Clip_State) -> 
 }
 
 @(private)
+same_draw_cmd_for_repeat :: #force_inline proc "contextless" (
+	hot: ^Hot_Cmd_SoA,
+	cold: ^Cold_Cmd_Payloads,
+	a, b: int,
+) -> bool {
+	if hot.kinds[a] != hot.kinds[b] || hot.ctm_ids[a] != hot.ctm_ids[b] ||
+	   hot.clip_layer_ids[a] != hot.clip_layer_ids[b] || hot.flags[a] != hot.flags[b] {
+		return false
+	}
+	kind := hot.kinds[a]
+	if kind != .Stroke_Path && kind != .Fill_Path {
+		return false
+	}
+	da := &cold.draws[hot.payload_ids[a]]
+	db := &cold.draws[hot.payload_ids[b]]
+	if da.blend_mode != .Normal || db.blend_mode != .Normal || da.color != db.color || da.flatness != db.flatness {
+		return false
+	}
+	if len(da.path.verbs) != len(db.path.verbs) || len(da.path.points) != len(db.path.points) ||
+	   raw_data(da.path.verbs) != raw_data(db.path.verbs) || raw_data(da.path.points) != raw_data(db.path.points) {
+		return false
+	}
+	if kind == .Fill_Path {
+		return da.rule == db.rule
+	}
+	sa := da.stroke_style
+	sb := db.stroke_style
+	return sa.line_width == sb.line_width && sa.line_cap == sb.line_cap &&
+	       sa.line_join == sb.line_join && sa.miter_limit == sb.miter_limit &&
+	       sa.dash_phase == sb.dash_phase && len(sa.dash_pattern) == len(sb.dash_pattern) &&
+	       raw_data(sa.dash_pattern) == raw_data(sb.dash_pattern)
+}
+
+@(private)
+sparse_composite_repeated_strips_onto_surf :: proc(
+	sb: ^Sparse_Strip_Band,
+	surf: ^Band_Surface,
+	surf_win: Surf_Window,
+	smask_ref: ^SMask_Ref,
+	src_rgba: gfx.RGBA_F64,
+	repeat_count: int,
+) {
+	if sb == nil || surf == nil || surf_window_empty(sb.win) || surf_window_empty(surf_win) || repeat_count <= 1 {
+		return
+	}
+	obj_alpha := gfx.clamp01(src_rgba.a)
+	if obj_alpha <= 0.0 {
+		return
+	}
+	if smask_ref != nil && smask_ref.const_only && smask_ref.outside_val <= 0.0 {
+		return
+	}
+	surf_w := surf_win.x1 - surf_win.x0
+	src_r := f32(gfx.clamp01(src_rgba.r))
+	src_g := f32(gfx.clamp01(src_rgba.g))
+	src_b := f32(gfx.clamp01(src_rgba.b))
+	rep_f := f64(repeat_count)
+	y0 := max(sb.win.y0, surf_win.y0)
+	y1 := min(sb.win.y1, surf_win.y1)
+
+	for row in y0..<y1 {
+		lrow := row - sb.win.y0
+		rs := sb.row_start[lrow]
+		re := sb.row_end[lrow]
+		if re <= rs {
+			continue
+		}
+		s_base := (row - surf_win.y0) * surf_w
+		has_var_smask := smask_ref != nil && !smask_ref.const_only && row >= smask_ref.win.y0 && row < smask_ref.win.y1
+		const_sm := smask_ref.outside_val if (smask_ref != nil && !has_var_smask) else f32(1.0)
+		if smask_ref != nil && !has_var_smask && const_sm <= 0.0 {
+			continue
+		}
+		for r_idx in rs..<re {
+			rx0 := max(int(sb.runs.x0[r_idx]), surf_win.x0)
+			rx1 := min(int(sb.runs.x1[r_idx]), surf_win.x1)
+			if rx1 <= rx0 {
+				continue
+			}
+			span := rx1 - rx0
+			lx0 := rx0 - surf_win.x0
+			if sb.runs.kind[r_idx] == .Solid && !has_var_smask {
+				p := f64(sb.runs.solid_cov[r_idx]) * obj_alpha * f64(const_sm)
+				if p <= 0.0 {
+					continue
+				}
+				a_eff := f32(1.0 - math.pow(max(1.0 - p, 0.0), rep_f))
+				dst_row := surf.pixels[s_base + lx0 : s_base + lx0 + span]
+				ga_row  := surf.group_alpha[s_base + lx0 : s_base + lx0 + span]
+				if a_eff >= 0.999999 {
+					solid_px := gfx.RGBA_F32{src_r, src_g, src_b, 1.0}
+					for i in 0..<span {
+						dst_row[i] = solid_px
+						ga_row[i] = 1.0
+					}
+				} else {
+					src_pm := simd.f32x4{src_r * a_eff, src_g * a_eff, src_b * a_eff, a_eff}
+					inv_a := 1.0 - a_eff
+					for i in 0..<span {
+						dst_row[i] = simd_blend_normal_premul_pixel(dst_row[i], src_pm, inv_a)
+						ag := ga_row[i]
+						ga_row[i] = ag + a_eff - ag * a_eff
+					}
+				}
+				continue
+			}
+
+			// Variable coverage and/or variable SMask
+			off := 0
+			if sb.runs.kind[r_idx] != .Solid {
+				off = int(sb.runs.alpha_off[r_idx]) + (rx0 - int(sb.runs.x0[r_idx]))
+			}
+			dst_row := surf.pixels[s_base + lx0 : s_base + lx0 + span]
+			ga_row  := surf.group_alpha[s_base + lx0 : s_base + lx0 + span]
+			for i in 0..<span {
+				c := f64(sb.runs.solid_cov[r_idx]) if sb.runs.kind[r_idx] == .Solid else f64(sb.alpha_pool[off + i])
+				if c <= 0.0 {
+					continue
+				}
+				sm := f64(smask_ref_sample(smask_ref, rx0 + i, row)) if has_var_smask else f64(const_sm)
+				p := c * obj_alpha * sm
+				if p <= 0.0 {
+					continue
+				}
+				a_eff := f32(1.0 - math.pow(max(1.0 - p, 0.0), rep_f))
+				src_pm := simd.f32x4{src_r * a_eff, src_g * a_eff, src_b * a_eff, a_eff}
+				dst_row[i] = simd_blend_normal_premul_pixel(dst_row[i], src_pm, 1.0 - a_eff)
+				ag := ga_row[i]
+				ga_row[i] = ag + a_eff - ag * a_eff
+			}
+		}
+	}
+}
+
+@(private)
 exec_single_draw_cmd_soa :: proc(
 	hot: ^Hot_Cmd_SoA,
 	cold: ^Cold_Cmd_Payloads,
@@ -278,6 +414,7 @@ exec_single_draw_cmd_soa :: proc(
 	scratch_arena: ^virtual.Arena,
 	conflate: ^Subpixel_Conflation_Buf = nil,
 	lattice_cache: ^Lattice_Band_Cache = nil,
+	repeat_count: int = 1,
 ) {
 	if cur_clip.kind == .Empty || surf_window_empty(cur_frame.win) {
 		return
@@ -364,7 +501,11 @@ exec_single_draw_cmd_soa :: proc(
 
 		if is_rect {
 			sparse_strips_from_rect(strips, dev_bb.x0, dev_bb.y0 - band_y0, dev_bb.x1, dev_bb.y1 - band_y0, draw_win, cur_clip, 1.0)
-			sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, alpha_is_shape, draw.blend_mode)
+			if repeat_count > 1 && !cur_frame.surf.knockout && !alpha_is_shape && draw.blend_mode == .Normal {
+				sparse_composite_repeated_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, repeat_count)
+			} else {
+				sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, alpha_is_shape, draw.blend_mode)
+			}
 			return
 		}
 
@@ -376,7 +517,11 @@ exec_single_draw_cmd_soa :: proc(
 		}
 		rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 		sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
-		sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, alpha_is_shape, draw.blend_mode)
+		if repeat_count > 1 && !cur_frame.surf.knockout && !alpha_is_shape && draw.blend_mode == .Normal {
+			sparse_composite_repeated_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, repeat_count)
+		} else {
+			sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, alpha_is_shape, draw.blend_mode)
+		}
 
 	case .Stroke_Path:
 		draw_win := clip_intersect_surf_window(cur_frame.win, cur_clip)
@@ -434,7 +579,11 @@ exec_single_draw_cmd_soa :: proc(
 				dot_cov_zeroed^ = false
 			}
 			sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
-			sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, alpha_is_shape, draw.blend_mode)
+			if repeat_count > 1 && !cur_frame.surf.knockout && !alpha_is_shape && draw.blend_mode == .Normal {
+				sparse_composite_repeated_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, repeat_count)
+			} else {
+				sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, alpha_is_shape, draw.blend_mode)
+			}
 		} else {
 			scale_f := f32(gfx.clamp01(cov_scale))
 			sm_tmp: []f32
@@ -747,7 +896,15 @@ exec_cmds_onto_surface_soa :: proc(
 			shortcut_query_draw_run_soa(plan, hot, run_idx, active_win, band_y0_i, band_w, band_h, cur_clip, can_occlude, &run_cmds)
 			virtual.arena_temp_end(run_tmp)
 
-			for k in run_cmds {
+			ri := 0
+			for ri < len(run_cmds) {
+				k := run_cmds[ri]
+				rep := 1
+				if !cur_frame.surf.knockout && !cur_frame.surf.track_shape && !hot_flag_has(hot.flags[k], .Alpha_Is_Shape) {
+					for ri + rep < len(run_cmds) && same_draw_cmd_for_repeat(hot, cold, k, run_cmds[ri + rep]) {
+						rep += 1
+					}
+				}
 				draw_tmp := virtual.arena_temp_begin(scratch_arena)
 				exec_single_draw_cmd_soa(
 					hot,
@@ -771,8 +928,10 @@ exec_cmds_onto_surface_soa :: proc(
 					scratch_arena,
 					&conflate,
 					lattice_cache,
+					rep,
 				)
 				virtual.arena_temp_end(draw_tmp)
+				ri += rep
 			}
 
 			cmd_idx = int(plan.runs[run_idx].end_cmd)

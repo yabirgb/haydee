@@ -1614,3 +1614,141 @@ test_conformance_imagenes_finas_function_shading_conflate :: proc(t: ^testing.T)
 		testing.expect(t, fb.pixels[off + 1] == 255 && fb.pixels[off + 0] == 0)
 	}
 }
+
+@(test)
+test_conformance_union_inglete_and_inglete_largo :: proc(t: ^testing.T) {
+	W :: 200
+	H :: 200
+	ctm_pdf := gfx.Matrix_2D{1, 0, 0, -1, 0, f64(H)}
+
+	// 1. union_inglete: 824w 10M miter from (-250, -250) reaches (100, 100)
+	pb_mit: raster.Path_Builder
+	raster.path_builder_init(&pb_mit); defer raster.path_builder_destroy(&pb_mit)
+	raster.path_move_to(&pb_mit, -450, -250)
+	raster.path_line_to(&pb_mit, -250, -250)
+	raster.path_line_to(&pb_mit, -250, -450)
+	p_mit := raster.path_builder_as_path(&pb_mit)
+
+	fb_m: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_m, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb_m)
+
+	_, em := raster.render_bands_parallel(&fb_m, []raster.Render_Cmd{{
+		kind = .Stroke_Path,
+		path = p_mit,
+		ctm  = ctm_pdf,
+		color = {60.0 / 255.0, 40.0 / 255.0, 160.0 / 255.0, 1.0},
+		stroke_style = {line_width = 824.0, line_cap = .Butt, line_join = .Miter, miter_limit = 10.0},
+	}}, raster.Band_Config{band_height = 64, thread_count = 2, clear_color = {220.0 / 255.0, 220.0 / 255.0, 60.0 / 255.0, 1.0}})
+	testing.expect_value(t, em, raster.Render_Error.None)
+	cm := (100 * W + 100) * 4
+	testing.expect(t, fb_m.pixels[cm + 0] < 70 && fb_m.pixels[cm + 2] > 150)
+
+	// 2. inglete_largo: _IL_RAZON=300, 160w; M=600 draws miter across center, M=150 bevels off-page
+	il_razon :: 300.0
+	dx :: 2000.0
+	dy := dx * 0.00333335185199 // tan(asin(1/300))
+	pb_il: raster.Path_Builder
+	raster.path_builder_init(&pb_il); defer raster.path_builder_destroy(&pb_il)
+	raster.path_move_to(&pb_il, -60 - dx, 100 + dy)
+	raster.path_line_to(&pb_il, -60, 100)
+	raster.path_line_to(&pb_il, -60 - dx, 100 - dy)
+	p_il := raster.path_builder_as_path(&pb_il)
+
+	fb_il: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_il, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb_il)
+
+	_, eil := raster.render_bands_parallel(&fb_il, []raster.Render_Cmd{
+		{
+			kind = .Stroke_Path, path = p_il, ctm = ctm_pdf,
+			color = {150.0 / 255.0, 40.0 / 255.0, 130.0 / 255.0, 1.0},
+			stroke_style = {line_width = 160.0, line_cap = .Butt, line_join = .Miter, miter_limit = 2.0 * il_razon},
+		},
+		{
+			kind = .Stroke_Path, path = p_il, ctm = ctm_pdf,
+			color = {20.0 / 255.0, 200.0 / 255.0, 20.0 / 255.0, 1.0},
+			stroke_style = {line_width = 160.0, line_cap = .Butt, line_join = .Miter, miter_limit = 0.5 * il_razon},
+		},
+	}, raster.Band_Config{band_height = 64, thread_count = 2, clear_color = {220.0 / 255.0, 230.0 / 255.0, 90.0 / 255.0, 1.0}})
+	testing.expect_value(t, eil, raster.Render_Error.None)
+	cil := (100 * W + 100) * 4
+	testing.expect(t, fb_il.pixels[cil + 0] > 140 && fb_il.pixels[cil + 1] < 50 && fb_il.pixels[cil + 2] > 120)
+}
+
+@(test)
+test_conformance_smask_bc_via_ledger :: proc(t: ^testing.T) {
+	W :: 200
+	H :: 200
+	arena: common.Page_IR_Arena
+	testing.expect(t, common.page_ir_arena_init(&arena, 2 * 1024 * 1024) == nil)
+	defer common.page_ir_arena_destroy(&arena)
+
+	ledger: ir.Display_Ledger
+	testing.expect_value(t, ir.ledger_init(&ledger, &arena, common.Rect{0, 0, f64(W), f64(H)}, tile_height = 64, skip_tile_bucketing = true), ir.IR_Error.None)
+
+	p_full, _ := ir.ledger_add_path(&ledger, []ir.Path_Verb{.Move_To, .Line_To, .Line_To, .Line_To, .Close}, []common.Vec2{{0, 0}, {200, 0}, {200, 200}, {0, 200}}, {0, 0, 200, 200})
+	p_half, _ := ir.ledger_add_path(&ledger, []ir.Path_Verb{.Move_To, .Line_To, .Line_To, .Line_To, .Close}, []common.Vec2{{0, 0}, {100, 0}, {100, 200}, {0, 200}}, {0, 0, 100, 200})
+	st_bg, _ := ir.ledger_add_style(&ledger, ir.Style_Input{fill_color = {200.0 / 255.0, 40.0 / 255.0, 40.0 / 255.0, 1}})
+	st_blk, _ := ir.ledger_add_style(&ledger, ir.Style_Input{fill_color = {0, 0, 0, 1}})
+	st_obj, _ := ir.ledger_add_style(&ledger, ir.Style_Input{fill_color = {40.0 / 255.0, 200.0 / 255.0, 220.0 / 255.0, 1}})
+	sm_id, _ := ir.ledger_add_smask(&ledger, ir.SMask_Desc{kind = .Luminosity, has_bc = true, bc = {1, 1, 1}})
+	clip_full, _ := ir.ledger_push_clip(&ledger, ir.CLIP_NONE, p_full, .Non_Zero, {0, 0, 200, 200})
+
+	_, _, _ = ir.ledger_add_primitive(&ledger, .Path_Fill, {0, 0, 200, 200}, p_full, ir.CLIP_NONE, st_bg)
+	_, _, _ = ir.ledger_emit_smask_begin(&ledger, sm_id)
+	_, _, _ = ir.ledger_emit_save_state(&ledger)
+	_, _, _ = ir.ledger_emit_clip_path(&ledger, clip_full, {0, 0, 200, 200}, ir.CTM_IDENTITY)
+	_, _, _ = ir.ledger_add_primitive(&ledger, .Path_Fill, {0, 0, 100, 200}, p_half, ir.CLIP_NONE, st_blk)
+	_, _, _ = ir.ledger_emit_restore_state(&ledger)
+	_, _, _ = ir.ledger_emit_smask_end(&ledger)
+	_, _, _ = ir.ledger_add_primitive(&ledger, .Path_Fill, {0, 0, 200, 200}, p_full, ir.CLIP_NONE, st_obj)
+
+	fb: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	_, err := raster.render_ledger_parallel(&fb, &ledger, raster.Band_Config{band_height = 64, thread_count = 2, clear_color = {1, 1, 1, 1}})
+	testing.expect_value(t, err, raster.Render_Error.None)
+	l_off := (100 * W + 50) * 4
+	r_off := (100 * W + 150) * 4
+	testing.expect(t, fb.pixels[l_off + 0] > 190 && fb.pixels[l_off + 1] < 50)
+	testing.expect(t, fb.pixels[r_off + 1] > 190 && fb.pixels[r_off + 2] > 210)
+}
+
+@(test)
+test_hostil_trazos_anchos_40k_wide_strokes :: proc(t: ^testing.T) {
+	W :: 500
+	H :: 500
+	pb: raster.Path_Builder
+	raster.path_builder_init(&pb); defer raster.path_builder_destroy(&pb)
+	raster.path_move_to(&pb, 0, 0)
+	raster.path_line_to(&pb, 500, 500)
+	p := raster.path_builder_as_path(&pb)
+
+	N :: 40_000
+	cmds := make([]raster.Render_Cmd, N)
+	defer delete(cmds)
+	for i in 0..<N {
+		cmds[i] = raster.Render_Cmd{
+			kind         = .Stroke_Path,
+			path         = p,
+			ctm          = gfx.MATRIX_IDENTITY,
+			color        = {1, 0, 0, 0.002},
+			stroke_style = {line_width = 150, line_cap = .Butt, line_join = .Miter, miter_limit = 10},
+			blend_mode   = .Normal,
+		}
+	}
+
+	fb: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	t0 := time.now()
+	_, err := raster.render_bands_parallel(&fb, cmds, raster.Band_Config{band_height = 64, thread_count = 4, clear_color = {1, 1, 1, 1}})
+	ms := time.duration_milliseconds(time.since(t0))
+	fmt.printf("[PERF] trazos_anchos (40,000 x 150w CA=0.002, 500x500, 4T): %.2f ms\n", ms)
+	testing.expect_value(t, err, raster.Render_Error.None)
+	c := (250 * W + 250) * 4
+	testing.expect(t, fb.pixels[c + 0] > 240 && fb.pixels[c + 1] < 5 && fb.pixels[c + 2] < 5)
+}
