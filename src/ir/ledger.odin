@@ -11,10 +11,13 @@ PRIMS_PER_CHUNK       :: 256
 PATHS_PER_CHUNK       :: 256
 CLIPS_PER_CHUNK       :: 256
 STYLES_PER_CHUNK      :: 128
+CTMS_PER_CHUNK        :: 256
 GLYPH_RUNS_PER_CHUNK  :: 256
 SEMANTICS_PER_CHUNK   :: 256
 IMAGES_PER_CHUNK      :: 128
 SHADINGS_PER_CHUNK    :: 128
+PATTERNS_PER_CHUNK    :: 128
+SMASKS_PER_CHUNK      :: 128
 GROUPS_PER_CHUNK      :: 128
 
 VERBS_PER_CHUNK       :: 2048
@@ -28,6 +31,8 @@ DEFAULT_MAX_TILES     :: 262_144
 CLIP_NONE     :: u32(0)
 STYLE_NONE    :: u32(0)
 SEMANTIC_NONE :: u32(0)
+CTM_IDENTITY  :: u32(0)
+SMASK_NONE    :: u32(0)
 
 IR_Error :: enum u8 {
 	None = 0,
@@ -46,12 +51,22 @@ Primitive_Kind :: enum u8 {
 	Shading,
 	Begin_Group,
 	End_Group,
+	Fill_Pattern,
+	Clip_Path,
+	Save_State,
+	Restore_State,
+	Begin_SMask,
+	End_SMask,
+	Clear_SMask,
 }
 
 Primitive_Flag :: enum u8 {
 	Non_Zero_Fill = 0, // if unset for fill, uses Even-Odd
 	Clip_Dirty,
 	Force_Emit,
+	Alpha_Is_Shape,
+	Has_Shading_Shape,
+	Has_Pattern_Base_CTM,
 }
 Primitive_Flags :: distinct bit_set[Primitive_Flag; u8]
 
@@ -110,6 +125,7 @@ Primitive_Chunk :: struct {
 	bboxes:       [PRIMS_PER_CHUNK]common.Rect,
 	clip_ids:     [PRIMS_PER_CHUNK]u32,
 	style_ids:    [PRIMS_PER_CHUNK]u32,
+	ctm_ids:      [PRIMS_PER_CHUNK]u32,
 	payload_ids:  [PRIMS_PER_CHUNK]u32,
 	semantic_ids: [PRIMS_PER_CHUNK]u32,
 	z_orders:     [PRIMS_PER_CHUNK]u32,
@@ -122,9 +138,51 @@ Primitive_View :: struct {
 	bbox:        common.Rect,
 	clip_id:     u32,
 	style_id:    u32,
+	ctm_id:      u32,
 	payload_id:  u32,
 	semantic_id: u32,
 	z_order:     u32,
+}
+
+CTM_Chunk :: struct {
+	matrices: [CTMS_PER_CHUNK]common.Matrix,
+}
+
+SMask_Kind :: enum u8 {
+	Alpha      = 0,
+	Luminosity = 1,
+}
+
+SMask_Desc :: struct {
+	kind:         SMask_Kind,
+	has_bc:       bool,
+	bc:           [3]f64,
+	tr_proc:      rawptr,
+	tr_user_data: rawptr,
+}
+
+SMask_Chunk :: struct {
+	kinds:         [SMASKS_PER_CHUNK]SMask_Kind,
+	has_bcs:       [SMASKS_PER_CHUNK]bool,
+	bcs:           [SMASKS_PER_CHUNK][3]f64,
+	tr_procs:      [SMASKS_PER_CHUNK]rawptr,
+	tr_user_datas: [SMASKS_PER_CHUNK]rawptr,
+}
+
+Pattern_Draw_Desc :: struct {
+	pattern_ptr:  rawptr,
+	path_id:      u32,
+	rule:         Fill_Rule,
+	has_base_ctm: bool,
+	base_ctm:     common.Matrix,
+}
+
+Pattern_Draw_Chunk :: struct {
+	pattern_ptrs:  [PATTERNS_PER_CHUNK]rawptr,
+	path_ids:      [PATTERNS_PER_CHUNK]u32,
+	rules:         [PATTERNS_PER_CHUNK]Fill_Rule,
+	has_base_ctms: [PATTERNS_PER_CHUNK]bool,
+	base_ctms:     [PATTERNS_PER_CHUNK]common.Matrix,
 }
 
 Path_Chunk :: struct {
@@ -144,58 +202,68 @@ Path_Desc :: struct {
 }
 
 Clip_Chunk :: struct {
-	parents:  [CLIPS_PER_CHUNK]u32,
-	path_ids: [CLIPS_PER_CHUNK]u32,
-	rules:    [CLIPS_PER_CHUNK]Fill_Rule,
-	bboxes:   [CLIPS_PER_CHUNK]common.Rect,
+	parents:    [CLIPS_PER_CHUNK]u32,
+	path_ids:   [CLIPS_PER_CHUNK]u32,
+	rules:      [CLIPS_PER_CHUNK]Fill_Rule,
+	bboxes:     [CLIPS_PER_CHUNK]common.Rect,
+	ctm_ids:    [CLIPS_PER_CHUNK]u32,
+	flatnesses: [CLIPS_PER_CHUNK]f64,
 }
 
 Clip_Node :: struct {
-	parent:  u32,
-	path_id: u32,
-	rule:    Fill_Rule,
-	bbox:    common.Rect,
+	parent:   u32,
+	path_id:  u32,
+	rule:     Fill_Rule,
+	bbox:     common.Rect,
+	ctm_id:   u32,
+	flatness: f64,
 }
 
 Style_Input :: struct {
-	fill_color:   [4]f32,
-	stroke_color: [4]f32,
-	line_width:   f64,
-	miter_limit:  f64,
-	dash_offset:  f64,
-	dashes:       []f64,
-	line_cap:     Line_Cap,
-	line_join:    Line_Join,
-	fill_rule:    Fill_Rule,
-	blend_mode:   Blend_Mode,
+	fill_color:     [4]f32,
+	stroke_color:   [4]f32,
+	line_width:     f64,
+	miter_limit:    f64,
+	dash_offset:    f64,
+	dashes:         []f64,
+	line_cap:       Line_Cap,
+	line_join:      Line_Join,
+	fill_rule:      Fill_Rule,
+	blend_mode:     Blend_Mode,
+	flatness:       f64,
+	alpha_is_shape: bool,
 }
 
 Style_Chunk :: struct {
-	fill_colors:   [STYLES_PER_CHUNK][4]f32,
-	stroke_colors: [STYLES_PER_CHUNK][4]f32,
-	line_widths:   [STYLES_PER_CHUNK]f64,
-	miter_limits:  [STYLES_PER_CHUNK]f64,
-	dash_offsets:  [STYLES_PER_CHUNK]f64,
-	dash_starts:   [STYLES_PER_CHUNK]u32,
-	dash_counts:   [STYLES_PER_CHUNK]u32,
-	line_caps:     [STYLES_PER_CHUNK]Line_Cap,
-	line_joins:    [STYLES_PER_CHUNK]Line_Join,
-	fill_rules:    [STYLES_PER_CHUNK]Fill_Rule,
-	blend_modes:   [STYLES_PER_CHUNK]Blend_Mode,
+	fill_colors:     [STYLES_PER_CHUNK][4]f32,
+	stroke_colors:   [STYLES_PER_CHUNK][4]f32,
+	line_widths:     [STYLES_PER_CHUNK]f64,
+	miter_limits:    [STYLES_PER_CHUNK]f64,
+	dash_offsets:    [STYLES_PER_CHUNK]f64,
+	dash_starts:     [STYLES_PER_CHUNK]u32,
+	dash_counts:     [STYLES_PER_CHUNK]u32,
+	line_caps:       [STYLES_PER_CHUNK]Line_Cap,
+	line_joins:      [STYLES_PER_CHUNK]Line_Join,
+	fill_rules:      [STYLES_PER_CHUNK]Fill_Rule,
+	blend_modes:     [STYLES_PER_CHUNK]Blend_Mode,
+	flatnesses:      [STYLES_PER_CHUNK]f64,
+	alpha_is_shapes: [STYLES_PER_CHUNK]bool,
 }
 
 Style_Desc :: struct {
-	fill_color:   [4]f32,
-	stroke_color: [4]f32,
-	line_width:   f64,
-	miter_limit:  f64,
-	dash_offset:  f64,
-	dash_start:   u32,
-	dash_count:   u32,
-	line_cap:     Line_Cap,
-	line_join:    Line_Join,
-	fill_rule:    Fill_Rule,
-	blend_mode:   Blend_Mode,
+	fill_color:     [4]f32,
+	stroke_color:   [4]f32,
+	line_width:     f64,
+	miter_limit:    f64,
+	dash_offset:    f64,
+	dash_start:     u32,
+	dash_count:     u32,
+	line_cap:       Line_Cap,
+	line_join:      Line_Join,
+	fill_rule:      Fill_Rule,
+	blend_mode:     Blend_Mode,
+	flatness:       f64,
+	alpha_is_shape: bool,
 }
 
 Glyph_Instance :: struct {
@@ -265,17 +333,29 @@ Image_Draw_Desc :: struct {
 }
 
 Shading_Draw_Chunk :: struct {
-	shading_ids:     [SHADINGS_PER_CHUNK]u32,
-	matrices:        [SHADINGS_PER_CHUNK]common.Matrix,
-	has_backgrounds: [SHADINGS_PER_CHUNK]bool,
-	backgrounds:     [SHADINGS_PER_CHUNK][4]f32,
+	shading_ids:           [SHADINGS_PER_CHUNK]u32,
+	shading_ptrs:          [SHADINGS_PER_CHUNK]rawptr,
+	matrices:              [SHADINGS_PER_CHUNK]common.Matrix,
+	has_backgrounds:       [SHADINGS_PER_CHUNK]bool,
+	backgrounds:           [SHADINGS_PER_CHUNK][4]f32,
+	path_ids:              [SHADINGS_PER_CHUNK]u32,
+	rules:                 [SHADINGS_PER_CHUNK]Fill_Rule,
+	has_shapes:            [SHADINGS_PER_CHUNK]bool,
+	has_pattern_base_ctms: [SHADINGS_PER_CHUNK]bool,
+	pattern_base_ctms:     [SHADINGS_PER_CHUNK]common.Matrix,
 }
 
 Shading_Draw_Desc :: struct {
-	shading_id:     u32,
-	transform:      common.Matrix,
-	has_background: bool,
-	background:     [4]f32,
+	shading_id:           u32,
+	shading_ptr:          rawptr,
+	transform:            common.Matrix,
+	has_background:       bool,
+	background:           [4]f32,
+	path_id:              u32,
+	rule:                 Fill_Rule,
+	has_shape:            bool,
+	has_pattern_base_ctm: bool,
+	pattern_base_ctm:     common.Matrix,
 }
 
 Group_Chunk :: struct {
@@ -340,13 +420,14 @@ Display_Ledger :: struct {
 	arena:        ^common.Page_IR_Arena,
 	alloc:        mem.Allocator,
 
-	bounds:       common.Rect,
-	cull_rect:    common.Rect,
-	tile_width:   f64,
-	tile_height:  f64,
-	cols:         u32,
-	rows:         u32,
-	buckets:      []Bucket_Head,
+	bounds:         common.Rect,
+	cull_rect:      common.Rect,
+	tile_width:     f64,
+	tile_height:    f64,
+	cols:           u32,
+	rows:           u32,
+	buckets:        []Bucket_Head,
+	bucket_on_emit: bool,
 
 	// Primary primitive SOA chunks
 	prim_chunks:  [dynamic]^Primitive_Chunk,
@@ -365,6 +446,15 @@ Display_Ledger :: struct {
 	style_chunks: [dynamic]^Style_Chunk,
 	style_count:  u32,
 	dashes:       Paged_Array(f64, DASHES_PER_CHUNK),
+
+	ctm_chunks:   [dynamic]^CTM_Chunk,
+	ctm_count:    u32,
+
+	smask_chunks: [dynamic]^SMask_Chunk,
+	smask_count:  u32,
+
+	pattern_chunks: [dynamic]^Pattern_Draw_Chunk,
+	pattern_count:  u32,
 
 	glyph_run_chunks: [dynamic]^Glyph_Run_Chunk,
 	glyph_run_count:  u32,
@@ -394,6 +484,7 @@ ledger_init :: proc(
 	tile_width: f64 = 0,
 	cull_rect := common.RECT_EMPTY,
 	max_tiles: u32 = DEFAULT_MAX_TILES,
+	skip_tile_bucketing := false,
 ) -> IR_Error {
 	if l == nil || arena == nil {
 		return .Invalid_Argument
@@ -434,9 +525,13 @@ ledger_init :: proc(
 
 	alloc := common.page_ir_arena_allocator(arena)
 
-	buckets, b_err := make([]Bucket_Head, int(total_tiles), alloc)
-	if b_err != nil {
-		return .Out_Of_Budget
+	buckets: []Bucket_Head
+	if !skip_tile_bucketing {
+		b_err: mem.Allocator_Error
+		buckets, b_err = make([]Bucket_Head, int(total_tiles), alloc)
+		if b_err != nil {
+			return .Out_Of_Budget
+		}
 	}
 
 	eff_cull := bounds
@@ -445,21 +540,25 @@ ledger_init :: proc(
 	}
 
 	l^ = Display_Ledger{
-		arena       = arena,
-		alloc       = alloc,
-		bounds      = bounds,
-		cull_rect   = eff_cull,
-		tile_width  = eff_tw,
-		tile_height = eff_th,
-		cols        = cols,
-		rows        = rows,
-		buckets     = buckets,
+		arena          = arena,
+		alloc          = alloc,
+		bounds         = bounds,
+		cull_rect      = eff_cull,
+		tile_width     = eff_tw,
+		tile_height    = eff_th,
+		cols           = cols,
+		rows           = rows,
+		buckets        = buckets,
+		bucket_on_emit = !skip_tile_bucketing,
 	}
 
 	l.prim_chunks      = make([dynamic]^Primitive_Chunk, alloc)
 	l.path_chunks      = make([dynamic]^Path_Chunk, alloc)
 	l.clip_chunks      = make([dynamic]^Clip_Chunk, alloc)
 	l.style_chunks     = make([dynamic]^Style_Chunk, alloc)
+	l.ctm_chunks       = make([dynamic]^CTM_Chunk, alloc)
+	l.smask_chunks     = make([dynamic]^SMask_Chunk, alloc)
+	l.pattern_chunks   = make([dynamic]^Pattern_Draw_Chunk, alloc)
 	l.glyph_run_chunks = make([dynamic]^Glyph_Run_Chunk, alloc)
 	l.semantic_chunks  = make([dynamic]^Semantic_Chunk, alloc)
 	l.image_chunks     = make([dynamic]^Image_Draw_Chunk, alloc)
@@ -471,7 +570,15 @@ ledger_init :: proc(
 	l.dashes.blocks = make([dynamic]^Paged_Block(f64, DASHES_PER_CHUNK), alloc)
 	l.glyphs.blocks = make([dynamic]^Paged_Block(Glyph_Instance, GLYPHS_PER_CHUNK), alloc)
 
-	// Reserve slot 0 as sentinel CLIP_NONE / STYLE_NONE / SEMANTIC_NONE.
+	// Reserve slot 0 as sentinel CTM_IDENTITY / SMASK_NONE / CLIP_NONE / STYLE_NONE / SEMANTIC_NONE.
+	_, ctm_err := ledger_add_ctm(l, common.mat_identity())
+	if ctm_err != .None {
+		return ctm_err
+	}
+	_, smask_err := ledger_add_smask(l, SMask_Desc{})
+	if smask_err != .None {
+		return smask_err
+	}
 	_, clip_err := ledger_push_clip(l, CLIP_NONE, 0, .Non_Zero, bounds)
 	if clip_err != .None {
 		return clip_err
@@ -481,6 +588,7 @@ ledger_init :: proc(
 		stroke_color = {0, 0, 0, 1},
 		line_width   = 1.0,
 		miter_limit  = 10.0,
+		flatness     = 1.0,
 	})
 	if style_err != .None {
 		return style_err
@@ -579,11 +687,16 @@ ledger_push_clip :: proc(
 	path_id: u32,
 	rule: Fill_Rule,
 	path_bbox: common.Rect,
+	ctm_id: u32 = CTM_IDENTITY,
+	flatness: f64 = 1.0,
 ) -> (clip_id: u32, err: IR_Error) {
 	if l == nil {
 		return 0, .Invalid_Argument
 	}
 	if l.clip_count > 0 && parent_clip_id >= l.clip_count {
+		return 0, .Invalid_Argument
+	}
+	if l.ctm_count > 0 && ctm_id >= l.ctm_count {
 		return 0, .Invalid_Argument
 	}
 
@@ -604,10 +717,12 @@ ledger_push_clip :: proc(
 		return 0, .Index_Overflow
 	}
 	chunk, slot := _ensure_chunk(&l.clip_chunks, id, CLIPS_PER_CHUNK, l.alloc) or_return
-	chunk.parents[slot]  = parent_clip_id
-	chunk.path_ids[slot] = path_id
-	chunk.rules[slot]    = rule
-	chunk.bboxes[slot]   = eff_bbox
+	chunk.parents[slot]    = parent_clip_id
+	chunk.path_ids[slot]   = path_id
+	chunk.rules[slot]      = rule
+	chunk.bboxes[slot]     = eff_bbox
+	chunk.ctm_ids[slot]    = ctm_id
+	chunk.flatnesses[slot] = flatness if flatness > 0 else 1.0
 	l.clip_count = next_id
 	return id, .None
 }
@@ -620,10 +735,12 @@ ledger_get_clip :: proc "contextless" (l: ^Display_Ledger, clip_id: u32) -> (nod
 	chunk := l.clip_chunks[clip_id / CLIPS_PER_CHUNK]
 	slot  := clip_id % CLIPS_PER_CHUNK
 	return Clip_Node{
-		parent  = chunk.parents[slot],
-		path_id = chunk.path_ids[slot],
-		rule    = chunk.rules[slot],
-		bbox    = chunk.bboxes[slot],
+		parent   = chunk.parents[slot],
+		path_id  = chunk.path_ids[slot],
+		rule     = chunk.rules[slot],
+		bbox     = chunk.bboxes[slot],
+		ctm_id   = chunk.ctm_ids[slot],
+		flatness = chunk.flatnesses[slot],
 	}, true
 }
 
@@ -671,10 +788,12 @@ ledger_add_style :: proc(l: ^Display_Ledger, input: Style_Input) -> (style_id: u
 	chunk.dash_offsets[slot]  = input.dash_offset
 	chunk.dash_starts[slot]   = dash_start
 	chunk.dash_counts[slot]   = u32(len(input.dashes))
-	chunk.line_caps[slot]     = input.line_cap
-	chunk.line_joins[slot]    = input.line_join
-	chunk.fill_rules[slot]    = input.fill_rule
-	chunk.blend_modes[slot]   = input.blend_mode
+	chunk.line_caps[slot]       = input.line_cap
+	chunk.line_joins[slot]      = input.line_join
+	chunk.fill_rules[slot]      = input.fill_rule
+	chunk.blend_modes[slot]     = input.blend_mode
+	chunk.flatnesses[slot]      = input.flatness if input.flatness > 0 else 1.0
+	chunk.alpha_is_shapes[slot] = input.alpha_is_shape
 	l.style_count = next_id
 	return id, .None
 }
@@ -687,17 +806,121 @@ ledger_get_style :: proc "contextless" (l: ^Display_Ledger, style_id: u32) -> (d
 	chunk := l.style_chunks[style_id / STYLES_PER_CHUNK]
 	slot  := style_id % STYLES_PER_CHUNK
 	return Style_Desc{
-		fill_color   = chunk.fill_colors[slot],
-		stroke_color = chunk.stroke_colors[slot],
-		line_width   = chunk.line_widths[slot],
-		miter_limit  = chunk.miter_limits[slot],
-		dash_offset  = chunk.dash_offsets[slot],
-		dash_start   = chunk.dash_starts[slot],
-		dash_count   = chunk.dash_counts[slot],
-		line_cap     = chunk.line_caps[slot],
-		line_join    = chunk.line_joins[slot],
-		fill_rule    = chunk.fill_rules[slot],
-		blend_mode   = chunk.blend_modes[slot],
+		fill_color     = chunk.fill_colors[slot],
+		stroke_color   = chunk.stroke_colors[slot],
+		line_width     = chunk.line_widths[slot],
+		miter_limit    = chunk.miter_limits[slot],
+		dash_offset    = chunk.dash_offsets[slot],
+		dash_start     = chunk.dash_starts[slot],
+		dash_count     = chunk.dash_counts[slot],
+		line_cap       = chunk.line_caps[slot],
+		line_join      = chunk.line_joins[slot],
+		fill_rule      = chunk.fill_rules[slot],
+		blend_mode     = chunk.blend_modes[slot],
+		flatness       = chunk.flatnesses[slot],
+		alpha_is_shape = chunk.alpha_is_shapes[slot],
+	}, true
+}
+
+// -----------------------------------------------------------------------------
+// CTMs, SMasks & Pattern Payloads
+// -----------------------------------------------------------------------------
+
+@(require_results)
+ledger_add_ctm :: proc(l: ^Display_Ledger, mat: common.Matrix) -> (ctm_id: u32, err: IR_Error) {
+	if l == nil {
+		return 0, .Invalid_Argument
+	}
+	id := l.ctm_count
+	next_id, ok := common.checked_add(id, u32(1))
+	if !ok {
+		return 0, .Index_Overflow
+	}
+	chunk, slot := _ensure_chunk(&l.ctm_chunks, id, CTMS_PER_CHUNK, l.alloc) or_return
+	chunk.matrices[slot] = mat
+	l.ctm_count = next_id
+	return id, .None
+}
+
+@(require_results)
+ledger_get_ctm :: proc "contextless" (l: ^Display_Ledger, ctm_id: u32) -> (mat: common.Matrix, ok: bool) {
+	if l == nil || ctm_id >= l.ctm_count {
+		return common.mat_identity(), false
+	}
+	chunk := l.ctm_chunks[ctm_id / CTMS_PER_CHUNK]
+	slot  := ctm_id % CTMS_PER_CHUNK
+	return chunk.matrices[slot], true
+}
+
+@(require_results)
+ledger_add_smask :: proc(l: ^Display_Ledger, desc: SMask_Desc) -> (smask_id: u32, err: IR_Error) {
+	if l == nil {
+		return 0, .Invalid_Argument
+	}
+	id := l.smask_count
+	next_id, ok := common.checked_add(id, u32(1))
+	if !ok {
+		return 0, .Index_Overflow
+	}
+	chunk, slot := _ensure_chunk(&l.smask_chunks, id, SMASKS_PER_CHUNK, l.alloc) or_return
+	chunk.kinds[slot]         = desc.kind
+	chunk.has_bcs[slot]       = desc.has_bc
+	chunk.bcs[slot]           = desc.bc
+	chunk.tr_procs[slot]      = desc.tr_proc
+	chunk.tr_user_datas[slot] = desc.tr_user_data
+	l.smask_count = next_id
+	return id, .None
+}
+
+@(require_results)
+ledger_get_smask :: proc "contextless" (l: ^Display_Ledger, smask_id: u32) -> (desc: SMask_Desc, ok: bool) {
+	if l == nil || smask_id >= l.smask_count {
+		return {}, false
+	}
+	chunk := l.smask_chunks[smask_id / SMASKS_PER_CHUNK]
+	slot  := smask_id % SMASKS_PER_CHUNK
+	return SMask_Desc{
+		kind         = chunk.kinds[slot],
+		has_bc       = chunk.has_bcs[slot],
+		bc           = chunk.bcs[slot],
+		tr_proc      = chunk.tr_procs[slot],
+		tr_user_data = chunk.tr_user_datas[slot],
+	}, true
+}
+
+@(require_results)
+ledger_add_pattern_draw :: proc(l: ^Display_Ledger, desc: Pattern_Draw_Desc) -> (idx: u32, err: IR_Error) {
+	if l == nil {
+		return 0, .Invalid_Argument
+	}
+	id := l.pattern_count
+	next_id, ok := common.checked_add(id, u32(1))
+	if !ok {
+		return 0, .Index_Overflow
+	}
+	chunk, slot := _ensure_chunk(&l.pattern_chunks, id, PATTERNS_PER_CHUNK, l.alloc) or_return
+	chunk.pattern_ptrs[slot]  = desc.pattern_ptr
+	chunk.path_ids[slot]      = desc.path_id
+	chunk.rules[slot]         = desc.rule
+	chunk.has_base_ctms[slot] = desc.has_base_ctm
+	chunk.base_ctms[slot]     = desc.base_ctm
+	l.pattern_count = next_id
+	return id, .None
+}
+
+@(require_results)
+ledger_get_pattern_draw :: proc "contextless" (l: ^Display_Ledger, idx: u32) -> (desc: Pattern_Draw_Desc, ok: bool) {
+	if l == nil || idx >= l.pattern_count {
+		return {}, false
+	}
+	chunk := l.pattern_chunks[idx / PATTERNS_PER_CHUNK]
+	slot  := idx % PATTERNS_PER_CHUNK
+	return Pattern_Draw_Desc{
+		pattern_ptr  = chunk.pattern_ptrs[slot],
+		path_id      = chunk.path_ids[slot],
+		rule         = chunk.rules[slot],
+		has_base_ctm = chunk.has_base_ctms[slot],
+		base_ctm     = chunk.base_ctms[slot],
 	}, true
 }
 
@@ -851,10 +1074,16 @@ ledger_add_shading_draw :: proc(l: ^Display_Ledger, desc: Shading_Draw_Desc) -> 
 		return 0, .Index_Overflow
 	}
 	chunk, slot := _ensure_chunk(&l.shading_chunks, id, SHADINGS_PER_CHUNK, l.alloc) or_return
-	chunk.shading_ids[slot]     = desc.shading_id
-	chunk.matrices[slot]        = desc.transform
-	chunk.has_backgrounds[slot] = desc.has_background
-	chunk.backgrounds[slot]     = desc.background
+	chunk.shading_ids[slot]           = desc.shading_id
+	chunk.shading_ptrs[slot]          = desc.shading_ptr
+	chunk.matrices[slot]              = desc.transform
+	chunk.has_backgrounds[slot]       = desc.has_background
+	chunk.backgrounds[slot]           = desc.background
+	chunk.path_ids[slot]              = desc.path_id
+	chunk.rules[slot]                 = desc.rule
+	chunk.has_shapes[slot]            = desc.has_shape
+	chunk.has_pattern_base_ctms[slot] = desc.has_pattern_base_ctm
+	chunk.pattern_base_ctms[slot]     = desc.pattern_base_ctm
 	l.shading_count = next_id
 	return id, .None
 }
@@ -867,10 +1096,16 @@ ledger_get_shading_draw :: proc "contextless" (l: ^Display_Ledger, idx: u32) -> 
 	chunk := l.shading_chunks[idx / SHADINGS_PER_CHUNK]
 	slot  := idx % SHADINGS_PER_CHUNK
 	return Shading_Draw_Desc{
-		shading_id     = chunk.shading_ids[slot],
-		transform      = chunk.matrices[slot],
-		has_background = chunk.has_backgrounds[slot],
-		background     = chunk.backgrounds[slot],
+		shading_id           = chunk.shading_ids[slot],
+		shading_ptr          = chunk.shading_ptrs[slot],
+		transform            = chunk.matrices[slot],
+		has_background       = chunk.has_backgrounds[slot],
+		background           = chunk.backgrounds[slot],
+		path_id              = chunk.path_ids[slot],
+		rule                 = chunk.rules[slot],
+		has_shape            = chunk.has_shapes[slot],
+		has_pattern_base_ctm = chunk.has_pattern_base_ctms[slot],
+		pattern_base_ctm     = chunk.pattern_base_ctms[slot],
 	}, true
 }
 
@@ -931,11 +1166,12 @@ ledger_add_primitive :: proc(
 	style_id: u32 = STYLE_NONE,
 	semantic_id: u32 = SEMANTIC_NONE,
 	flags: Primitive_Flags = {},
+	ctm_id: u32 = CTM_IDENTITY,
 ) -> (prim_id: u32, emitted: bool, err: IR_Error) {
 	if l == nil {
 		return 0, false, .Invalid_Argument
 	}
-	if clip_id >= l.clip_count || style_id >= l.style_count || semantic_id >= l.semantic_count {
+	if clip_id >= l.clip_count || style_id >= l.style_count || semantic_id >= l.semantic_count || ctm_id >= l.ctm_count {
 		return 0, false, .Invalid_Argument
 	}
 
@@ -953,20 +1189,24 @@ ledger_add_primitive :: proc(
 		}
 	} else {
 		if common.rect_is_empty(eff_bbox) || !common.rect_is_finite(eff_bbox) {
-			l.culled_count += 1
-			return 0, false, .None
-		}
-		eff_bbox = common.rect_intersect(eff_bbox, l.bounds)
-		if common.rect_is_empty(eff_bbox) {
-			l.culled_count += 1
-			return 0, false, .None
+			eff_bbox = l.bounds
+		} else {
+			eff_bbox = common.rect_intersect(eff_bbox, l.bounds)
+			if common.rect_is_empty(eff_bbox) {
+				l.culled_count += 1
+				return 0, false, .None
+			}
 		}
 	}
 
-	tx0, tx1, ty0, ty1, range_ok := ledger_tile_range_for_rect(l, eff_bbox)
-	if !range_ok {
-		l.culled_count += 1
-		return 0, false, .None
+	tx0, tx1, ty0, ty1: u32
+	if l.bucket_on_emit {
+		range_ok: bool
+		tx0, tx1, ty0, ty1, range_ok = ledger_tile_range_for_rect(l, eff_bbox)
+		if !range_ok {
+			l.culled_count += 1
+			return 0, false, .None
+		}
 	}
 
 	id := l.prim_count
@@ -980,20 +1220,73 @@ ledger_add_primitive :: proc(
 	chunk.bboxes[slot]       = eff_bbox
 	chunk.clip_ids[slot]     = clip_id
 	chunk.style_ids[slot]    = style_id
+	chunk.ctm_ids[slot]      = ctm_id
 	chunk.payload_ids[slot]  = payload_id
 	chunk.semantic_ids[slot] = semantic_id
 	chunk.z_orders[slot]     = id
 
-	for ty := ty0; ty <= ty1; ty += 1 {
-		row_base := uint(ty) * uint(l.cols)
-		for tx := tx0; tx <= tx1; tx += 1 {
-			bucket := &l.buckets[row_base + uint(tx)]
-			_bucket_append(bucket, id, l.alloc) or_return
+	if l.bucket_on_emit {
+		for ty := ty0; ty <= ty1; ty += 1 {
+			row_base := uint(ty) * uint(l.cols)
+			for tx := tx0; tx <= tx1; tx += 1 {
+				bucket := &l.buckets[row_base + uint(tx)]
+				_bucket_append(bucket, id, l.alloc) or_return
+			}
 		}
 	}
 
 	l.prim_count = next_id
 	return id, true, .None
+}
+
+@(require_results)
+ledger_emit_clip_path :: proc(
+	l: ^Display_Ledger,
+	clip_id: u32,
+	bbox: common.Rect,
+	ctm_id: u32 = CTM_IDENTITY,
+) -> (prim_id: u32, emitted: bool, err: IR_Error) {
+	return ledger_add_primitive(l, .Clip_Path, bbox, clip_id, CLIP_NONE, STYLE_NONE, SEMANTIC_NONE, {.Force_Emit}, ctm_id)
+}
+
+@(require_results)
+ledger_emit_save_state :: proc(l: ^Display_Ledger) -> (prim_id: u32, emitted: bool, err: IR_Error) {
+	if l == nil {
+		return 0, false, .Invalid_Argument
+	}
+	return ledger_add_primitive(l, .Save_State, l.bounds, 0, CLIP_NONE, STYLE_NONE, SEMANTIC_NONE, {.Force_Emit})
+}
+
+@(require_results)
+ledger_emit_restore_state :: proc(l: ^Display_Ledger) -> (prim_id: u32, emitted: bool, err: IR_Error) {
+	if l == nil {
+		return 0, false, .Invalid_Argument
+	}
+	return ledger_add_primitive(l, .Restore_State, l.bounds, 0, CLIP_NONE, STYLE_NONE, SEMANTIC_NONE, {.Force_Emit})
+}
+
+@(require_results)
+ledger_emit_smask_begin :: proc(l: ^Display_Ledger, smask_id: u32) -> (prim_id: u32, emitted: bool, err: IR_Error) {
+	if l == nil {
+		return 0, false, .Invalid_Argument
+	}
+	return ledger_add_primitive(l, .Begin_SMask, l.bounds, smask_id, CLIP_NONE, STYLE_NONE, SEMANTIC_NONE, {.Force_Emit})
+}
+
+@(require_results)
+ledger_emit_smask_end :: proc(l: ^Display_Ledger) -> (prim_id: u32, emitted: bool, err: IR_Error) {
+	if l == nil {
+		return 0, false, .Invalid_Argument
+	}
+	return ledger_add_primitive(l, .End_SMask, l.bounds, 0, CLIP_NONE, STYLE_NONE, SEMANTIC_NONE, {.Force_Emit})
+}
+
+@(require_results)
+ledger_emit_smask_clear :: proc(l: ^Display_Ledger) -> (prim_id: u32, emitted: bool, err: IR_Error) {
+	if l == nil {
+		return 0, false, .Invalid_Argument
+	}
+	return ledger_add_primitive(l, .Clear_SMask, l.bounds, 0, CLIP_NONE, STYLE_NONE, SEMANTIC_NONE, {.Force_Emit})
 }
 
 // Emits a matched Begin_Group / End_Group pair using the exact same effective bounding box
@@ -1009,7 +1302,7 @@ ledger_emit_group_begin :: proc(
 	if !ok {
 		return 0, false, .Invalid_Argument
 	}
-	return ledger_add_primitive(l, .Begin_Group, desc.bbox, group_id, clip_id, style_id)
+	return ledger_add_primitive(l, .Begin_Group, desc.bbox, group_id, clip_id, style_id, SEMANTIC_NONE, {.Force_Emit})
 }
 
 @(require_results)
@@ -1023,7 +1316,7 @@ ledger_emit_group_end :: proc(
 	if !ok {
 		return 0, false, .Invalid_Argument
 	}
-	return ledger_add_primitive(l, .End_Group, desc.bbox, group_id, clip_id, style_id)
+	return ledger_add_primitive(l, .End_Group, desc.bbox, group_id, clip_id, style_id, SEMANTIC_NONE, {.Force_Emit})
 }
 
 @(require_results)
@@ -1040,10 +1333,87 @@ ledger_get_primitive :: proc "contextless" (l: ^Display_Ledger, prim_id: u32) ->
 		bbox        = chunk.bboxes[slot],
 		clip_id     = chunk.clip_ids[slot],
 		style_id    = chunk.style_ids[slot],
+		ctm_id      = chunk.ctm_ids[slot],
 		payload_id  = chunk.payload_ids[slot],
 		semantic_id = chunk.semantic_ids[slot],
 		z_order     = chunk.z_orders[slot],
 	}, true
+}
+
+// Zero-overhead chunked primitive accessors & linear painter's-order cursor.
+ledger_prim_chunk_count :: proc "contextless" (l: ^Display_Ledger) -> int {
+	if l == nil {
+		return 0
+	}
+	return len(l.prim_chunks)
+}
+
+@(require_results)
+ledger_prim_chunk_at :: proc "contextless" (l: ^Display_Ledger, chunk_idx: int) -> (chunk: ^Primitive_Chunk, valid_count: int) {
+	if l == nil || chunk_idx < 0 || chunk_idx >= len(l.prim_chunks) {
+		return nil, 0
+	}
+	start := u32(chunk_idx) * PRIMS_PER_CHUNK
+	if start >= l.prim_count {
+		return nil, 0
+	}
+	rem := int(l.prim_count - start)
+	return l.prim_chunks[chunk_idx], min(rem, int(PRIMS_PER_CHUNK))
+}
+
+Ledger_Prim_Cursor :: struct {
+	ledger:    ^Display_Ledger,
+	chunk_idx: int,
+	slot:      int,
+	valid_len: int,
+	cur_id:    u32,
+}
+
+@(require_results)
+ledger_iter_prims :: proc "contextless" (l: ^Display_Ledger) -> Ledger_Prim_Cursor {
+	if l == nil || l.prim_count == 0 {
+		return {}
+	}
+	_, vlen := ledger_prim_chunk_at(l, 0)
+	return Ledger_Prim_Cursor{
+		ledger    = l,
+		chunk_idx = 0,
+		slot      = 0,
+		valid_len = vlen,
+		cur_id    = 0,
+	}
+}
+
+@(require_results)
+ledger_prim_cursor_next :: proc "contextless" (c: ^Ledger_Prim_Cursor) -> (view: Primitive_View, ok: bool) {
+	if c == nil || c.ledger == nil {
+		return {}, false
+	}
+	for c.chunk_idx < len(c.ledger.prim_chunks) {
+		if c.slot < c.valid_len {
+			chunk := c.ledger.prim_chunks[c.chunk_idx]
+			s := c.slot
+			view = Primitive_View{
+				id          = c.cur_id,
+				kind        = chunk.kinds[s],
+				flags       = chunk.flags[s],
+				bbox        = chunk.bboxes[s],
+				clip_id     = chunk.clip_ids[s],
+				style_id    = chunk.style_ids[s],
+				ctm_id      = chunk.ctm_ids[s],
+				payload_id  = chunk.payload_ids[s],
+				semantic_id = chunk.semantic_ids[s],
+				z_order     = chunk.z_orders[s],
+			}
+			c.slot += 1
+			c.cur_id += 1
+			return view, true
+		}
+		c.chunk_idx += 1
+		c.slot = 0
+		_, c.valid_len = ledger_prim_chunk_at(c.ledger, c.chunk_idx)
+	}
+	return {}, false
 }
 
 // Computes the inclusive tile range [tx0..=tx1], [ty0..=ty1] overlapping `r`.

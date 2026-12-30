@@ -225,3 +225,70 @@ test_ledger_hostile_inputs_and_budget_exhaustion :: proc(t: ^testing.T) {
 		testing.expect(t, page >= 0 && hit_oom)
 	}
 }
+
+@(test)
+test_ledger_unified_soa_tables_and_cursor :: proc(t: ^testing.T) {
+	arena: common.Page_IR_Arena
+	testing.expect(t, common.page_ir_arena_init(&arena, 2 * 1024 * 1024) == nil)
+	defer common.page_ir_arena_destroy(&arena)
+
+	l: ir.Display_Ledger
+	bounds := common.Rect{0, 0, 256, 256}
+	testing.expect(t, ir.ledger_init(&l, &arena, bounds, tile_height = 64, skip_tile_bucketing = true) == .None)
+	testing.expect(t, !l.bucket_on_emit)
+
+	ctm_id, cerr := ir.ledger_add_ctm(&l, common.mat_scale(2.0, 2.0))
+	testing.expect(t, cerr == .None && ctm_id == 1)
+	ctm, ok_ctm := ir.ledger_get_ctm(&l, ctm_id)
+	testing.expect(t, ok_ctm && ctm.a == 2.0 && ctm.d == 2.0)
+
+	sm_id, smerr := ir.ledger_add_smask(&l, ir.SMask_Desc{
+		kind   = .Luminosity,
+		has_bc = true,
+		bc     = {0.1, 0.2, 0.3},
+	})
+	testing.expect(t, smerr == .None && sm_id == 1)
+	sm, ok_sm := ir.ledger_get_smask(&l, sm_id)
+	testing.expect(t, ok_sm && sm.kind == .Luminosity && sm.has_bc && sm.bc[2] == 0.3)
+
+	pat_id, perr := ir.ledger_add_pattern_draw(&l, ir.Pattern_Draw_Desc{
+		has_base_ctm = true,
+		base_ctm     = ctm,
+	})
+	testing.expect(t, perr == .None)
+	pat, ok_pat := ir.ledger_get_pattern_draw(&l, pat_id)
+	testing.expect(t, ok_pat && pat.has_base_ctm && pat.base_ctm.a == 2.0)
+
+	pid, path_err := ir.ledger_add_path(&l, []ir.Path_Verb{.Move_To, .Close}, []common.Vec2{{0, 0}}, common.Rect{0, 0, 10, 10})
+	testing.expect(t, path_err == .None)
+	clip_id, _ := ir.ledger_push_clip(&l, ir.CLIP_NONE, pid, .Even_Odd, common.Rect{0, 0, 100, 100}, ctm_id, flatness = 0.5)
+	cnode, ok_cn := ir.ledger_get_clip(&l, clip_id)
+	testing.expect(t, ok_cn && cnode.ctm_id == ctm_id && cnode.flatness == 0.5)
+
+	_, _, e0 := ir.ledger_emit_save_state(&l)
+	_, _, e1 := ir.ledger_emit_clip_path(&l, clip_id, common.Rect{0, 0, 100, 100}, ctm_id)
+	_, _, e2 := ir.ledger_emit_smask_begin(&l, sm_id)
+	_, _, e3 := ir.ledger_add_primitive(&l, .Fill_Pattern, common.Rect{0, 0, 10, 10}, pat_id, clip_id, ir.STYLE_NONE, ir.SEMANTIC_NONE, {.Alpha_Is_Shape}, ctm_id)
+	_, _, e4 := ir.ledger_emit_smask_end(&l)
+	_, _, e5 := ir.ledger_emit_smask_clear(&l)
+	_, _, e6 := ir.ledger_emit_restore_state(&l)
+	testing.expect(t, e0 == .None && e1 == .None && e2 == .None && e3 == .None && e4 == .None && e5 == .None && e6 == .None)
+	testing.expect(t, ir.ledger_prim_chunk_count(&l) == 1)
+
+	expected_kinds := [7]ir.Primitive_Kind{
+		.Save_State, .Clip_Path, .Begin_SMask, .Fill_Pattern, .End_SMask, .Clear_SMask, .Restore_State,
+	}
+	cur := ir.ledger_iter_prims(&l)
+	seen := 0
+	for {
+		v, ok := ir.ledger_prim_cursor_next(&cur)
+		if !ok {
+			break
+		}
+		testing.expect(t, seen < len(expected_kinds))
+		testing.expect_value(t, v.kind, expected_kinds[seen])
+		seen += 1
+	}
+	testing.expect_value(t, seen, 7)
+}
+

@@ -29,6 +29,11 @@ MAX_CACHED_FORM_TOKENS     :: 131_072
 MAX_TOTAL_CACHED_FORM_TOKS :: 2_000_000
 DECIMATE_PATH_THRESHOLD    :: 100_000
 MAX_PATH_VERBS             :: 250_000
+MAX_ENGINE_ARENA_BYTES     :: 256 * 1024 * 1024
+SUBPIXEL_FORM_THRESHOLD    :: 0.5
+SMALL_FORM_CACHE_MAX_DIM   :: 64.0
+SUBPIXEL_FORM_SAMPLE_RES   :: 32
+MAX_FORM_RASTER_BYTES      :: 32 * 1024 * 1024
 
 Engine_Error :: enum u8 {
 	None = 0,
@@ -60,6 +65,23 @@ Image_Cache_Key :: struct {
 Cached_Image_Entry :: struct {
 	samp:    ^Image_Sampler_Ctx,
 	is_mask: bool,
+}
+
+Subpixel_Form_Key :: struct {
+	ref_key:   u64,
+	color_key: u64,
+}
+
+Converged_Form_Color :: struct {
+	rgba:      gfx.RGBA_F64,
+	non_empty: bool,
+}
+
+Form_Raster_Key :: struct {
+	ref_key:   u64,
+	tex_w:     int,
+	tex_h:     int,
+	color_key: u64,
 }
 
 Cached_ExtGState :: struct {
@@ -151,6 +173,10 @@ Engine_Context :: struct {
 	cmds:               [dynamic]raster.Render_Cmd,
 	ledger:             ^ir.Display_Ledger,
 	ir_clip_stack:      [dynamic]u32,
+	unit_rect_path:     raster.Path,
+	last_ir_ctm_valid:  bool,
+	last_ir_ctm:        gfx.Matrix_2D,
+	last_ir_ctm_id:     u32,
 
 	// Font caches & fallback registry
 	font_cache:         ^font.Resolved_Font_Cache,
@@ -188,6 +214,12 @@ Engine_Context :: struct {
 	form_token_cache:          map[u64][]Content_Token,
 	total_cached_form_tokens:  int,
 	empty_forms:               map[u64]bool,
+	form_call_counts:          map[u64]int,
+	form_subpixel_cache:       map[Subpixel_Form_Key]Converged_Form_Color,
+	form_raster_cache:         map[Form_Raster_Key]^Image_Sampler_Ctx,
+	total_form_raster_bytes:   int,
+	converging_forms:          [dynamic]pdf.Obj_Ref,
+	tr_fn_cache:               map[u64]^Pdf_Function,
 	image_cache:               map[Image_Cache_Key]Cached_Image_Entry,
 	total_xobject_invocations: int,
 	executed_form_calls:       int,
@@ -282,6 +314,7 @@ engine_context_init :: proc(
 	eng.cmds = make([dynamic]raster.Render_Cmd, 0, 256, allocator)
 	eng.ir_clip_stack = make([dynamic]u32, 0, 32, allocator)
 	append(&eng.ir_clip_stack, ir.CLIP_NONE)
+	eng.unit_rect_path = make_arena_rect_path(eng.arena_alloc, 0.0, 0.0, 1.0, 1.0)
 
 	eng.ocg_map = make(map[u32]bool, 64, allocator)
 	eng.oc_vis_cache = make(map[u64]bool, 64, allocator)
@@ -297,6 +330,11 @@ engine_context_init :: proc(
 	eng.form_stream_cache = make(map[u64][]u8, 32, allocator)
 	eng.form_token_cache = make(map[u64][]Content_Token, 32, allocator)
 	eng.empty_forms = make(map[u64]bool, 32, allocator)
+	eng.form_call_counts = make(map[u64]int, 32, allocator)
+	eng.form_subpixel_cache = make(map[Subpixel_Form_Key]Converged_Form_Color, 32, allocator)
+	eng.form_raster_cache = make(map[Form_Raster_Key]^Image_Sampler_Ctx, 32, allocator)
+	eng.converging_forms = make([dynamic]pdf.Obj_Ref, 0, 8, allocator)
+	eng.tr_fn_cache = make(map[u64]^Pdf_Function, 16, allocator)
 	eng.image_cache = make(map[Image_Cache_Key]Cached_Image_Entry, 32, allocator)
 	eng.next_smask_id = 1
 
@@ -361,6 +399,11 @@ engine_context_destroy :: proc(eng: ^Engine_Context) {
 	delete(eng.form_stream_cache)
 	delete(eng.form_token_cache)
 	delete(eng.empty_forms)
+	delete(eng.form_call_counts)
+	delete(eng.form_subpixel_cache)
+	delete(eng.form_raster_cache)
+	delete(eng.converging_forms)
+	delete(eng.tr_fn_cache)
 	delete(eng.image_cache)
 	delete(eng.ve_memo)
 	delete(eng.oc_vis_cache)
@@ -1780,6 +1823,324 @@ apply_extgstate :: proc(eng: ^Engine_Context, gs_name: string) {
 }
 
 @(private)
+engine_arena_within_budget :: #force_inline proc "contextless" (eng: ^Engine_Context) -> bool {
+	return eng != nil && eng.arena.total_used < MAX_ENGINE_ARENA_BYTES
+}
+
+@(private)
+make_arena_rect_path :: proc(alloc: mem.Allocator, x, y, w, h: f64) -> raster.Path {
+	verbs := make([]raster.Path_Verb, 5, alloc)
+	pts := make([]gfx.Vec2, 4, alloc)
+	verbs[0] = .Move_To
+	verbs[1] = .Line_To
+	verbs[2] = .Line_To
+	verbs[3] = .Line_To
+	verbs[4] = .Close
+	pts[0] = {x, y}
+	pts[1] = {x + w, y}
+	pts[2] = {x + w, y + h}
+	pts[3] = {x, y + h}
+	return raster.Path{verbs = verbs, points = pts}
+}
+
+@(private)
+ref_in_obj_list :: proc "contextless" (list: []pdf.Obj_Ref, ref: pdf.Obj_Ref) -> bool {
+	if ref.num == 0 {
+		return false
+	}
+	for a in list {
+		if a.num == ref.num && a.gen == ref.gen {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+pack_outer_gstate_color_key :: proc(gs: ^gfx.Graphics_State) -> u64 {
+	f := gfx.gstate_resolve_fill_rgba(gs)
+	s := gfx.gstate_resolve_stroke_rgba(gs)
+	q :: #force_inline proc "contextless" (v: f64) -> u64 {
+		return u64(clamp(int(math.round(v * 255.0)), 0, 255))
+	}
+	ais := u64(1) if gs.alpha_is_shape else u64(0)
+	return q(f.r) | (q(f.g) << 8) | (q(f.b) << 16) | (q(s.r) << 24) | (q(s.g) << 32) | (q(s.b) << 40) | (ais << 48)
+}
+
+@(private)
+ir_is_unified :: #force_inline proc "contextless" (eng: ^Engine_Context) -> bool {
+	return eng != nil && eng.ledger != nil && !eng.ledger.bucket_on_emit
+}
+
+@(private)
+gfx_to_ir_blend_mode :: proc "contextless" (bm: gfx.Blend_Mode) -> ir.Blend_Mode {
+	switch bm {
+	case .Normal, .Compatible: return .Normal
+	case .Multiply:            return .Multiply
+	case .Screen:              return .Screen
+	case .Overlay:             return .Overlay
+	case .Darken:              return .Darken
+	case .Lighten:             return .Lighten
+	case .Color_Dodge:         return .Color_Dodge
+	case .Color_Burn:          return .Color_Burn
+	case .Hard_Light:          return .Hard_Light
+	case .Soft_Light:          return .Soft_Light
+	case .Difference:          return .Difference
+	case .Exclusion:           return .Exclusion
+	case .Hue:                 return .Hue
+	case .Saturation:          return .Saturation
+	case .Color:               return .Color
+	case .Luminosity:          return .Luminosity
+	}
+	return .Normal
+}
+
+@(private)
+ir_to_common_mat :: #force_inline proc "contextless" (m: gfx.Matrix_2D) -> common.Matrix {
+	return common.Matrix{m.a, m.b, m.c, m.d, m.e, m.f}
+}
+
+@(private)
+ir_emit_ctm :: proc(eng: ^Engine_Context, m: gfx.Matrix_2D) -> u32 {
+	if eng.ledger == nil {
+		return ir.CTM_IDENTITY
+	}
+	if m == gfx.MATRIX_IDENTITY {
+		return ir.CTM_IDENTITY
+	}
+	if eng.last_ir_ctm_valid && eng.last_ir_ctm == m {
+		return eng.last_ir_ctm_id
+	}
+	id, err := ir.ledger_add_ctm(eng.ledger, ir_to_common_mat(m))
+	if err != .None {
+		return ir.CTM_IDENTITY
+	}
+	eng.last_ir_ctm_valid = true
+	eng.last_ir_ctm = m
+	eng.last_ir_ctm_id = id
+	return id
+}
+
+@(private)
+ir_add_path :: proc(eng: ^Engine_Context, p: raster.Path) -> (path_id: u32, path_rect: common.Rect, ok: bool) {
+	if eng.ledger == nil || len(p.verbs) == 0 {
+		return 0, {}, false
+	}
+	ir_verbs := make([]ir.Path_Verb, len(p.verbs), context.temp_allocator)
+	ir_pts := make([]common.Vec2, len(p.points), context.temp_allocator)
+	defer delete(ir_verbs, context.temp_allocator)
+	defer delete(ir_pts, context.temp_allocator)
+	for v, i in p.verbs {
+		ir_verbs[i] = ir.Path_Verb(v)
+	}
+	for pt, i in p.points {
+		ir_pts[i] = common.Vec2{pt.x, pt.y}
+	}
+	pbbox := raster.path_compute_bbox(p)
+	path_rect = common.Rect{pbbox.x0, pbbox.y0, pbbox.x1, pbbox.y1}
+	pid, perr := ir.ledger_add_path(eng.ledger, ir_verbs, ir_pts, path_rect)
+	if perr != .None {
+		return 0, {}, false
+	}
+	return pid, path_rect, true
+}
+
+@(private)
+emit_ir_state_cmd :: proc(eng: ^Engine_Context, is_save: bool) {
+	if !ir_is_unified(eng) {
+		return
+	}
+	if is_save {
+		_, _, _ = ir.ledger_emit_save_state(eng.ledger)
+	} else {
+		_, _, _ = ir.ledger_emit_restore_state(eng.ledger)
+	}
+}
+
+@(private)
+emit_ir_clip_cmd :: proc(eng: ^Engine_Context, p: raster.Path, rule: ir.Fill_Rule, flatness: f64, ctm: gfx.Matrix_2D) {
+	if !ir_is_unified(eng) || len(p.verbs) == 0 {
+		return
+	}
+	path_id, path_rect, ok_p := ir_add_path(eng, p)
+	if !ok_p {
+		return
+	}
+	ctm_id := ir_emit_ctm(eng, ctm)
+	dev_bb := common.rect_transform(ir_to_common_mat(ctm), path_rect)
+	cur_clip := eng.ir_clip_stack[len(eng.ir_clip_stack) - 1]
+	if next_clip, cerr := ir.ledger_push_clip(eng.ledger, cur_clip, path_id, rule, path_rect, ctm_id, flatness); cerr == .None {
+		eng.ir_clip_stack[len(eng.ir_clip_stack) - 1] = next_clip
+		_, _, _ = ir.ledger_emit_clip_path(eng.ledger, next_clip, dev_bb, ctm_id)
+	}
+}
+
+@(private)
+emit_ir_group_begin :: proc(eng: ^Engine_Context, isolated, knockout: bool, alpha: f64, bm: gfx.Blend_Mode, bbox: common.Rect) {
+	if !ir_is_unified(eng) {
+		return
+	}
+	if gid, gerr := ir.ledger_add_group(eng.ledger, ir.Group_Desc{
+		isolated   = isolated,
+		knockout   = knockout,
+		alpha      = f32(alpha),
+		blend_mode = gfx_to_ir_blend_mode(bm),
+		bbox       = bbox,
+	}); gerr == .None {
+		_, _, _ = ir.ledger_emit_group_begin(eng.ledger, gid, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1])
+	}
+}
+
+@(private)
+emit_ir_group_end :: proc(eng: ^Engine_Context) {
+	if !ir_is_unified(eng) {
+		return
+	}
+	_, _, _ = ir.ledger_emit_group_end(eng.ledger, 0, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1])
+}
+
+@(private)
+emit_ir_smask_cmd :: proc(eng: ^Engine_Context, kind: ir.Primitive_Kind, sm: gfx.Soft_Mask = {}) {
+	if !ir_is_unified(eng) {
+		return
+	}
+	#partial switch kind {
+	case .Clear_SMask:
+		_, _, _ = ir.ledger_emit_smask_clear(eng.ledger)
+	case .End_SMask:
+		_, _, _ = ir.ledger_emit_smask_end(eng.ledger)
+	case .Begin_SMask:
+		if sm_id, serr := ir.ledger_add_smask(eng.ledger, ir.SMask_Desc{
+			kind         = .Alpha if sm.kind == .Alpha else .Luminosity,
+			has_bc       = sm.has_bc,
+			bc           = sm.bc,
+			tr_proc      = rawptr(sm.tr_proc),
+			tr_user_data = sm.tr_user_data,
+		}); serr == .None {
+			_, _, _ = ir.ledger_emit_smask_begin(eng.ledger, sm_id)
+		}
+	}
+}
+
+@(private)
+emit_ir_shading_draw :: proc(
+	eng: ^Engine_Context,
+	sh_desc: ^raster.Shading_Desc,
+	ctm: gfx.Matrix_2D,
+	alpha: f64,
+	bm: gfx.Blend_Mode,
+	alpha_is_shape: bool,
+	p: raster.Path = {},
+	rule: ir.Fill_Rule = .Non_Zero,
+	has_shape: bool = false,
+	has_pattern_base_ctm: bool = false,
+	pattern_base_ctm: gfx.Matrix_2D = gfx.MATRIX_IDENTITY,
+	flatness: f64 = 1.0,
+) {
+	if eng.ledger == nil || sh_desc == nil {
+		return
+	}
+	path_id := u32(0)
+	dev_bb := eng.ledger.bounds
+	if has_shape && len(p.verbs) > 0 {
+		pid, prect, ok_p := ir_add_path(eng, p)
+		if !ok_p {
+			return
+		}
+		path_id = pid
+		dev_bb = common.rect_transform(ir_to_common_mat(ctm), prect)
+	} else {
+		gs_cur := gfx.gstate_current(&eng.gstate_stack)
+		dev_bb = common.Rect{gs_cur.clip_bbox.x0, gs_cur.clip_bbox.y0, gs_cur.clip_bbox.x1, gs_cur.clip_bbox.y1}
+	}
+	style_id, serr := ir.ledger_add_style(eng.ledger, ir.Style_Input{
+		fill_color     = {0, 0, 0, f32(alpha)},
+		blend_mode     = gfx_to_ir_blend_mode(bm),
+		flatness       = flatness,
+		alpha_is_shape = alpha_is_shape,
+		fill_rule      = rule,
+	})
+	if serr != .None {
+		return
+	}
+	bg_col := gfx.RGBA_F64{}
+	if sh_desc.has_background && sh_desc.color_space != nil {
+		bg_col = gfx.color_to_srgb_rgba(sh_desc.color_space, sh_desc.background, alpha)
+	}
+	sh_id, sh_err := ir.ledger_add_shading_draw(eng.ledger, ir.Shading_Draw_Desc{
+		shading_ptr          = rawptr(sh_desc),
+		transform            = ir_to_common_mat(ctm),
+		has_background       = sh_desc.has_background,
+		background           = {f32(bg_col.r), f32(bg_col.g), f32(bg_col.b), f32(bg_col.a)},
+		path_id              = path_id,
+		rule                 = rule,
+		has_shape            = has_shape,
+		has_pattern_base_ctm = has_pattern_base_ctm,
+		pattern_base_ctm     = ir_to_common_mat(pattern_base_ctm),
+	})
+	if sh_err != .None {
+		return
+	}
+	ctm_id := ir_emit_ctm(eng, ctm)
+	flags: ir.Primitive_Flags
+	if rule == .Non_Zero { flags += {.Non_Zero_Fill} }
+	if alpha_is_shape { flags += {.Alpha_Is_Shape} }
+	if has_shape { flags += {.Has_Shading_Shape} }
+	if has_pattern_base_ctm { flags += {.Has_Pattern_Base_CTM} }
+	_, _, _ = ir.ledger_add_primitive(eng.ledger, .Shading, dev_bb, sh_id, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1], style_id, ir.SEMANTIC_NONE, flags, ctm_id)
+}
+
+@(private)
+emit_ir_pattern_draw :: proc(
+	eng: ^Engine_Context,
+	p: raster.Path,
+	rule: ir.Fill_Rule,
+	ctm: gfx.Matrix_2D,
+	flatness: f64,
+	color: gfx.RGBA_F64,
+	bm: gfx.Blend_Mode,
+	alpha_is_shape: bool,
+	pat: ^raster.Tiling_Pattern_Desc,
+	has_base_ctm: bool,
+	base_ctm: gfx.Matrix_2D,
+) {
+	if eng.ledger == nil || pat == nil || len(p.verbs) == 0 {
+		return
+	}
+	path_id, path_rect, ok_p := ir_add_path(eng, p)
+	if !ok_p {
+		return
+	}
+	style_id, serr := ir.ledger_add_style(eng.ledger, ir.Style_Input{
+		fill_color     = {f32(color.r), f32(color.g), f32(color.b), f32(color.a)},
+		blend_mode     = gfx_to_ir_blend_mode(bm),
+		flatness       = flatness,
+		alpha_is_shape = alpha_is_shape,
+		fill_rule      = rule,
+	})
+	if serr != .None {
+		return
+	}
+	pat_id, perr := ir.ledger_add_pattern_draw(eng.ledger, ir.Pattern_Draw_Desc{
+		pattern_ptr  = rawptr(pat),
+		path_id      = path_id,
+		rule         = rule,
+		has_base_ctm = has_base_ctm,
+		base_ctm     = ir_to_common_mat(base_ctm),
+	})
+	if perr != .None {
+		return
+	}
+	ctm_id := ir_emit_ctm(eng, ctm)
+	dev_bb := common.rect_transform(ir_to_common_mat(ctm), path_rect)
+	flags: ir.Primitive_Flags
+	if rule == .Non_Zero { flags += {.Non_Zero_Fill} }
+	if alpha_is_shape { flags += {.Alpha_Is_Shape} }
+	if has_base_ctm { flags += {.Has_Pattern_Base_CTM} }
+	_, _, _ = ir.ledger_add_primitive(eng.ledger, .Fill_Pattern, dev_bb, pat_id, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1], style_id, ir.SEMANTIC_NONE, flags, ctm_id)
+}
+
+@(private)
 ensure_smask_synced :: proc(eng: ^Engine_Context) {
 	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
 	if ef.smask_id == ef.raster_smask_id {
@@ -1787,6 +2148,7 @@ ensure_smask_synced :: proc(eng: ^Engine_Context) {
 	}
 	if !ef.has_smask {
 		append(&eng.cmds, raster.Render_Cmd{kind = .Clear_SMask})
+		emit_ir_smask_cmd(eng, .Clear_SMask)
 		ef.raster_smask_id = 0
 		return
 	}
@@ -1833,13 +2195,29 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 		}
 	}
 	if tr_obj, has_tr := pdf.dict_get(sm_dict, "TR"); has_tr {
-		if fn, ferr := parse_pdf_function(eng.doc, tr_obj, nil, 0, eng.allocator); ferr == .None && fn != nil {
-			append(&eng.owned_funcs, fn)
-			sm.tr_proc, sm.tr_user_data = pdf_function_as_transfer_proc(fn)
+		cached_tr := false
+		if tr_ref, is_tr_ref := tr_obj.(pdf.Obj_Ref); is_tr_ref && tr_ref.num != 0 {
+			tr_key := (u64(tr_ref.num) << 16) | u64(tr_ref.gen)
+			if fn_hit, ok_hit := eng.tr_fn_cache[tr_key]; ok_hit {
+				sm.tr_proc, sm.tr_user_data = pdf_function_as_transfer_proc(fn_hit)
+				cached_tr = true
+			} else if fn, ferr := parse_pdf_function(eng.doc, tr_obj, nil, 0, eng.allocator); ferr == .None && fn != nil {
+				append(&eng.owned_funcs, fn)
+				eng.tr_fn_cache[tr_key] = fn
+				sm.tr_proc, sm.tr_user_data = pdf_function_as_transfer_proc(fn)
+				cached_tr = true
+			}
+		}
+		if !cached_tr {
+			if fn, ferr := parse_pdf_function(eng.doc, tr_obj, nil, 0, eng.allocator); ferr == .None && fn != nil {
+				append(&eng.owned_funcs, fn)
+				sm.tr_proc, sm.tr_user_data = pdf_function_as_transfer_proc(fn)
+			}
 		}
 	}
 
 	append(&eng.cmds, raster.Render_Cmd{kind = .Begin_SMask, smask = sm})
+	emit_ir_smask_cmd(eng, .Begin_SMask, sm)
 	if is_gref {
 		append(&eng.active_xobjects, g_ref)
 	}
@@ -1853,6 +2231,7 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 		pop(&eng.active_xobjects)
 	}
 	append(&eng.cmds, raster.Render_Cmd{kind = .End_SMask})
+	emit_ir_smask_cmd(eng, .End_SMask)
 }
 
 // ---------- Form XObjects & Tiling Patterns ----------
@@ -1904,6 +2283,7 @@ finish_stream_exec_frame :: proc(eng: ^Engine_Context, f: ^Stream_Exec_Frame) {
 		}
 		if f.has_group {
 			append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
+			emit_ir_group_end(eng)
 		}
 		if f.pushed_res {
 			pop_resources(eng)
@@ -1918,6 +2298,192 @@ finish_stream_exec_frame :: proc(eng: ^Engine_Context, f: ^Stream_Exec_Frame) {
 }
 
 @(private)
+render_form_offscreen_rgba :: proc(
+	eng: ^Engine_Context,
+	stm: pdf.Stream_Ref,
+	owner: pdf.Obj_Ref,
+	bbox: gfx.Rect_F64,
+	tex_w, tex_h: int,
+	has_group, isolated, knockout: bool,
+	skip_group_wrap := false,
+) -> (pixels_u8: []u8, saw_non_normal_bm: bool, is_empty: bool, ok: bool) {
+	if tex_w <= 0 || tex_h <= 0 || !engine_arena_within_budget(eng) {
+		return nil, false, false, false
+	}
+	bw := bbox.x1 - bbox.x0
+	bh := bbox.y1 - bbox.y0
+	if bw <= 1e-12 || bh <= 1e-12 {
+		return nil, false, true, true
+	}
+
+	if gfx.gstate_push(&eng.gstate_stack) != .None {
+		return nil, false, false, false
+	}
+	top_ef := eng.eng_frames[len(eng.eng_frames) - 1]
+	top_ef.has_smask = false
+	top_ef.smask_id = 0
+	top_ef.raster_smask_id = 0
+	top_ef.smask_dict = {}
+	append(&eng.eng_frames, top_ef)
+
+	saved_cmds := eng.cmds
+	eng.cmds = make([dynamic]raster.Render_Cmd, 0, 32, context.temp_allocator)
+	saved_ledger := eng.ledger
+	eng.ledger = nil
+	saved_sink := eng.sink
+	eng.sink = nil
+	saved_pb := eng.path_builder
+	raster.path_builder_init(&eng.path_builder, context.temp_allocator)
+	saved_cur_pt := eng.cur_pt
+	saved_sub := eng.subpath_start
+	saved_has_pt := eng.has_cur_pt
+	saved_clip := eng.pending_clip
+	saved_oc_hidden := eng.oc_hidden_depth
+	eng.cur_pt = {}
+	eng.subpath_start = {}
+	eng.has_cur_pt = false
+	eng.pending_clip = .None
+	eng.oc_hidden_depth = 0
+
+	pushed_conv := false
+	if owner.num != 0 {
+		append(&eng.converging_forms, owner)
+		pushed_conv = true
+	}
+	pushed_act := false
+	if owner.num != 0 {
+		append(&eng.active_xobjects, owner)
+		pushed_act = true
+	}
+
+	sx := f64(tex_w) / bw
+	sy := f64(tex_h) / bh
+	off_ctm := gfx.Matrix_2D{sx, 0, 0, -sy, -bbox.x0 * sx, bbox.y1 * sy}
+	gs := gfx.gstate_current(&eng.gstate_stack)
+	gs.ctm = off_ctm
+	gs.clip_bbox = gfx.Rect_F64{0, 0, f64(tex_w), f64(tex_h)}
+	gs.alpha_fill = 1.0
+	gs.alpha_stroke = 1.0
+	gs.blend_mode = .Normal
+	append(&eng.base_ctm_stack, off_ctm)
+
+	pushed_res := false
+	if res_obj, has_res := pdf.dict_get(stm.dict, "Resources"); has_res {
+		if r_res, _, ok_r := resolve_to_arena(eng, res_obj); ok_r {
+			if r_dict, is_d := r_res.(pdf.Dict); is_d {
+				push_resources(eng, r_dict)
+				pushed_res = true
+			}
+		}
+	}
+
+	defer {
+		if pushed_res {
+			pop_resources(eng)
+		}
+		pop(&eng.base_ctm_stack)
+		if pushed_act && len(eng.active_xobjects) > 0 {
+			pop(&eng.active_xobjects)
+		}
+		if pushed_conv && len(eng.converging_forms) > 0 {
+			pop(&eng.converging_forms)
+		}
+		eng.oc_hidden_depth = saved_oc_hidden
+		eng.pending_clip = saved_clip
+		eng.has_cur_pt = saved_has_pt
+		eng.subpath_start = saved_sub
+		eng.cur_pt = saved_cur_pt
+		raster.path_builder_destroy(&eng.path_builder)
+		eng.path_builder = saved_pb
+		eng.sink = saved_sink
+		eng.ledger = saved_ledger
+		delete(eng.cmds)
+		eng.cmds = saved_cmds
+		if len(eng.eng_frames) > 1 {
+			pop(&eng.eng_frames)
+		}
+		_ = gfx.gstate_pop(&eng.gstate_stack)
+	}
+
+	use_grp := has_group && !skip_group_wrap
+	if use_grp {
+		append(&eng.cmds, raster.Render_Cmd{
+			kind        = .Begin_Group,
+			isolated    = isolated,
+			knockout    = knockout,
+			group_alpha = 1.0,
+			blend_mode  = .Normal,
+		})
+	}
+	clip_path := make_arena_rect_path(eng.arena_alloc, bbox.x0, bbox.y0, bw, bh)
+	append(&eng.cmds, raster.Render_Cmd{
+		kind = .Clip_Path,
+		path = clip_path,
+		rule = .Non_Zero,
+		ctm  = off_ctm,
+	})
+	draw_base := len(eng.cmds)
+
+	form_target := pdf.Object(owner) if owner.num != 0 else pdf.Object(stm)
+	exec_content_stream(eng, form_target)
+
+	if use_grp {
+		append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
+	}
+
+	has_draw := false
+	for i in draw_base..<len(eng.cmds) {
+		c := eng.cmds[i]
+		if c.blend_mode != .Normal {
+			saw_non_normal_bm = true
+		}
+		#partial switch c.kind {
+		case .Begin_Group:
+			if !c.isolated {
+				saw_non_normal_bm = true
+			}
+		case .Fill_Path, .Stroke_Path, .Fill_Shading, .Fill_Pattern:
+			has_draw = true
+		}
+	}
+	if !has_draw {
+		return nil, saw_non_normal_bm, true, true
+	}
+
+	fb: raster.Framebuffer
+	if raster.framebuffer_alloc(&fb, tex_w, tex_h, .Straight_RGBA8, context.temp_allocator) != .None {
+		return nil, saw_non_normal_bm, false, false
+	}
+	defer raster.framebuffer_destroy(&fb, context.temp_allocator)
+
+	cfg := raster.Band_Config{
+		band_height  = tex_h,
+		thread_count = 1,
+		clear_color  = {0, 0, 0, 0},
+	}
+	if _, rerr := raster.render_bands_parallel(&fb, eng.cmds[:], cfg); rerr != .None {
+		return nil, saw_non_normal_bm, false, false
+	}
+
+	out_len := tex_w * tex_h * 4
+	out_px, perr := make([]u8, out_len, context.temp_allocator)
+	if perr != .None {
+		return nil, saw_non_normal_bm, false, false
+	}
+	copy(out_px, fb.pixels[:out_len])
+	return out_px, saw_non_normal_bm, false, true
+}
+
+@(private)
+bucket_form_raster_dim :: #force_inline proc "contextless" (px: f64) -> int {
+	t := int(math.ceil(px * 2.0))
+	if t <= 16 { return 16 }
+	if t <= 32 { return 32 }
+	if t <= 64 { return 64 }
+	return 128
+}
+
+@(private)
 push_form_xobject_frame :: proc(
 	eng: ^Engine_Context,
 	frames: ^[dynamic]^Stream_Exec_Frame,
@@ -1926,15 +2492,13 @@ push_form_xobject_frame :: proc(
 	force_no_group := false,
 	track_active := false,
 ) -> bool {
-	if len(eng.active_xobjects) >= MAX_XOBJECT_DEPTH || len(eng.cmds) >= MAX_RENDER_CMDS {
+	if len(eng.active_xobjects) >= MAX_XOBJECT_DEPTH || len(eng.cmds) >= MAX_RENDER_CMDS || !engine_arena_within_budget(eng) {
 		return false
 	}
 	ref_key := (u64(owner.num) << 16) | u64(owner.gen)
 	if track_active && owner.num != 0 {
-		for a in eng.active_xobjects {
-			if a.num == owner.num && a.gen == owner.gen {
-				return false
-			}
+		if ref_in_obj_list(eng.active_xobjects[:], owner) {
+			return false
 		}
 	}
 	if owner.num != 0 && eng.oc_hidden_depth == 0 {
@@ -1945,16 +2509,222 @@ push_form_xobject_frame :: proc(
 	if eng.executed_form_calls >= MAX_EXECUTED_FORM_CALLS {
 		return false
 	}
-	eng.executed_form_calls += 1
 
-	if !force_no_group {
-		if _, has_grp := pdf.dict_get(stm.dict, "Group"); has_grp {
-			ensure_smask_synced(eng)
+	mat := read_matrix_2d(eng, stm.dict, "Matrix", gfx.MATRIX_IDENTITY)
+	gs_cur := gfx.gstate_current(&eng.gstate_stack)
+	next_ctm := gfx.matrix_multiply(mat, gs_cur.ctm)
+	bbox, has_bb := read_rect_f64(eng, stm.dict, "BBox")
+	dev_bb: gfx.Rect_F64
+	if has_bb {
+		dev_bb = gfx.matrix_transform_rect(next_ctm, bbox)
+		if !gfx.is_finite_f64(dev_bb.x0) || !gfx.is_finite_f64(dev_bb.y0) ||
+		   !gfx.is_finite_f64(dev_bb.x1) || !gfx.is_finite_f64(dev_bb.y1) ||
+		   gfx.rect_is_empty(dev_bb) {
+			return false
 		}
+		if len(eng.active_patterns) == 0 && gfx.rect_is_empty(gfx.rect_intersect(dev_bb, gs_cur.clip_bbox)) {
+			return false
+		}
+	}
+
+	has_group := false
+	isolated := false
+	knockout := false
+	if !force_no_group {
+		if grp_obj, has_grp := pdf.dict_get(stm.dict, "Group"); has_grp {
+			if g_res, _, ok_gr := resolve_to_arena(eng, grp_obj); ok_gr {
+				if g_dict, is_gd := g_res.(pdf.Dict); is_gd {
+					isolated, _ = pdf.dict_get_bool(g_dict, "I")
+					knockout, _ = pdf.dict_get_bool(g_dict, "K")
+					has_group = true
+				}
+			}
+		}
+	}
+
+	if owner.num != 0 {
+		eng.form_call_counts[ref_key] = eng.form_call_counts[ref_key] + 1
+	}
+
+	can_cache_form := has_bb && owner.num != 0 && !force_no_group &&
+		len(eng.active_patterns) == 0 && eng.oc_hidden_depth == 0 &&
+		!ref_in_obj_list(eng.converging_forms[:], owner)
+	if can_cache_form {
+		bw := bbox.x1 - bbox.x0
+		bh := bbox.y1 - bbox.y0
+		if bw <= 1e-12 || bh <= 1e-12 {
+			return false
+		}
+		px_w := math.hypot(next_ctm.a * bw, next_ctm.b * bw)
+		px_h := math.hypot(next_ctm.c * bh, next_ctm.d * bh)
+		max_local_dim := max(px_w, px_h)
+		max_dev_dim := max(dev_bb.x1 - dev_bb.x0, dev_bb.y1 - dev_bb.y0)
+		col_key := pack_outer_gstate_color_key(gs_cur)
+
+		// 1. Subpixel Form Convergence Cache (<= 0.5 px): render once onto 32x32, emit 1 rect (or cull if empty).
+		if max_local_dim <= SUBPIXEL_FORM_THRESHOLD && max_dev_dim <= SUBPIXEL_FORM_THRESHOLD {
+			skey := Subpixel_Form_Key{ref_key = ref_key, color_key = col_key}
+			conv, hit_sub := eng.form_subpixel_cache[skey]
+			if !hit_sub {
+				px_u8, saw_non_norm, is_empty, ok_sub := render_form_offscreen_rgba(
+					eng, stm, owner, bbox, SUBPIXEL_FORM_SAMPLE_RES, SUBPIXEL_FORM_SAMPLE_RES,
+					has_group, isolated, knockout,
+				)
+				if ok_sub {
+					defer if px_u8 != nil { delete(px_u8, context.temp_allocator) }
+					if is_empty {
+						conv = Converged_Form_Color{non_empty = false}
+						eng.form_subpixel_cache[skey] = conv
+						hit_sub = true
+					} else if !saw_non_norm || (has_group && isolated) {
+						n_px := SUBPIXEL_FORM_SAMPLE_RES * SUBPIXEL_FORM_SAMPLE_RES
+						sum_pr, sum_pg, sum_pb, sum_pa := 0.0, 0.0, 0.0, 0.0
+						for pi in 0..<n_px {
+							off := pi * 4
+							a := f64(px_u8[off + 3]) / 255.0
+							sum_pa += a
+							sum_pr += (f64(px_u8[off + 0]) / 255.0) * a
+							sum_pg += (f64(px_u8[off + 1]) / 255.0) * a
+							sum_pb += (f64(px_u8[off + 2]) / 255.0) * a
+						}
+						mean_a := sum_pa / f64(n_px)
+						if mean_a > 1e-6 {
+							conv = Converged_Form_Color{
+								rgba = gfx.RGBA_F64{
+									gfx.clamp01(sum_pr / sum_pa),
+									gfx.clamp01(sum_pg / sum_pa),
+									gfx.clamp01(sum_pb / sum_pa),
+									gfx.clamp01(mean_a),
+								},
+								non_empty = true,
+							}
+						} else {
+							conv = Converged_Form_Color{non_empty = false}
+						}
+						eng.form_subpixel_cache[skey] = conv
+						hit_sub = true
+					}
+				}
+			}
+			if hit_sub {
+				gs_cur = gfx.gstate_current(&eng.gstate_stack)
+				if !conv.non_empty || gs_cur.alpha_fill <= 0.0 {
+					return false
+				}
+				ensure_smask_synced(eng)
+				gs_cur = gfx.gstate_current(&eng.gstate_stack)
+				emit_c := conv.rgba
+				emit_c.a = gfx.clamp01(emit_c.a * gs_cur.alpha_fill)
+				rpath := make_arena_rect_path(eng.arena_alloc, bbox.x0, bbox.y0, bw, bh)
+				append(&eng.cmds, raster.Render_Cmd{
+					kind           = .Fill_Path,
+					path           = rpath,
+					rule           = .Non_Zero,
+					ctm            = next_ctm,
+					flatness       = gs_cur.flatness,
+					color          = emit_c,
+					blend_mode     = gs_cur.blend_mode,
+					alpha_is_shape = gs_cur.alpha_is_shape,
+				})
+				emit_ir_path_draw(eng, rpath, .Path_Fill, .Non_Zero, gs_cur, next_ctm, &emit_c)
+				return false
+			}
+		}
+
+		// 2. Small / Self-Similar Form Raster Cache (collapses deep/repeated Form subtrees like 5-ary fractal).
+		calls := eng.form_call_counts[ref_key]
+		depth := len(eng.active_xobjects)
+		should_cache_raster := (max_local_dim <= SMALL_FORM_CACHE_MAX_DIM && (calls >= 2 || depth >= 3)) ||
+			(max_local_dim <= 128.0 && calls >= 4 && depth >= 2)
+		if should_cache_raster {
+			tex_w := bucket_form_raster_dim(px_w)
+			tex_h := bucket_form_raster_dim(px_h)
+			rkey := Form_Raster_Key{ref_key = ref_key, tex_w = tex_w, tex_h = tex_h, color_key = col_key}
+			cached_samp, hit_rc := eng.form_raster_cache[rkey]
+			if !hit_rc {
+				need_bytes := tex_w * tex_h * size_of(gfx.RGBA_F64)
+				if eng.total_form_raster_bytes + need_bytes <= MAX_FORM_RASTER_BYTES {
+					px_u8, saw_non_norm, is_empty, ok_rc := render_form_offscreen_rgba(
+						eng, stm, owner, bbox, tex_w, tex_h,
+						has_group, isolated, knockout,
+					)
+					if ok_rc {
+						defer if px_u8 != nil { delete(px_u8, context.temp_allocator) }
+						if is_empty {
+							eng.form_raster_cache[rkey] = nil
+							cached_samp = nil
+							hit_rc = true
+						} else if !saw_non_norm || (has_group && isolated) {
+							rgba_buf, aerr := make([]gfx.RGBA_F64, tex_w * tex_h, eng.allocator)
+							if aerr == .None {
+								for pi in 0..<(tex_w * tex_h) {
+									off := pi * 4
+									rgba_buf[pi] = gfx.RGBA_F64{
+										f64(px_u8[off + 0]) / 255.0,
+										f64(px_u8[off + 1]) / 255.0,
+										f64(px_u8[off + 2]) / 255.0,
+										f64(px_u8[off + 3]) / 255.0,
+									}
+								}
+								append(&eng.owned_img_bufs, rgba_buf)
+								eng.total_form_raster_bytes += need_bytes
+								samp, _ := new(Image_Sampler_Ctx, eng.arena_alloc)
+								samp^ = Image_Sampler_Ctx{
+									width       = tex_w,
+									height      = tex_h,
+									rgba_pixels = rgba_buf,
+									has_alpha   = true,
+									interpolate = true,
+								}
+								eng.form_raster_cache[rkey] = samp
+								cached_samp = samp
+								hit_rc = true
+							}
+						}
+					}
+				}
+			}
+			if hit_rc {
+				gs_cur = gfx.gstate_current(&eng.gstate_stack)
+				if cached_samp == nil || gs_cur.alpha_fill <= 0.0 {
+					return false
+				}
+				saved_ctm := gs_cur.ctm
+				gs_cur.ctm = gfx.matrix_multiply(gfx.Matrix_2D{bw, 0, 0, bh, bbox.x0, bbox.y0}, next_ctm)
+				emit_image_commands(eng, cached_samp, false)
+				gs_cur = gfx.gstate_current(&eng.gstate_stack)
+				gs_cur.ctm = saved_ctm
+				return false
+			}
+		}
+	}
+
+	eng.executed_form_calls += 1
+	if has_group {
+		ensure_smask_synced(eng)
 	}
 
 	f, ferr := new(Stream_Exec_Frame, eng.allocator)
 	if ferr != .None {
+		return false
+	}
+
+	csr_ok := false
+	has_replay := false
+	replay_toks: []Content_Token = nil
+	if owner.num != 0 {
+		if cached_toks, hit := eng.form_token_cache[ref_key]; hit {
+			has_replay = true
+			replay_toks = cached_toks
+			csr_ok = true
+		} else {
+			csr_ok = content_stream_reader_init(&f.csr, eng.doc, pdf.Object(owner), eng.allocator)
+		}
+	} else {
+		csr_ok = content_stream_reader_init(&f.csr, eng.doc, pdf.Object(stm), eng.allocator)
+	}
+	if !csr_ok {
+		free(f, eng.allocator)
 		return false
 	}
 
@@ -1963,7 +2733,6 @@ push_form_xobject_frame :: proc(
 	}
 	push_graphics_state(eng)
 	gs := gfx.gstate_current(&eng.gstate_stack)
-	mat := read_matrix_2d(eng, stm.dict, "Matrix", gfx.MATRIX_IDENTITY)
 	_ = gfx.gstate_concat_ctm(gs, mat)
 
 	// Push Form's base CTM for any Pattern inside this Form (ISO 32000-1 §8.7.2)
@@ -1980,73 +2749,37 @@ push_form_xobject_frame :: proc(
 		}
 	}
 
-	has_group := false
-	if !force_no_group {
-		if grp_obj, has_grp := pdf.dict_get(stm.dict, "Group"); has_grp {
-			if g_res, _, ok_gr := resolve_to_arena(eng, grp_obj); ok_gr {
-				if g_dict, is_gd := g_res.(pdf.Dict); is_gd {
-					isolated, _ := pdf.dict_get_bool(g_dict, "I")
-					knockout, _ := pdf.dict_get_bool(g_dict, "K")
-					has_group = true
-					append(&eng.cmds, raster.Render_Cmd{
-						kind        = .Begin_Group,
-						isolated    = isolated,
-						knockout    = knockout,
-						group_alpha = gs.alpha_fill,
-						blend_mode  = gs.blend_mode,
-					})
-					// Inside a transparency group, outer ca/BM belong to the group composite itself
-					gs.alpha_fill = 1.0
-					gs.alpha_stroke = 1.0
-					gs.blend_mode = .Normal
-				}
-			}
-		}
+	if has_group {
+		append(&eng.cmds, raster.Render_Cmd{
+			kind        = .Begin_Group,
+			isolated    = isolated,
+			knockout    = knockout,
+			group_alpha = gs.alpha_fill,
+			blend_mode  = gs.blend_mode,
+		})
+		ir_bb := common.Rect{dev_bb.x0, dev_bb.y0, dev_bb.x1, dev_bb.y1} if has_bb else (eng.ledger.bounds if eng.ledger != nil else common.RECT_EMPTY)
+		emit_ir_group_begin(eng, isolated, knockout, gs.alpha_fill, gs.blend_mode, ir_bb)
+		// Inside a transparency group, outer ca/BM belong to the group composite itself
+		gs.alpha_fill = 1.0
+		gs.alpha_stroke = 1.0
+		gs.blend_mode = .Normal
 	}
 
-	if bbox, has_bb := read_rect_f64(eng, stm.dict, "BBox"); has_bb {
-		pb: raster.Path_Builder
-		raster.path_builder_init(&pb, eng.arena_alloc)
-		raster.path_rect(&pb, bbox.x0, bbox.y0, bbox.x1 - bbox.x0, bbox.y1 - bbox.y0)
+	if has_bb {
+		if len(eng.active_patterns) == 0 {
+			gs.clip_bbox = gfx.rect_intersect(gs.clip_bbox, dev_bb)
+		}
+		clip_path := make_arena_rect_path(eng.arena_alloc, bbox.x0, bbox.y0, bbox.x1 - bbox.x0, bbox.y1 - bbox.y0)
 		append(&eng.cmds, raster.Render_Cmd{
 			kind = .Clip_Path,
-			path = raster.path_builder_as_path(&pb),
+			path = clip_path,
 			rule = .Non_Zero,
 			ctm  = gs.ctm,
 		})
+		emit_ir_clip_cmd(eng, clip_path, .Non_Zero, gs.flatness, gs.ctm)
 	}
 
 	cmds_before_body := len(eng.cmds)
-	csr_ok := false
-	has_replay := false
-	replay_toks: []Content_Token = nil
-	if owner.num != 0 {
-		if cached_toks, hit := eng.form_token_cache[ref_key]; hit {
-			has_replay = true
-			replay_toks = cached_toks
-			csr_ok = true
-		} else {
-			csr_ok = content_stream_reader_init(&f.csr, eng.doc, pdf.Object(owner), eng.allocator)
-		}
-	} else {
-		csr_ok = content_stream_reader_init(&f.csr, eng.doc, pdf.Object(stm), eng.allocator)
-	}
-
-	if !csr_ok {
-		if has_group {
-			append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
-		}
-		if pushed_res {
-			pop_resources(eng)
-		}
-		pop(&eng.base_ctm_stack)
-		pop_graphics_state(eng)
-		if track_active && owner.num != 0 && len(eng.active_xobjects) > 0 {
-			pop(&eng.active_xobjects)
-		}
-		free(f, eng.allocator)
-		return false
-	}
 
 	f.operands = make([dynamic]Content_Token, 0, 32, eng.allocator)
 	f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
@@ -2112,6 +2845,8 @@ compile_tiling_pattern :: proc(
 	// Compile pattern stream commands with isolated command list, path builder, base CTM, and XObject recursion stack.
 	saved_cmds := eng.cmds
 	eng.cmds = make([dynamic]raster.Render_Cmd, 0, 32, eng.arena_alloc)
+	saved_ledger := eng.ledger
+	eng.ledger = nil
 	saved_active_xo := eng.active_xobjects
 	eng.active_xobjects = make([dynamic]pdf.Obj_Ref, 0, 16, eng.allocator)
 	saved_pb := eng.path_builder
@@ -2123,6 +2858,7 @@ compile_tiling_pattern :: proc(
 	defer {
 		delete(eng.active_xobjects)
 		eng.active_xobjects = saved_active_xo
+		eng.ledger = saved_ledger
 		raster.path_builder_destroy(&eng.path_builder)
 		eng.path_builder = saved_pb
 		eng.cur_pt = saved_cur_pt
@@ -2595,6 +3331,36 @@ decode_image_to_sampler :: proc(
 	return pack_decoded_bytes_to_sampler(eng, dec_w, dec_h, dec_comps, dec_bpc, dst_w, dst_h, decoded, cs, decode_arr, im_mask, dict, owner, ctm, depth)
 }
 
+Giant_Row_Ctx :: struct {
+	src_w, src_h:   int,
+	dst_w, dst_h:   int,
+	n_comps, bpc:   int,
+	cs:             ^gfx.Color_Space,
+	decode_arr:     []f64,
+	im_mask:        bool,
+	rgba_buf:       []gfx.RGBA_F64,
+	next_dst_y:     int,
+	px_norm:        [gfx.MAX_COLOR_COMPONENTS]f64,
+	px_raw:         [gfx.MAX_COLOR_COMPONENTS]u32,
+}
+
+@(private)
+sample_giant_row_into_rgba :: proc(ctx: ^Giant_Row_Ctx, sy: int, row: []u8) {
+	target_y := int((i64(sy) * i64(ctx.dst_h)) / i64(ctx.src_h))
+	if target_y < ctx.next_dst_y {
+		return
+	}
+	for target_y >= ctx.next_dst_y && ctx.next_dst_y < ctx.dst_h {
+		for dx in 0..<ctx.dst_w {
+			sx := int((i64(dx) * i64(ctx.src_w)) / i64(ctx.dst_w))
+			unpack_sampled_pixel(row, ctx.n_comps, ctx.bpc, sx, ctx.px_norm[:ctx.n_comps], ctx.px_raw[:ctx.n_comps])
+			col := convert_sample_to_rgba(ctx.cs, ctx.decode_arr, ctx.px_norm[:ctx.n_comps], ctx.n_comps, ctx.im_mask)
+			ctx.rgba_buf[ctx.next_dst_y * ctx.dst_w + dx] = col
+		}
+		ctx.next_dst_y += 1
+	}
+}
+
 @(private)
 stream_giant_image_rows :: proc(
 	eng: ^Engine_Context,
@@ -2614,22 +3380,83 @@ stream_giant_image_rows :: proc(
 		return nil, false
 	}
 
-	sw := Source_Slice_Window_Reader{src = &eng.doc.src, off = stm.data_offset, rem = length}
-	raw_io := source_window_as_io_reader(&sw)
-
 	has_flate := len(specs) == 1 && specs[0].kind == .FlateDecode
 	has_pred := has_flate && specs[0].params.flate.predictor.predictor > 1
 	if !has_flate && u64(length) < u64(row_bytes) {
 		return nil, false
 	}
 
+	MAX_GIANT_DECODED_BYTES :: u64(16) * 1024 * 1024 * 1024
 	tot_u64, ov_tot := pdf.checked_mul_u64(u64(row_bytes), u64(src_h))
 	pred_extra := u64(src_h) if has_pred else 0
-	if !ov_tot {
-		tot_u64 = 512 * 1024 * 1024
+	if ov_tot {
+		tot_u64 = MAX_GIANT_DECODED_BYTES
 	}
-	flate_cap := int(min(tot_u64 + pred_extra + 1024, u64(512 * 1024 * 1024)))
-	pred_cap := int(min(tot_u64 + 1024, u64(512 * 1024 * 1024)))
+	cap_ceiling := min(MAX_GIANT_DECODED_BYTES, u64(max(int)))
+	flate_cap := int(min(tot_u64 + pred_extra + 1024, cap_ceiling))
+	pred_cap := int(min(tot_u64 + 1024, cap_ceiling))
+
+	if has_flate && length >= codec.DEFAULT_PARALLEL_FLATE_MIN_BYTES && eng.doc.src.kind == .Slice &&
+	   stm.data_offset >= 0 && stm.data_offset + length <= i64(len(eng.doc.src.data)) {
+		pred := specs[0].params.flate.predictor
+		if pred.predictor <= 1 {
+			pred = codec.Predictor_Params{
+				predictor          = 1,
+				columns            = src_w,
+				colors             = n_comps,
+				bits_per_component = bpc,
+			}
+		}
+		pred_row_bits, ok_prb := pdf.checked_mul_u64(u64(max(pred.columns, 0)), u64(max(pred.colors, 0) * max(pred.bits_per_component, 0)))
+		pred_ok := ok_prb && pred.columns > 0 && pred.colors > 0 && pred.bits_per_component > 0 &&
+			(pred.predictor == 1 || pred.predictor == 2 || (pred.predictor >= 10 && pred.predictor <= 15)) &&
+			int((pred_row_bits + 7) / 8) == row_bytes
+		if pred_ok {
+			if rgba_buf, aerr := make([]gfx.RGBA_F64, dst_w * dst_h, eng.allocator); aerr == .None {
+				row_ctx := Giant_Row_Ctx{
+					src_w      = src_w,
+					src_h      = src_h,
+					dst_w      = dst_w,
+					dst_h      = dst_h,
+					n_comps    = n_comps,
+					bpc        = bpc,
+					cs         = cs,
+					decode_arr = decode_arr,
+					im_mask    = im_mask,
+					rgba_buf   = rgba_buf,
+				}
+				on_giant_row :: proc(raw_ctx: rawptr, row_index: int, row: []u8) -> codec.Error {
+					ctx := (^Giant_Row_Ctx)(raw_ctx)
+					if row_index < 0 || row_index >= ctx.src_h {
+						return .None
+					}
+					sample_giant_row_into_rgba(ctx, row_index, row)
+					return .None
+				}
+				par_params := codec.Parallel_Flate_Params{
+					format    = .Zlib,
+					predictor = pred,
+				}
+				compressed := eng.doc.src.data[stm.data_offset : stm.data_offset + length]
+				_, pf_err := codec.decode_flate_parallel_rows(compressed, pred_cap, on_giant_row, &row_ctx, par_params, eng.allocator)
+				if pf_err == .None {
+					append(&eng.owned_img_bufs, rgba_buf)
+					samp, _ := new(Image_Sampler_Ctx, eng.arena_alloc)
+					samp^ = Image_Sampler_Ctx{
+						width       = dst_w,
+						height      = dst_h,
+						rgba_pixels = rgba_buf,
+						has_alpha   = im_mask,
+					}
+					return samp, true
+				}
+				delete(rgba_buf, eng.allocator)
+			}
+		}
+	}
+
+	sw := Source_Slice_Window_Reader{src = &eng.doc.src, off = stm.data_offset, rem = length}
+	raw_io := source_window_as_io_reader(&sw)
 
 	flate_dec: codec.Flate_Decoder
 	flate_cs: codec.Codec_Stream
@@ -2667,10 +3494,19 @@ stream_giant_image_rows :: proc(
 		return nil, false
 	}
 
-	px_norm: [gfx.MAX_COLOR_COMPONENTS]f64
-	px_raw: [gfx.MAX_COLOR_COMPONENTS]u32
+	row_ctx := Giant_Row_Ctx{
+		src_w      = src_w,
+		src_h      = src_h,
+		dst_w      = dst_w,
+		dst_h      = dst_h,
+		n_comps    = n_comps,
+		bpc        = bpc,
+		cs         = cs,
+		decode_arr = decode_arr,
+		im_mask    = im_mask,
+		rgba_buf   = rgba_buf,
+	}
 
-	next_dst_y := 0
 	for sy in 0..<src_h {
 		// Read one source row
 		filled := 0
@@ -2686,22 +3522,7 @@ stream_giant_image_rows :: proc(
 		if filled < row_bytes {
 			break
 		}
-
-		// Map sy to target dst_y rows (nearest/row-sampled streaming in O(row_bytes) RAM)
-		target_y := int((i64(sy) * i64(dst_h)) / i64(src_h))
-		if target_y < next_dst_y {
-			continue
-		}
-
-		for target_y >= next_dst_y && next_dst_y < dst_h {
-			for dx in 0..<dst_w {
-				sx := int((i64(dx) * i64(src_w)) / i64(dst_w))
-				unpack_sampled_pixel(row_buf, n_comps, bpc, sx, px_norm[:n_comps], px_raw[:n_comps])
-				col := convert_sample_to_rgba(cs, decode_arr, px_norm[:n_comps], n_comps, im_mask)
-				rgba_buf[next_dst_y * dst_w + dx] = col
-			}
-			next_dst_y += 1
-		}
+		sample_giant_row_into_rgba(&row_ctx, sy, row_buf)
 	}
 
 	append(&eng.owned_img_bufs, rgba_buf)
@@ -2942,16 +3763,12 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 	}
 	gs := gfx.gstate_current(&eng.gstate_stack)
 	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+	unit_rect := eng.unit_rect_path
+	m_ir := ir_to_common_mat(gs.ctm)
+	box_ir := common.rect_transform(m_ir, common.Rect{0, 0, 1, 1})
 
-	pb: raster.Path_Builder
-	raster.path_builder_init(&pb, eng.arena_alloc)
-	raster.path_rect(&pb, 0.0, 0.0, 1.0, 1.0)
-	unit_rect := raster.path_builder_as_path(&pb)
-
-	// Emit optional IR image record
-	if eng.ledger != nil {
-		m_ir := common.Matrix{gs.ctm.a, gs.ctm.b, gs.ctm.c, gs.ctm.d, gs.ctm.e, gs.ctm.f}
-		box_ir := common.rect_transform(m_ir, common.Rect{0, 0, 1, 1})
+	// Preserve tiled semantic IR image primitive when ledger is in tiled query mode
+	if eng.ledger != nil && eng.ledger.bucket_on_emit {
 		if idx_img, err_i := ir.ledger_add_image_draw(eng.ledger, ir.Image_Draw_Desc{
 			image_id    = u32(eng.ledger.image_count + 1),
 			transform   = m_ir,
@@ -2966,6 +3783,8 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 		return
 	}
 	ensure_smask_synced(eng)
+	gs = gfx.gstate_current(&eng.gstate_stack)
+	ef = &eng.eng_frames[len(eng.eng_frames) - 1]
 	semantic_sink_record_image(eng, gs)
 
 	if is_imagemask {
@@ -2986,10 +3805,12 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 			group_alpha = gs.alpha_fill,
 			blend_mode  = gs.blend_mode,
 		})
-		append(&eng.cmds, raster.Render_Cmd{
-			kind  = .Begin_SMask,
-			smask = gfx.Soft_Mask{kind = .Luminosity, has_bc = true, bc = {0, 0, 0}},
-		})
+		emit_ir_group_begin(eng, true, false, gs.alpha_fill, gs.blend_mode, box_ir)
+
+		sm_lum := gfx.Soft_Mask{kind = .Luminosity, has_bc = true, bc = {0, 0, 0}}
+		append(&eng.cmds, raster.Render_Cmd{kind = .Begin_SMask, smask = sm_lum})
+		emit_ir_smask_cmd(eng, .Begin_SMask, sm_lum)
+
 		append(&eng.cmds, raster.Render_Cmd{
 			kind                 = .Fill_Shading,
 			path                 = unit_rect,
@@ -3002,8 +3823,15 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 			pattern_base_ctm     = gs.ctm,
 			blend_mode           = .Normal,
 		})
+		if ir_is_unified(eng) {
+			emit_ir_shading_draw(eng, mask_sh, gs.ctm, 1.0, .Normal, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
+		}
+
 		append(&eng.cmds, raster.Render_Cmd{kind = .End_SMask})
+		emit_ir_smask_cmd(eng, .End_SMask)
+
 		if ef.fill_is_pattern && ef.fill_shading_pat != nil {
+			pat_ctm := gfx.matrix_multiply(ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1])
 			append(&eng.cmds, raster.Render_Cmd{
 				kind                 = .Fill_Shading,
 				path                 = unit_rect,
@@ -3015,11 +3843,15 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 				shading              = ef.fill_shading_pat,
 				has_shading_shape    = true,
 				has_pattern_base_ctm = true,
-				pattern_base_ctm     = gfx.matrix_multiply(ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]),
+				pattern_base_ctm     = pat_ctm,
 			})
+			if ir_is_unified(eng) {
+				emit_ir_shading_draw(eng, ef.fill_shading_pat, gs.ctm, 1.0, .Normal, gs.alpha_is_shape, unit_rect, .Non_Zero, true, true, pat_ctm, gs.flatness)
+			}
 		} else if ef.fill_is_pattern && ef.fill_pattern != nil {
 			c_pat := ef.fill_uncol_rgba
 			c_pat.a = 1.0
+			base_ctm := eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]
 			append(&eng.cmds, raster.Render_Cmd{
 				kind                 = .Fill_Pattern,
 				path                 = unit_rect,
@@ -3030,8 +3862,11 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 				alpha_is_shape       = gs.alpha_is_shape,
 				pattern              = ef.fill_pattern,
 				has_pattern_base_ctm = true,
-				pattern_base_ctm     = eng.base_ctm_stack[len(eng.base_ctm_stack) - 1],
+				pattern_base_ctm     = base_ctm,
 			})
+			if ir_is_unified(eng) {
+				emit_ir_pattern_draw(eng, unit_rect, .Non_Zero, gs.ctm, gs.flatness, c_pat, .Normal, gs.alpha_is_shape, ef.fill_pattern, true, base_ctm)
+			}
 		} else {
 			fill_c := gfx.gstate_resolve_fill_rgba(gs)
 			fill_c.a = 1.0
@@ -3043,8 +3878,12 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 				color      = fill_c,
 				blend_mode = .Normal,
 			})
+			if ir_is_unified(eng) {
+				emit_ir_path_draw(eng, unit_rect, .Path_Fill, .Non_Zero, gs, gs.ctm, &fill_c)
+			}
 		}
 		append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
+		emit_ir_group_end(eng)
 		return
 	}
 
@@ -3076,10 +3915,12 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 			group_alpha = gs.alpha_fill,
 			blend_mode  = gs.blend_mode,
 		})
-		append(&eng.cmds, raster.Render_Cmd{
-			kind  = .Begin_SMask,
-			smask = gfx.Soft_Mask{kind = .Luminosity, has_bc = true, bc = {0, 0, 0}},
-		})
+		emit_ir_group_begin(eng, true, false, gs.alpha_fill, gs.blend_mode, box_ir)
+
+		sm_lum := gfx.Soft_Mask{kind = .Luminosity, has_bc = true, bc = {0, 0, 0}}
+		append(&eng.cmds, raster.Render_Cmd{kind = .Begin_SMask, smask = sm_lum})
+		emit_ir_smask_cmd(eng, .Begin_SMask, sm_lum)
+
 		append(&eng.cmds, raster.Render_Cmd{
 			kind                 = .Fill_Shading,
 			path                 = unit_rect,
@@ -3092,7 +3933,13 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 			pattern_base_ctm     = gs.ctm,
 			blend_mode           = .Normal,
 		})
+		if ir_is_unified(eng) {
+			emit_ir_shading_draw(eng, alpha_sh, gs.ctm, 1.0, .Normal, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
+		}
+
 		append(&eng.cmds, raster.Render_Cmd{kind = .End_SMask})
+		emit_ir_smask_cmd(eng, .End_SMask)
+
 		append(&eng.cmds, raster.Render_Cmd{
 			kind                 = .Fill_Shading,
 			path                 = unit_rect,
@@ -3105,7 +3952,12 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 			pattern_base_ctm     = gs.ctm,
 			blend_mode           = .Normal,
 		})
+		if ir_is_unified(eng) {
+			emit_ir_shading_draw(eng, rgb_sh, gs.ctm, 1.0, .Normal, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
+		}
+
 		append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
+		emit_ir_group_end(eng)
 	} else {
 		append(&eng.cmds, raster.Render_Cmd{
 			kind                 = .Fill_Shading,
@@ -3119,6 +3971,9 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 			pattern_base_ctm     = gs.ctm,
 			blend_mode           = gs.blend_mode,
 		})
+		if ir_is_unified(eng) {
+			emit_ir_shading_draw(eng, rgb_sh, gs.ctm, gs.alpha_fill, gs.blend_mode, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
+		}
 	}
 }
 
@@ -3130,6 +3985,7 @@ push_graphics_state :: proc(eng: ^Engine_Context) {
 		top_ef := eng.eng_frames[len(eng.eng_frames) - 1]
 		append(&eng.eng_frames, top_ef)
 		append(&eng.cmds, raster.Render_Cmd{kind = .Save_State})
+		emit_ir_state_cmd(eng, true)
 		if eng.ledger != nil {
 			append(&eng.ir_clip_stack, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1])
 		}
@@ -3143,6 +3999,7 @@ pop_graphics_state :: proc(eng: ^Engine_Context) {
 			pop(&eng.eng_frames)
 		}
 		append(&eng.cmds, raster.Render_Cmd{kind = .Restore_State})
+		emit_ir_state_cmd(eng, false)
 		if eng.ledger != nil && len(eng.ir_clip_stack) > 1 {
 			pop(&eng.ir_clip_stack)
 		}
@@ -3169,50 +4026,46 @@ emit_ir_path_draw :: proc(
 	kind: ir.Primitive_Kind,
 	rule: ir.Fill_Rule,
 	gs: ^gfx.Graphics_State,
+	ctm: gfx.Matrix_2D,
+	fill_override: ^gfx.RGBA_F64 = nil,
 ) {
 	if eng.ledger == nil || len(p.verbs) == 0 {
 		return
 	}
-	ir_verbs := make([]ir.Path_Verb, len(p.verbs), context.temp_allocator)
-	ir_pts := make([]common.Vec2, len(p.points), context.temp_allocator)
-	defer delete(ir_verbs, context.temp_allocator)
-	defer delete(ir_pts, context.temp_allocator)
-
-	for v, i in p.verbs {
-		ir_verbs[i] = ir.Path_Verb(v)
-	}
-	for pt, i in p.points {
-		ir_pts[i] = common.Vec2{pt.x, pt.y}
-	}
-	pbbox := raster.path_compute_bbox(p)
-	path_rect := common.Rect{pbbox.x0, pbbox.y0, pbbox.x1, pbbox.y1}
-	path_id, err_p := ir.ledger_add_path(eng.ledger, ir_verbs, ir_pts, path_rect)
-	if err_p != .None {
+	path_id, path_rect, ok_p := ir_add_path(eng, p)
+	if !ok_p {
 		return
 	}
-	fill_c := gfx.gstate_resolve_fill_rgba(gs)
+	fill_c := fill_override^ if fill_override != nil else gfx.gstate_resolve_fill_rgba(gs)
 	strk_c := gfx.gstate_resolve_stroke_rgba(gs)
 	style_id, err_s := ir.ledger_add_style(eng.ledger, ir.Style_Input{
-		fill_color   = {f32(fill_c.r), f32(fill_c.g), f32(fill_c.b), f32(fill_c.a)},
-		stroke_color = {f32(strk_c.r), f32(strk_c.g), f32(strk_c.b), f32(strk_c.a)},
-		line_width   = gs.line_width,
-		miter_limit  = gs.miter_limit,
-		dash_offset  = gs.dash_phase,
-		dashes       = gfx.gstate_dash_slice(gs),
-		line_cap     = ir.Line_Cap(gs.line_cap),
-		line_join    = ir.Line_Join(gs.line_join),
-		fill_rule    = rule,
+		fill_color     = {f32(fill_c.r), f32(fill_c.g), f32(fill_c.b), f32(fill_c.a)},
+		stroke_color   = {f32(strk_c.r), f32(strk_c.g), f32(strk_c.b), f32(strk_c.a)},
+		line_width     = gs.line_width,
+		miter_limit    = gs.miter_limit,
+		dash_offset    = gs.dash_phase,
+		dashes         = gfx.gstate_dash_slice(gs),
+		line_cap       = ir.Line_Cap(gs.line_cap),
+		line_join      = ir.Line_Join(gs.line_join),
+		fill_rule      = rule,
+		blend_mode     = gfx_to_ir_blend_mode(gs.blend_mode),
+		flatness       = gs.flatness,
+		alpha_is_shape = gs.alpha_is_shape,
 	})
 	if err_s != .None {
 		return
 	}
-	m_ir := common.Matrix{gs.ctm.a, gs.ctm.b, gs.ctm.c, gs.ctm.d, gs.ctm.e, gs.ctm.f}
+	m_ir := ir_to_common_mat(ctm)
 	dev_bb := common.rect_transform(m_ir, path_rect)
+	ctm_id := ir_emit_ctm(eng, ctm)
 	flags: ir.Primitive_Flags
 	if rule == .Non_Zero {
 		flags += {.Non_Zero_Fill}
 	}
-	_, _, _ = ir.ledger_add_primitive(eng.ledger, kind, dev_bb, path_id, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1], style_id, ir.SEMANTIC_NONE, flags)
+	if gs.alpha_is_shape {
+		flags += {.Alpha_Is_Shape}
+	}
+	_, _, _ = ir.ledger_add_primitive(eng.ledger, kind, dev_bb, path_id, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1], style_id, ir.SEMANTIC_NONE, flags, ctm_id)
 }
 
 @(private)
@@ -3225,6 +4078,8 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 		semantic_sink_record_rule_from_path(eng, p, gs, do_fill, do_stroke)
 		if do_fill || do_stroke {
 			ensure_smask_synced(eng)
+			gs = gfx.gstate_current(&eng.gstate_stack)
+			ef = &eng.eng_frames[len(eng.eng_frames) - 1]
 		}
 		need_knockout_group := do_fill && do_stroke && (
 			gs.alpha_fill < 1.0 ||
@@ -3243,9 +4098,13 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 				group_alpha = 1.0,
 				blend_mode  = .Normal,
 			})
+			pbbox := raster.path_compute_bbox(p)
+			dev_bb := gfx.matrix_transform_rect(gs.ctm, pbbox)
+			emit_ir_group_begin(eng, false, true, 1.0, .Normal, common.Rect{dev_bb.x0, dev_bb.y0, dev_bb.x1, dev_bb.y1})
 		}
 		if do_fill {
 			if ef.fill_is_pattern && ef.fill_shading_pat != nil {
+				pat_ctm := gfx.matrix_multiply(ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1])
 				append(&eng.cmds, raster.Render_Cmd{
 					kind                 = .Fill_Shading,
 					path                 = p,
@@ -3258,11 +4117,13 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 					shading              = ef.fill_shading_pat,
 					has_shading_shape    = true,
 					has_pattern_base_ctm = true,
-					pattern_base_ctm     = gfx.matrix_multiply(ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]),
+					pattern_base_ctm     = pat_ctm,
 				})
+				emit_ir_shading_draw(eng, ef.fill_shading_pat, gs.ctm, gs.alpha_fill, gs.blend_mode, gs.alpha_is_shape, p, ir.Fill_Rule(rule), true, true, pat_ctm, gs.flatness)
 			} else if ef.fill_is_pattern && ef.fill_pattern != nil {
 				c_pat := ef.fill_uncol_rgba
 				c_pat.a = gs.alpha_fill
+				base_ctm := eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]
 				append(&eng.cmds, raster.Render_Cmd{
 					kind                 = .Fill_Pattern,
 					path                 = p,
@@ -3274,8 +4135,9 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 					alpha_is_shape       = gs.alpha_is_shape,
 					pattern              = ef.fill_pattern,
 					has_pattern_base_ctm = true,
-					pattern_base_ctm     = eng.base_ctm_stack[len(eng.base_ctm_stack) - 1],
+					pattern_base_ctm     = base_ctm,
 				})
+				emit_ir_pattern_draw(eng, p, ir.Fill_Rule(rule), gs.ctm, gs.flatness, c_pat, gs.blend_mode, gs.alpha_is_shape, ef.fill_pattern, true, base_ctm)
 			} else {
 				append(&eng.cmds, raster.Render_Cmd{
 					kind           = .Fill_Path,
@@ -3287,8 +4149,8 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 					blend_mode     = gs.blend_mode,
 					alpha_is_shape = gs.alpha_is_shape,
 				})
+				emit_ir_path_draw(eng, p, .Path_Fill, ir.Fill_Rule(rule), gs, gs.ctm)
 			}
-			emit_ir_path_draw(eng, p, .Path_Fill, ir.Fill_Rule(rule), gs)
 		}
 
 		if do_stroke {
@@ -3315,15 +4177,29 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 				blend_mode     = gs.blend_mode,
 				alpha_is_shape = gs.alpha_is_shape,
 			})
-			emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, gs)
+			emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, gs, gs.ctm)
 		}
 		if need_knockout_group {
 			append(&eng.cmds, raster.Render_Cmd{kind = .End_Group})
+			emit_ir_group_end(eng)
 		}
 	}
 
 	if eng.pending_clip != .None && len(p.verbs) > 0 {
 		clip_rule := raster.Fill_Rule.Non_Zero if eng.pending_clip == .Non_Zero else raster.Fill_Rule.Even_Odd
+		if len(eng.active_patterns) == 0 {
+			clip_bb := gfx.matrix_transform_rect(gs.ctm, raster.path_compute_bbox(p))
+			if gfx.is_finite_f64(clip_bb.x0) && gfx.is_finite_f64(clip_bb.y0) &&
+			   gfx.is_finite_f64(clip_bb.x1) && gfx.is_finite_f64(clip_bb.y1) {
+				if !gfx.rect_is_empty(clip_bb) {
+					clip_bb.x0 -= 0.5
+					clip_bb.y0 -= 0.5
+					clip_bb.x1 += 0.5
+					clip_bb.y1 += 0.5
+				}
+				gs.clip_bbox = gfx.rect_intersect(gs.clip_bbox, clip_bb)
+			}
+		}
 		append(&eng.cmds, raster.Render_Cmd{
 			kind     = .Clip_Path,
 			path     = p,
@@ -3331,6 +4207,7 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 			ctm      = gs.ctm,
 			flatness = gs.flatness,
 		})
+		emit_ir_clip_cmd(eng, p, ir.Fill_Rule(clip_rule), gs.flatness, gs.ctm)
 	}
 
 	raster.path_builder_reset(&eng.path_builder)
@@ -3822,6 +4699,7 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 				if sh_obj, _, found := lookup_resource(eng, "Shading", operands[n_ops - 1].text); found {
 					if sh_desc, ok_sh := parse_shading_desc(eng, sh_obj); ok_sh {
 						ensure_smask_synced(eng)
+						gs = gfx.gstate_current(&eng.gstate_stack)
 						append(&eng.cmds, raster.Render_Cmd{
 							kind              = .Fill_Shading,
 							ctm               = gs.ctm,
@@ -3831,6 +4709,7 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 							shading           = sh_desc,
 							has_shading_shape = false,
 						})
+						emit_ir_shading_draw(eng, sh_desc, gs.ctm, gs.alpha_fill, gs.blend_mode, gs.alpha_is_shape, {}, .Non_Zero, false, false, gfx.MATRIX_IDENTITY, gs.flatness)
 					}
 				}
 			}

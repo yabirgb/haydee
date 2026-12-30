@@ -1255,3 +1255,99 @@ pdf_function_as_tint_proc :: proc "contextless" (fn: ^Pdf_Function) -> (gfx.Tint
 pdf_function_as_transfer_proc :: proc "contextless" (fn: ^Pdf_Function) -> (gfx.Transfer_Proc, rawptr) {
 	return fn_transfer_adapter, fn
 }
+
+// Type-4 PS4 RAA grid evaluator adapter matching `raster.Grid_Shading_Fn` so
+// `raster` dispatches `ps4.eval_grid_raa` cleanly without importing `haydee_ps4`.
+@(private)
+fn_raa_grid_adapter :: proc(
+	x0, y0, x1, y1: int,
+	band_y0_i: int,
+	inv_dev_to_sh: gfx.Matrix_2D,
+	domain_2d: [4]f64,
+	n_cs: int,
+	out_vals: []f64,
+	out_hit: []bool,
+	ctx: rawptr,
+	scratch_alloc: mem.Allocator,
+) -> bool {
+	fn := (^Pdf_Function)(ctx)
+	if fn == nil || fn.kind != .PostScript || !fn.has_ps || fn.ps_compiled.num_inputs != 2 {
+		return false
+	}
+	rw := x1 - x0
+	rh := y1 - y0
+	if rw <= 0 || rh <= 0 {
+		return true
+	}
+	k := fn.num_outputs
+	if k != n_cs || k <= 0 {
+		return false
+	}
+	total := rw * rh
+	if len(out_vals) < total * k || len(out_hit) < total {
+		return false
+	}
+
+	xmin, xmax := domain_2d[0], domain_2d[1]
+	ymin, ymax := domain_2d[2], domain_2d[3]
+	if len(fn.domain) >= 4 {
+		// If function's own domain clamps tighter than Shading /Domain, fall back to batch/scalar clamping.
+		if fn.domain[0] > xmin || fn.domain[1] < xmax || fn.domain[2] > ymin || fn.domain[3] < ymax {
+			return false
+		}
+	}
+
+	start := gfx.matrix_transform_point(inv_dev_to_sh, gfx.Vec2{f64(x0) + 0.5, f64(band_y0_i + y0) + 0.5})
+	box := ps4.RAA_Affine_Box{
+		x0   = start.x,
+		y0   = start.y,
+		dx_x = inv_dev_to_sh.a,
+		dx_y = inv_dev_to_sh.b,
+		dy_x = inv_dev_to_sh.c,
+		dy_y = inv_dev_to_sh.d,
+	}
+
+	lane_errs, lerr := make([]ps4.Eval_Error, total, scratch_alloc)
+	if lerr != nil {
+		return false
+	}
+	defer delete(lane_errs, scratch_alloc)
+
+	if ps4.eval_grid_raa(&fn.ps_compiled, box, rw, rh, out_vals[:total * k], nil, lane_errs, nil, 1) != .None {
+		return false
+	}
+
+	row_x := start.x
+	row_y := start.y
+	for r in 0..<rh {
+		px := row_x
+		py := row_y
+		r_base := r * rw
+		for c in 0..<rw {
+			idx := r_base + c
+			in_dom := px >= xmin && px <= xmax && py >= ymin && py <= ymax
+			if in_dom && lane_errs[idx] != .None {
+				return false
+			}
+			out_hit[idx] = in_dom
+			if in_dom && fn.has_range && len(fn.range) >= 2 * k {
+				vbase := idx * k
+				for j in 0..<k {
+					out_vals[vbase + j] = clamp(out_vals[vbase + j], fn.range[2 * j], fn.range[2 * j + 1])
+				}
+			}
+			px += inv_dev_to_sh.a
+			py += inv_dev_to_sh.b
+		}
+		row_x += inv_dev_to_sh.c
+		row_y += inv_dev_to_sh.d
+	}
+	return true
+}
+
+pdf_function_as_raa_grid_fn :: proc "contextless" (fn: ^Pdf_Function) -> (fn_ptr: raster.Grid_Shading_Fn, ctx: rawptr, ok: bool) {
+	if fn == nil || fn.kind != .PostScript || !fn.has_ps || fn.ps_compiled.num_inputs != 2 {
+		return nil, nil, false
+	}
+	return fn_raa_grid_adapter, fn, true
+}

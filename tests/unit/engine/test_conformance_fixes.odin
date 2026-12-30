@@ -6,7 +6,10 @@ import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import common "../../../src/common"
 import engine "../../../src/engine"
+import gfx "../../../src/gfx"
+import ir "../../../src/ir"
 import pdf "../../../src/pdf"
 import raster "../../../src/raster"
 
@@ -367,7 +370,7 @@ test_deep_nested_350_forms_and_oc_visibility :: proc(t: ^testing.T) {
 	defer raster.framebuffer_destroy(&fb)
 
 	left := px_rgba(&fb, 16, 32)
-	testing.expect(t, left[1] >= 250 && left[0] <= 5 && left[2] <= 5, "350-deep nested Form XObject rendered green")
+	testing.expectf(t, left[1] >= 250 && left[0] <= 5 && left[2] <= 5, "350-deep nested Form XObject rendered green, got %v", left)
 
 	// Right bottom [60..90, 10..40] (top-down y ~ 48) had hidden Form, hidden Image, hidden Annot -> stays white!
 	bot_r := px_rgba(&fb, 48, 48)
@@ -1074,5 +1077,267 @@ test_hostile_tj_chunked_subpixel_and_giant_clip_decimation :: proc(t: ^testing.T
 		}
 	}
 	testing.expect(t, saw_blue_glyph, "Chunked >4096-item TJ array rendered glyph in second chunk")
+}
+
+@(test)
+test_dod_fractal_11_level_5ary_form_convergence :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// Leaf Form (level 11): isolated transparency group filling vivid green interior
+	cur_id := builder_add_stream(
+		&b,
+		"/Subtype /Form /BBox [0 0 100 100] /Group << /Type /Group /S /Transparency /I true >>",
+		transmute([]u8)string("0 0.8 0 rg 5 5 90 90 re f"),
+	)
+
+	// 10 branching levels, each invoking child 5 times (5^11 = 48,828,125 logical Form calls!)
+	branch_body ::
+		"q 0.42 0 0 0.42 2 2 cm /C Do Q " +
+		"q 0.42 0 0 0.42 56 2 cm /C Do Q " +
+		"q 0.42 0 0 0.42 2 56 cm /C Do Q " +
+		"q 0.42 0 0 0.42 56 56 cm /C Do Q " +
+		"q 0.42 0 0 0.42 29 29 cm /C Do Q"
+
+	for _ in 0..<10 {
+		res := fmt.tprintf("/XObject << /C %d 0 R >>", cur_id)
+		hdr := fmt.tprintf("/Subtype /Form /BBox [0 0 100 100] /Group << /Type /Group /S /Transparency /I true >> /Resources << %s >>", res)
+		cur_id = builder_add_stream(&b, hdr, transmute([]u8)string(branch_body))
+	}
+
+	// Page draws white paper, visible 11-level fractal root, PLUS an off-page subtree culled by BBox x CTM
+	cs := "1 1 1 rg 0 0 100 100 re f q /Root Do Q q 1 0 0 1 500 500 cm /Root Do Q"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+	res := fmt.tprintf("/XObject << /Root %d 0 R >>", cur_id)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	t0 := time.now()
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 512
+	opts.height_px = 512
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	elapsed := time.since(t0)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+	testing.expectf(t, elapsed < 5 * time.Second, "11-level 5-ary fractal (48.8M logical nodes) converged fast, took %v", elapsed)
+
+	// Center pocket & outer corners must contain fractal green ink (not stayed blank white)
+	green_hits := 0
+	for y in 0..<512 {
+		for x in 0..<512 {
+			p := px_rgba(&fb, x, y)
+			if p[1] > p[0] + 20 && p[1] > p[2] + 20 {
+				green_hits += 1
+			}
+		}
+	}
+	testing.expectf(t, green_hits > 1000, "Expected extensive fractal green coverage at 512x512, got %d pixels", green_hits)
+
+	// Second pass capturing unified Display_Ledger must also stay dramatically bounded
+	ir_arena: common.Page_IR_Arena
+	testing.expect_value(t, common.page_ir_arena_init(&ir_arena), nil)
+	defer common.page_ir_arena_destroy(&ir_arena)
+
+	ledger: ir.Display_Ledger
+	testing.expect_value(t, ir.ledger_init(&ledger, &ir_arena, common.Rect{0, 0, 256, 256}, 64, skip_tile_bucketing = true), ir.IR_Error.None)
+
+	fb2: raster.Framebuffer
+	opts2 := engine.DEFAULT_RENDER_OPTIONS
+	opts2.width_px = 256
+	opts2.height_px = 256
+	opts2.ledger = &ledger
+	_, rerr2 := engine.render_page_index(&doc, 0, &fb2, opts2)
+	testing.expect_value(t, rerr2, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb2)
+	testing.expectf(t, ledger.prim_count > 1 && ledger.prim_count < 10_000, "Unified Display_Ledger stayed compact on fractal: %d prims", ledger.prim_count)
+}
+
+@(test)
+test_dod_giant_flate_parallel_rows_and_raa_grid_hook :: proc(t: ^testing.T) {
+	// 1. Giant FlateDecode + PNG Predictor 15 image (> 16 MiB raw, >= 2 MiB compressed -> decode_flate_parallel_rows on Slice)
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	w := 2048
+	h := 2900 // 2048 * 2900 * 3 = 17,817,600 B > 16 MiB IMAGE_STREAM_THRESHOLD
+	raw_pred := build_predictor_up_constant_rgb(w, h, 12, 200, 88)
+	defer delete(raw_pred)
+	comp_giant := zlib_store_compress(raw_pred) // >= 17.8 MiB >= DEFAULT_PARALLEL_FLATE_MIN_BYTES (2 MiB)
+	defer delete(comp_giant)
+
+	giant_hdr := fmt.tprintf(
+		"/Subtype /Image /Width %d /Height %d /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns %d >>",
+		w, h, w,
+	)
+	giant_id := builder_add_stream(&b, giant_hdr, comp_giant)
+	cs := "100 0 0 100 0 0 cm /Giant Do"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+	res := fmt.tprintf("/XObject << /Giant %d 0 R >>", giant_id)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	p := px_rgba(&fb, 32, 32)
+	testing.expectf(t, abs(int(p[0]) - 12) <= 2 && abs(int(p[1]) - 200) <= 2 && abs(int(p[2]) - 88) <= 2,
+		"Parallel Flate giant row streamer decoded RGB (12, 200, 88), got %v", p)
+
+	// 2. pdf_function_as_raa_grid_fn for Type 4 vs Type 2 PDF Function
+	fb2: Test_Pdf_Builder
+	builder_init(&fb2)
+	defer builder_destroy(&fb2)
+
+	ps4_body := "{ 2 copy add 0.5 mul 3 1 roll }"
+	fn4_id := builder_add_stream(&fb2, "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]", transmute([]u8)ps4_body)
+	fn2_id := builder_add_obj(&fb2, "<< /FunctionType 2 /Domain [0 1] /Range [0 1] /C0 [0] /C1 [1] /N 1 >>")
+	pdf2 := build_single_page_pdf(&fb2, "[0 0 10 10]", "", fmt.tprintf("%d 0 R", fn2_id))
+	defer delete(pdf2)
+
+	doc2, derr2 := pdf.open_bytes(pdf2)
+	testing.expect_value(t, derr2, pdf.Error.None)
+	defer pdf.close(&doc2)
+
+	fn2, e2 := engine.parse_pdf_function(&doc2, pdf.Obj_Ref{num = u32(fn2_id), gen = 0})
+	testing.expect_value(t, e2, engine.Function_Error.None)
+	defer if fn2 != nil {
+		engine.pdf_function_destroy(fn2)
+		free(fn2)
+	}
+	_, _, ok2 := engine.pdf_function_as_raa_grid_fn(fn2)
+	testing.expect(t, !ok2, "Type 2 function must return ok=false for Type 4 RAA grid fn")
+
+	fn4, e4 := engine.parse_pdf_function(&doc2, pdf.Obj_Ref{num = u32(fn4_id), gen = 0})
+	testing.expect_value(t, e4, engine.Function_Error.None)
+	defer if fn4 != nil {
+		engine.pdf_function_destroy(fn4)
+		free(fn4)
+	}
+
+	gfn, gctx, gok := engine.pdf_function_as_raa_grid_fn(fn4)
+	testing.expect(t, gok && gfn != nil, "Type 4 2-input function returns valid raster.Grid_Shading_Fn")
+
+	sfn, sctx := engine.pdf_function_as_shading_fn(fn4)
+	inv_m := gfx.Matrix_2D{0.125, 0, 0, 0.125, -0.25, -1.25} // Maps px=2..9 -> [0..1), row 10 -> y=0..1
+	out_vals := make([]f64, 8 * 8 * 3)
+	out_hit := make([]bool, 8 * 8)
+	defer delete(out_vals)
+	defer delete(out_hit)
+
+	ok_eval := gfn(0, 0, 8, 8, 10, inv_m, {0, 1, 0, 1}, 3, out_vals, out_hit, gctx, context.temp_allocator)
+	testing.expect(t, ok_eval, "pdf_function_as_raa_grid_fn grid eval succeeded")
+
+	for row in 0..<8 {
+		for px in 0..<8 {
+			idx := row * 8 + px
+			dom_pt := gfx.matrix_transform_point(inv_m, gfx.Vec2{f64(px) + 0.5, f64(10 + row) + 0.5})
+			exp_hit := dom_pt.x >= 0 && dom_pt.x <= 1 && dom_pt.y >= 0 && dom_pt.y <= 1
+			testing.expect_value(t, out_hit[idx], exp_hit)
+			if exp_hit {
+				in_arr := [2]f64{dom_pt.x, dom_pt.y}
+				exp_out: [3]f64
+				testing.expect(t, sfn(in_arr[:], exp_out[:], sctx))
+				for c in 0..<3 {
+					testing.expectf(t, abs(out_vals[idx * 3 + c] - exp_out[c]) <= 1e-6, "RAA vs scalar parity mismatch at (%d,%d) ch=%d", px, row, c)
+				}
+			}
+		}
+	}
+}
+
+@(test)
+test_dod_unified_display_ledger_pipeline :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// Isolated Form Group + SMask Alpha + Tiling Pattern + Type 2 Shading + Clip + Save/Restore + Path Fill/Stroke
+	sm_g := builder_add_stream(
+		&b,
+		"/Subtype /Form /BBox [0 0 100 100] /Group << /Type /Group /S /Transparency /I true >>",
+		transmute([]u8)string("0 0 0 1 k 0 0 100 100 re f"),
+	)
+	gs_sm := builder_add_obj(&b, fmt.tprintf("<< /Type /ExtGState /SMask << /S /Alpha /G %d 0 R >> >>", sm_g))
+	gs_none := builder_add_obj(&b, "<< /Type /ExtGState /SMask /None >>")
+
+	pat := builder_add_stream(
+		&b,
+		"/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10",
+		transmute([]u8)string("1 0 0 rg 0 0 5 5 re f"),
+	)
+	fn_lin := builder_add_obj(&b, "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 1 0] /N 1 >>")
+	sh_id := builder_add_obj(&b, fmt.tprintf("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function %d 0 R /Extend [true true] >>", fn_lin))
+	grp_form := builder_add_stream(
+		&b,
+		"/Subtype /Form /BBox [0 0 100 100] /Group << /Type /Group /S /Transparency /I true >>",
+		transmute([]u8)string("0.2 0.4 0.8 rg 10 10 30 30 re B"),
+	)
+
+	cs := "q 5 5 90 90 re W n /Sh0 sh /P1 scn 0 0 50 50 re f /GS1 gs 1 0 0 rg 20 20 40 40 re f /GS0 gs 0 1 0 rg 60 60 20 20 re f /GF Do Q"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+	res := fmt.tprintf(
+		"/ExtGState << /GS1 %d 0 R /GS0 %d 0 R >> /Pattern << /P1 %d 0 R >> /Shading << /Sh0 %d 0 R >> /XObject << /GF %d 0 R >>",
+		gs_sm, gs_none, pat, sh_id, grp_form,
+	)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	ir_arena: common.Page_IR_Arena
+	testing.expect_value(t, common.page_ir_arena_init(&ir_arena), nil)
+	defer common.page_ir_arena_destroy(&ir_arena)
+
+	ledger: ir.Display_Ledger
+	testing.expect_value(t, ir.ledger_init(&ledger, &ir_arena, common.Rect{0, 0, 64, 64}, 32, skip_tile_bucketing = true), ir.IR_Error.None)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	opts.ledger = &ledger
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	seen: [ir.Primitive_Kind]int
+	cur := ir.ledger_iter_prims(&ledger)
+	for {
+		v, ok := ir.ledger_prim_cursor_next(&cur)
+		if !ok {
+			break
+		}
+		seen[v.kind] += 1
+	}
+
+	testing.expect(t, seen[.Save_State] >= 2, "Unified ledger recorded Save_State")
+	testing.expect(t, seen[.Restore_State] >= 2, "Unified ledger recorded Restore_State")
+	testing.expect(t, seen[.Clip_Path] >= 2, "Unified ledger recorded Clip_Path")
+	testing.expect(t, seen[.Shading] >= 1, "Unified ledger recorded Shading")
+	testing.expect(t, seen[.Fill_Pattern] >= 1, "Unified ledger recorded Fill_Pattern")
+	testing.expect(t, seen[.Begin_SMask] >= 1 && seen[.End_SMask] >= 1 && seen[.Clear_SMask] >= 1, "Unified ledger recorded Begin/End/Clear SMask")
+	testing.expect(t, seen[.Begin_Group] >= 1 && seen[.End_Group] >= 1, "Unified ledger recorded Begin/End Group")
+	testing.expect(t, seen[.Path_Fill] >= 3 && seen[.Path_Stroke] >= 1, "Unified ledger recorded Path_Fill and Path_Stroke")
+	testing.expect(t, ledger.ctm_count >= 1, "Unified ledger populated CTM table")
+	testing.expect(t, ir.ledger_prim_chunk_count(&ledger) >= 1, "Unified ledger chunk accessor non-empty")
 }
 

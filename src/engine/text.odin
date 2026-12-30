@@ -315,13 +315,16 @@ text_flush_clip :: proc(eng: ^Engine_Context) {
 	pts := make([]gfx.Vec2, len(src.points), eng.arena_alloc)
 	copy(verbs, src.verbs)
 	copy(pts, src.points)
+	clip_path := raster.Path{verbs = verbs, points = pts}
+	flatness := gfx.gstate_current(&eng.gstate_stack).flatness
 	append(&eng.cmds, raster.Render_Cmd{
 		kind     = .Clip_Path,
-		path     = raster.Path{verbs = verbs, points = pts},
+		path     = clip_path,
 		rule     = .Non_Zero,
 		ctm      = gfx.MATRIX_IDENTITY,
-		flatness = gfx.gstate_current(&eng.gstate_stack).flatness,
+		flatness = flatness,
 	})
+	emit_ir_clip_cmd(eng, clip_path, .Non_Zero, flatness, gfx.MATRIX_IDENTITY)
 	raster.path_builder_reset(&ts.clip_pb)
 	ts.has_clip_pb = false
 }
@@ -892,48 +895,55 @@ _emit_glyph_fill :: proc(
 		return
 	}
 	ensure_smask_synced(eng)
-	if ef.fill_is_pattern && ef.fill_shading_pat != nil {
+	cur_gs := gfx.gstate_current(&eng.gstate_stack)
+	cur_ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+	if cur_ef.fill_is_pattern && cur_ef.fill_shading_pat != nil {
+		pat_ctm := gfx.matrix_multiply(cur_ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1])
 		append(&eng.cmds, raster.Render_Cmd{
 			kind                 = .Fill_Shading,
 			path                 = p,
 			rule                 = .Non_Zero,
 			ctm                  = ctm,
-			flatness             = gs.flatness,
-			color                = gfx.RGBA_F64{0, 0, 0, gs.alpha_fill},
-			blend_mode           = gs.blend_mode,
-			alpha_is_shape       = gs.alpha_is_shape,
-			shading              = ef.fill_shading_pat,
+			flatness             = cur_gs.flatness,
+			color                = gfx.RGBA_F64{0, 0, 0, cur_gs.alpha_fill},
+			blend_mode           = cur_gs.blend_mode,
+			alpha_is_shape       = cur_gs.alpha_is_shape,
+			shading              = cur_ef.fill_shading_pat,
 			has_shading_shape    = true,
 			has_pattern_base_ctm = true,
-			pattern_base_ctm     = gfx.matrix_multiply(ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]),
+			pattern_base_ctm     = pat_ctm,
 		})
-	} else if ef.fill_is_pattern && ef.fill_pattern != nil {
-		c_pat := ef.fill_uncol_rgba
-		c_pat.a = gs.alpha_fill
+		emit_ir_shading_draw(eng, cur_ef.fill_shading_pat, ctm, cur_gs.alpha_fill, cur_gs.blend_mode, cur_gs.alpha_is_shape, p, .Non_Zero, true, true, pat_ctm, cur_gs.flatness)
+	} else if cur_ef.fill_is_pattern && cur_ef.fill_pattern != nil {
+		c_pat := cur_ef.fill_uncol_rgba
+		c_pat.a = cur_gs.alpha_fill
+		base_ctm := eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]
 		append(&eng.cmds, raster.Render_Cmd{
 			kind                 = .Fill_Pattern,
 			path                 = p,
 			rule                 = .Non_Zero,
 			ctm                  = ctm,
-			flatness             = gs.flatness,
+			flatness             = cur_gs.flatness,
 			color                = c_pat,
-			blend_mode           = gs.blend_mode,
-			alpha_is_shape       = gs.alpha_is_shape,
-			pattern              = ef.fill_pattern,
+			blend_mode           = cur_gs.blend_mode,
+			alpha_is_shape       = cur_gs.alpha_is_shape,
+			pattern              = cur_ef.fill_pattern,
 			has_pattern_base_ctm = true,
-			pattern_base_ctm     = eng.base_ctm_stack[len(eng.base_ctm_stack) - 1],
+			pattern_base_ctm     = base_ctm,
 		})
+		emit_ir_pattern_draw(eng, p, .Non_Zero, ctm, cur_gs.flatness, c_pat, cur_gs.blend_mode, cur_gs.alpha_is_shape, cur_ef.fill_pattern, true, base_ctm)
 	} else {
 		append(&eng.cmds, raster.Render_Cmd{
 			kind           = .Fill_Path,
 			path           = p,
 			rule           = .Non_Zero,
 			ctm            = ctm,
-			flatness       = gs.flatness,
-			color          = gfx.gstate_resolve_fill_rgba(gs),
-			blend_mode     = gs.blend_mode,
-			alpha_is_shape = gs.alpha_is_shape,
+			flatness       = cur_gs.flatness,
+			color          = gfx.gstate_resolve_fill_rgba(cur_gs),
+			blend_mode     = cur_gs.blend_mode,
+			alpha_is_shape = cur_gs.alpha_is_shape,
 		})
+		emit_ir_path_draw(eng, p, .Path_Fill, .Non_Zero, cur_gs, ctm)
 	}
 }
 
@@ -948,7 +958,8 @@ _emit_glyph_stroke :: proc(
 		return
 	}
 	ensure_smask_synced(eng)
-	dash_src := gfx.gstate_dash_slice(gs)
+	cur_gs := gfx.gstate_current(&eng.gstate_stack)
+	dash_src := gfx.gstate_dash_slice(cur_gs)
 	dash_copy: []f64 = nil
 	if len(dash_src) > 0 {
 		dash_copy = make([]f64, len(dash_src), eng.arena_alloc)
@@ -958,19 +969,20 @@ _emit_glyph_stroke :: proc(
 		kind = .Stroke_Path,
 		path = p,
 		stroke_style = raster.Stroke_Style{
-			line_width   = gs.line_width,
-			line_cap     = gs.line_cap,
-			line_join    = gs.line_join,
-			miter_limit  = gs.miter_limit,
+			line_width   = cur_gs.line_width,
+			line_cap     = cur_gs.line_cap,
+			line_join    = cur_gs.line_join,
+			miter_limit  = cur_gs.miter_limit,
 			dash_pattern = dash_copy,
-			dash_phase   = gs.dash_phase,
+			dash_phase   = cur_gs.dash_phase,
 		},
 		ctm            = ctm,
-		flatness       = gs.flatness,
-		color          = gfx.gstate_resolve_stroke_rgba(gs),
-		blend_mode     = gs.blend_mode,
-		alpha_is_shape = gs.alpha_is_shape,
+		flatness       = cur_gs.flatness,
+		color          = gfx.gstate_resolve_stroke_rgba(cur_gs),
+		blend_mode     = cur_gs.blend_mode,
+		alpha_is_shape = cur_gs.alpha_is_shape,
 	})
+	emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, cur_gs, ctm)
 }
 
 @(private="file")
