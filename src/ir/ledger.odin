@@ -628,12 +628,8 @@ ledger_add_path :: proc(
 		return 0, .Index_Overflow
 	}
 
-	for v in verbs {
-		_paged_append(&l.verbs, v, l.alloc) or_return
-	}
-	for pt in points {
-		_paged_append(&l.points, pt, l.alloc) or_return
-	}
+	_paged_append_slice(&l.verbs, verbs, l.alloc) or_return
+	_paged_append_slice(&l.points, points, l.alloc) or_return
 
 	id := l.path_count
 	next_id, ok := common.checked_add(id, u32(1))
@@ -674,6 +670,20 @@ ledger_get_path_verb :: proc "contextless" (l: ^Display_Ledger, index: u32) -> (
 @(require_results)
 ledger_get_path_point :: proc "contextless" (l: ^Display_Ledger, index: u32) -> (pt: common.Vec2, ok: bool) {
 	return _paged_get(&l.points, index)
+}
+
+ledger_copy_path_verbs :: proc "contextless" (l: ^Display_Ledger, offset: u32, dst: []Path_Verb) -> int {
+	if l == nil {
+		return 0
+	}
+	return _paged_copy_out(&l.verbs, offset, dst)
+}
+
+ledger_copy_path_points :: proc "contextless" (l: ^Display_Ledger, offset: u32, dst: []common.Vec2) -> int {
+	if l == nil {
+		return 0
+	}
+	return _paged_copy_out(&l.points, offset, dst)
 }
 
 // -----------------------------------------------------------------------------
@@ -1547,6 +1557,62 @@ _paged_append :: proc(arr: ^Paged_Array($T, $CAP), val: T, alloc: mem.Allocator)
 	arr.blocks[block_idx].items[slot] = val
 	arr.count = next_idx
 	return .None
+}
+
+@(private="file", require_results)
+_paged_append_slice :: proc(arr: ^Paged_Array($T, $CAP), vals: []T, alloc: mem.Allocator) -> (err: IR_Error) {
+	if len(vals) == 0 {
+		return .None
+	}
+	if len(vals) > int(max(u32)) {
+		return .Index_Overflow
+	}
+	next_idx, ok := common.checked_add(arr.count, u32(len(vals)))
+	if !ok {
+		return .Index_Overflow
+	}
+	last_block := int((next_idx - 1) / u32(CAP))
+	for len(arr.blocks) <= last_block {
+		blk, alloc_err := new(Paged_Block(T, CAP), alloc)
+		if alloc_err != nil {
+			return .Out_Of_Budget
+		}
+		if _, app_err := append(&arr.blocks, blk); app_err != nil {
+			return .Out_Of_Budget
+		}
+	}
+	src_pos := 0
+	dst_idx := arr.count
+	for src_pos < len(vals) {
+		block_idx := int(dst_idx / u32(CAP))
+		slot := int(dst_idx % u32(CAP))
+		take := min(len(vals) - src_pos, CAP - slot)
+		copy(arr.blocks[block_idx].items[slot : slot + take], vals[src_pos : src_pos + take])
+		src_pos += take
+		dst_idx += u32(take)
+	}
+	arr.count = next_idx
+	return .None
+}
+
+@(private="file")
+_paged_copy_out :: proc "contextless" (arr: ^Paged_Array($T, $CAP), offset: u32, dst: []T) -> int {
+	if len(dst) == 0 || offset >= arr.count {
+		return 0
+	}
+	avail := int(arr.count - offset)
+	total := min(len(dst), avail)
+	copied := 0
+	src_idx := offset
+	for copied < total {
+		block_idx := int(src_idx / u32(CAP))
+		slot := int(src_idx % u32(CAP))
+		take := min(total - copied, CAP - slot)
+		copy(dst[copied : copied + take], arr.blocks[block_idx].items[slot : slot + take])
+		copied += take
+		src_idx += u32(take)
+	}
+	return copied
 }
 
 @(private="file", require_results)

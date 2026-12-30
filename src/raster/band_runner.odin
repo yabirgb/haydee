@@ -293,6 +293,23 @@ same_draw_cmd_for_repeat :: #force_inline proc "contextless" (
 }
 
 @(private)
+pow_f64_int :: #force_inline proc "contextless" (base: f64, exp: int) -> f64 {
+	res := 1.0
+	b := base
+	e := exp
+	for e > 0 {
+		if (e & 1) != 0 {
+			res *= b
+		}
+		e >>= 1
+		if e > 0 {
+			b *= b
+		}
+	}
+	return res
+}
+
+@(private)
 sparse_composite_repeated_strips_onto_surf :: proc(
 	sb: ^Sparse_Strip_Band,
 	surf: ^Band_Surface,
@@ -315,7 +332,6 @@ sparse_composite_repeated_strips_onto_surf :: proc(
 	src_r := f32(gfx.clamp01(src_rgba.r))
 	src_g := f32(gfx.clamp01(src_rgba.g))
 	src_b := f32(gfx.clamp01(src_rgba.b))
-	rep_f := f64(repeat_count)
 	y0 := max(sb.win.y0, surf_win.y0)
 	y1 := min(sb.win.y1, surf_win.y1)
 
@@ -345,7 +361,7 @@ sparse_composite_repeated_strips_onto_surf :: proc(
 				if p <= 0.0 {
 					continue
 				}
-				a_eff := f32(1.0 - math.pow(max(1.0 - p, 0.0), rep_f))
+				a_eff := f32(1.0 - pow_f64_int(max(1.0 - p, 0.0), repeat_count))
 				dst_row := surf.pixels[s_base + lx0 : s_base + lx0 + span]
 				ga_row  := surf.group_alpha[s_base + lx0 : s_base + lx0 + span]
 				if a_eff >= 0.999999 {
@@ -383,7 +399,7 @@ sparse_composite_repeated_strips_onto_surf :: proc(
 				if p <= 0.0 {
 					continue
 				}
-				a_eff := f32(1.0 - math.pow(max(1.0 - p, 0.0), rep_f))
+				a_eff := f32(1.0 - pow_f64_int(max(1.0 - p, 0.0), repeat_count))
 				src_pm := simd.f32x4{src_r * a_eff, src_g * a_eff, src_b * a_eff, a_eff}
 				dst_row[i] = simd_blend_normal_premul_pixel(dst_row[i], src_pm, 1.0 - a_eff)
 				ag := ga_row[i]
@@ -1389,6 +1405,7 @@ Persistent_Worker_Arena :: struct {
 Persistent_Task_Arg :: struct {
 	shared:     ^Band_Job_Shared,
 	worker_idx: int,
+	wg:         ^sync.Wait_Group,
 }
 
 @(private)
@@ -1428,6 +1445,7 @@ ensure_persistent_pool :: proc() -> bool {
 			g_band_pool.failed = true
 			return false
 		}
+		workers[i].arena.flags += {.Single_Thread}
 		if s_err := virtual.arena_init_growing(&workers[i].scratch_arena, 1 * mem.Megabyte); s_err != nil {
 			virtual.arena_destroy(&workers[i].arena)
 			for j in 0..<inited_w {
@@ -1438,6 +1456,7 @@ ensure_persistent_pool :: proc() -> bool {
 			g_band_pool.failed = true
 			return false
 		}
+		workers[i].scratch_arena.flags += {.Single_Thread}
 		inited_w += 1
 	}
 	g_band_pool.workers = workers
@@ -1483,6 +1502,9 @@ band_worker_proc :: proc(task: thread.Task) {
 @(private)
 persistent_band_worker_proc :: proc(task: thread.Task) {
 	arg := (^Persistent_Task_Arg)(task.data)
+	defer if arg.wg != nil {
+		sync.wait_group_done(arg.wg)
+	}
 	shared := arg.shared
 	w := &g_band_pool.workers[arg.worker_idx]
 	for {
@@ -1525,7 +1547,7 @@ render_soa_parallel :: proc(
 
 	n_threads := cfg.thread_count
 	if n_threads <= 0 {
-		n_threads = max(os.get_processor_core_count(), 1)
+		n_threads = clamp(os.get_processor_core_count(), 1, 16)
 	}
 	n_threads = min(n_threads, total_bands)
 
@@ -1599,14 +1621,17 @@ render_soa_parallel :: proc(
 	if sync.mutex_try_lock(&g_band_pool.mu) {
 		ok_p := ensure_persistent_pool()
 		if ok_p && n_threads <= len(g_band_pool.workers) {
+			wg: sync.Wait_Group
+			sync.wait_group_add(&wg, n_threads)
 			task_args := make([]Persistent_Task_Arg, n_threads, runtime.heap_allocator())
 			for i in 0..<n_threads {
-				task_args[i] = Persistent_Task_Arg{shared = &shared, worker_idx = i}
+				task_args[i] = Persistent_Task_Arg{shared = &shared, worker_idx = i, wg = &wg}
 				thread.pool_add_task(&g_band_pool.pool, runtime.heap_allocator(), persistent_band_worker_proc, &task_args[i], i)
 			}
 			for task in thread.pool_pop_waiting(&g_band_pool.pool) {
 				thread.pool_do_work(&g_band_pool.pool, task)
 			}
+			sync.wait_group_wait(&wg)
 			done_cnt := 0
 			for done_cnt < n_threads {
 				if _, ok_d := thread.pool_pop_done(&g_band_pool.pool); ok_d {

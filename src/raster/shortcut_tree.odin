@@ -121,7 +121,7 @@ compute_cmd_bbox_for_ctm :: proc(cmd: Render_Cmd, eff_ctm: gfx.Matrix_2D) -> (de
 		if cmd.kind == .Stroke_Path {
 			scale := max(gfx.matrix_max_scale(eff_ctm), 1.0)
 			w := max(cmd.stroke_style.line_width, 1.0)
-			miter := max(cmd.stroke_style.miter_limit, 1.0)
+			miter := max(cmd.stroke_style.miter_limit, 1.0) if cmd.stroke_style.line_join == .Miter else (1.5 if cmd.stroke_style.line_cap == .Square else 1.0)
 			margin := 0.5 * w * scale * miter + 2.0
 			dbb.x0 -= margin
 			dbb.y0 -= margin
@@ -676,9 +676,14 @@ shortcut_query_draw_run_soa :: proc(
 	}
 
 	tile_dead := make([]u8, n_tiles, context.temp_allocator)
-	tile_clip_full := make([]bool, n_tiles, context.temp_allocator)
+	tile_clip_full: []bool
+	if can_occlude {
+		tile_clip_full = make([]bool, n_tiles, context.temp_allocator)
+	}
 	defer delete(tile_dead, context.temp_allocator)
-	defer delete(tile_clip_full, context.temp_allocator)
+	defer if can_occlude {
+		delete(tile_clip_full, context.temp_allocator)
+	}
 
 	live_tiles := 0
 	for ty in 0..<ny {
@@ -697,8 +702,10 @@ shortcut_query_draw_run_soa :: proc(
 					tile_dead[ti] = 1
 					continue
 				}
-				tile_clip_full[ti] = band_clip_rect_is_full(clip, x0, y0, x1, y1)
-			} else {
+				if can_occlude {
+					tile_clip_full[ti] = band_clip_rect_is_full(clip, x0, y0, x1, y1)
+				}
+			} else if can_occlude {
 				tile_clip_full[ti] = true
 			}
 			live_tiles += 1

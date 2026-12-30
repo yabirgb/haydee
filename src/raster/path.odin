@@ -199,6 +199,23 @@ point_to_segment_dist :: proc "contextless" (p, a, b: gfx.Vec2) -> f64 {
 }
 
 @(private)
+point_within_line_tol :: #force_inline proc "contextless" (p, a, b: gfx.Vec2, tol, tol_sq: f64) -> bool {
+	vx := b.x - a.x
+	vy := b.y - a.y
+	len_sq := vx * vx + vy * vy
+	if len_sq <= 1e-24 {
+		dx := p.x - a.x
+		dy := p.y - a.y
+		return dx * dx + dy * dy <= tol_sq
+	}
+	if len_sq > 1e150 {
+		return point_to_segment_dist(p, a, b) <= tol
+	}
+	cross := (p.x - a.x) * vy - (p.y - a.y) * vx
+	return cross * cross <= tol_sq * len_sq
+}
+
+@(private)
 flatten_quad_band :: proc(
 	edges: ^[dynamic]Band_Edge,
 	p0, p1, p2: gfx.Vec2,
@@ -208,6 +225,7 @@ flatten_quad_band :: proc(
 		a, b, c: gfx.Vec2,
 		depth:   u8,
 	}
+	tol_sq := tol * tol
 	stack: [MAX_BEZIER_DEPTH + 1]Item
 	sp := 1
 	stack[0] = Item{p0, p1, p2, 0}
@@ -224,8 +242,7 @@ flatten_quad_band :: proc(
 			continue
 		}
 
-		dist := point_to_segment_dist(it.b, it.a, it.c)
-		if dist <= tol || it.depth >= MAX_BEZIER_DEPTH {
+		if it.depth >= MAX_BEZIER_DEPTH || point_within_line_tol(it.b, it.a, it.c, tol, tol_sq) {
 			emit_edge_clipped_to_band(edges, it.a, it.c, band_w, band_h)
 			continue
 		}
@@ -251,6 +268,7 @@ flatten_cubic_band :: proc(
 		a, b, c, d: gfx.Vec2,
 		depth:      u8,
 	}
+	tol_sq := tol * tol
 	stack: [MAX_BEZIER_DEPTH + 1]Item
 	sp := 1
 	stack[0] = Item{p0, p1, p2, p3, 0}
@@ -267,9 +285,9 @@ flatten_cubic_band :: proc(
 			continue
 		}
 
-		d1 := point_to_segment_dist(it.b, it.a, it.d)
-		d2 := point_to_segment_dist(it.c, it.a, it.d)
-		if max(d1, d2) <= tol || it.depth >= MAX_BEZIER_DEPTH {
+		if it.depth >= MAX_BEZIER_DEPTH ||
+		   (point_within_line_tol(it.b, it.a, it.d, tol, tol_sq) &&
+		    point_within_line_tol(it.c, it.a, it.d, tol, tol_sq)) {
 			emit_edge_clipped_to_band(edges, it.a, it.d, band_w, band_h)
 			continue
 		}
@@ -616,21 +634,33 @@ emit_round_disk :: proc(
 	}
 	n := clamp(int(math.ceil(math.PI * math.sqrt(max(dev_radius, 1.0) * 4.0))), 12, 64)
 	step := (2.0 * math.PI) / f64(n)
-	prev := gfx.Vec2{center.x + radius, center.y}
+	cos_s := math.cos(step)
+	sin_s := math.sin(step)
+	start := gfx.Vec2{center.x + radius, center.y}
 	if !in_device_space {
-		prev = gfx.matrix_transform_point(ctm, prev)
+		start = gfx.matrix_transform_point(ctm, start)
 	}
-	prev.x -= band_x0
-	prev.y -= band_y0
+	start.x -= band_x0
+	start.y -= band_y0
+	prev := start
+	rx := radius
+	ry := 0.0
 
 	for i in 1..=n {
-		ang := f64(i) * step
-		p := gfx.Vec2{center.x + radius * math.cos(ang), center.y + radius * math.sin(ang)}
-		if !in_device_space {
-			p = gfx.matrix_transform_point(ctm, p)
+		p: gfx.Vec2
+		if i == n {
+			p = start
+		} else {
+			nrx := rx * cos_s - ry * sin_s
+			nry := rx * sin_s + ry * cos_s
+			rx, ry = nrx, nry
+			p = gfx.Vec2{center.x + rx, center.y + ry}
+			if !in_device_space {
+				p = gfx.matrix_transform_point(ctm, p)
+			}
+			p.x -= band_x0
+			p.y -= band_y0
 		}
-		p.x -= band_x0
-		p.y -= band_y0
 		emit_edge_clipped_to_band(edges, prev, p, band_w, band_h)
 		prev = p
 	}

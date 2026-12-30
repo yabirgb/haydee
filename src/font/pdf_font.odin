@@ -2290,6 +2290,25 @@ _resolve_color_sfnt_gid :: proc(
 	return nil, nil, false, 0, false
 }
 
+// Fast predicate to avoid per-glyph color-font probes on standard embedded fonts
+// that have no sbix/CBDT/COLR tables.
+font_can_have_color_glyph :: #force_inline proc "contextless" (rf: ^Resolved_Font) -> bool {
+	if rf == nil || rf.subtype == .Type3 {
+		return false
+	}
+	switch rf.embedded_kind {
+	case .CFF, .Type1:
+		return false
+	case .TrueType, .OpenType_CFF:
+		return rf.sfnt.sbix_data != nil ||
+			(rf.sfnt.cbdt_data != nil && rf.sfnt.cblc_data != nil) ||
+			(rf.sfnt.colr_data != nil && rf.sfnt.cpal_data != nil)
+	case .None:
+		return true
+	}
+	return false
+}
+
 // Resolves a color bitmap strike (`sbix` or `CBDT`/`CBLC`) for `(rf, code)` at `ppem`.
 font_resolve_color_bitmap :: proc(
 	rf: ^Resolved_Font,
@@ -2297,6 +2316,17 @@ font_resolve_color_bitmap :: proc(
 	ppem: f64,
 	fallbacks: ^Fallback_Registry,
 ) -> (bm: Color_Bitmap_Glyph, ok: bool) {
+	if rf == nil {
+		return {}, false
+	}
+	if rf.embedded_kind != .None {
+		if rf.embedded_kind != .TrueType && rf.embedded_kind != .OpenType_CFF {
+			return {}, false
+		}
+		if rf.sfnt.sbix_data == nil && (rf.sfnt.cbdt_data == nil || rf.sfnt.cblc_data == nil) {
+			return {}, false
+		}
+	}
 	sf, _, _, gid, found := _resolve_color_sfnt_gid(rf, code, fallbacks)
 	if !found || sf == nil {
 		return {}, false
@@ -2321,6 +2351,17 @@ font_resolve_colr_layers :: proc(
 	fallbacks: ^Fallback_Registry,
 	out_layers: ^[dynamic]COLR_Layer,
 ) -> (sfnt_face: ^SFNT_Font, cff_face: ^CFF_Font, has_cff: bool, ok: bool) {
+	if rf == nil {
+		return nil, nil, false, false
+	}
+	if rf.embedded_kind != .None {
+		if rf.embedded_kind != .TrueType && rf.embedded_kind != .OpenType_CFF {
+			return nil, nil, false, false
+		}
+		if rf.sfnt.colr_data == nil || rf.sfnt.cpal_data == nil {
+			return nil, nil, false, false
+		}
+	}
 	sf, cf, is_cff, gid, found := _resolve_color_sfnt_gid(rf, code, fallbacks)
 	if !found || sf == nil || sf.colr_data == nil || sf.cpal_data == nil {
 		return nil, nil, false, false

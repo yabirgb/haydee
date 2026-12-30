@@ -74,28 +74,18 @@ ir_path_materialize :: proc(
 	if !ok || pd.verb_count == 0 {
 		return {}
 	}
+	#assert(size_of(Path_Verb) == size_of(ir.Path_Verb))
+	#assert(u8(Path_Verb.Move_To) == u8(ir.Path_Verb.Move_To))
+	#assert(u8(Path_Verb.Line_To) == u8(ir.Path_Verb.Line_To))
+	#assert(u8(Path_Verb.Quad_To) == u8(ir.Path_Verb.Quad_To))
+	#assert(u8(Path_Verb.Cubic_To) == u8(ir.Path_Verb.Cubic_To))
+	#assert(u8(Path_Verb.Close) == u8(ir.Path_Verb.Close))
+	#assert(size_of(gfx.Vec2) == size_of(common.Vec2))
+	#assert(offset_of(gfx.Vec2, x) == 0 && offset_of(gfx.Vec2, y) == size_of(f64))
 	verbs := make([]Path_Verb, pd.verb_count, alloc)
 	pts := make([]gfx.Vec2, pd.point_count, alloc)
-	for vi in 0..<pd.verb_count {
-		v, ok_v := ir.ledger_get_path_verb(l, pd.verb_offset + vi)
-		if !ok_v {
-			break
-		}
-		switch v {
-		case .Move_To:  verbs[vi] = .Move_To
-		case .Line_To:  verbs[vi] = .Line_To
-		case .Quad_To:  verbs[vi] = .Quad_To
-		case .Cubic_To: verbs[vi] = .Cubic_To
-		case .Close:    verbs[vi] = .Close
-		}
-	}
-	for pi in 0..<pd.point_count {
-		pt, ok_p := ir.ledger_get_path_point(l, pd.point_offset + pi)
-		if !ok_p {
-			break
-		}
-		pts[pi] = gfx.Vec2{pt.x, pt.y}
-	}
+	_ = ir.ledger_copy_path_verbs(l, pd.verb_offset, transmute([]ir.Path_Verb)verbs)
+	_ = ir.ledger_copy_path_points(l, pd.point_offset, transmute([]common.Vec2)pts)
 	out := Path{verbs = verbs, points = pts}
 	if int(path_id) < len(cache) {
 		cache[path_id] = out

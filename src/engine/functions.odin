@@ -1011,7 +1011,32 @@ eval_pdf_function_with_scratch :: proc(
 	case .Sampled:
 		m := fn.num_inputs
 		n := fn.num_outputs
-		coords: [MAX_FUNCTION_OUTPUTS]f64
+		if m == 1 {
+			d0 := fn.domain[0]
+			d1 := fn.domain[1]
+			x := clamp(gfx.sanitize_f64(inputs[0], d0), d0, d1)
+			e0 := fn.encode[0]
+			e1 := fn.encode[1]
+			c := e0 + ((x - d0) / (d1 - d0)) * (e1 - e0) if d1 > d0 else e0
+			s := fn.size[0]
+			coord := clamp(gfx.sanitize_f64(c, 0.0), 0.0, f64(max(s - 1, 0)))
+			if s <= 1 {
+				for j in 0..<n {
+					outputs[j] = fn.samples[j]
+				}
+			} else {
+				i0 := clamp(int(math.floor(coord)), 0, s - 2)
+				f := clamp(coord - f64(i0), 0.0, 1.0)
+				inv_f := 1.0 - f
+				off0 := i0 * n
+				off1 := off0 + n
+				for j in 0..<n {
+					outputs[j] = inv_f * fn.samples[off0 + j] + f * fn.samples[off1 + j]
+				}
+			}
+			break
+		}
+		coords: [MAX_FUNCTION_OUTPUTS]f64 = ---
 		for i in 0..<m {
 			d0 := fn.domain[2 * i]
 			d1 := fn.domain[2 * i + 1]
@@ -1023,9 +1048,9 @@ eval_pdf_function_with_scratch :: proc(
 		}
 
 		if m <= 8 {
-			idx0: [8]int
-			frac: [8]f64
-			stride: [8]int
+			idx0: [8]int = ---
+			frac: [8]f64 = ---
+			stride: [8]int = ---
 			cur_stride := n
 			for d in 0..<m {
 				stride[d] = cur_stride
@@ -1112,6 +1137,19 @@ eval_pdf_function_with_scratch :: proc(
 		if sc != nil {
 			ps4.eval_scratch_init(sc, &fn.ps_compiled, scratch_alloc)
 			err := ps4.eval_scalar(&fn.ps_compiled, inputs[:fn.num_inputs], outputs[:fn.num_outputs], sc)
+			if err != .None {
+				return false
+			}
+		} else if int(fn.ps_compiled.num_phys_regs) <= 64 && int(fn.ps_compiled.max_dyn_roll_len) <= 64 && fn.ps_compiled.jit.vec_lanes <= 4 {
+			stack_regs: [64]ps4.Simd_Slot = ---
+			stack_dyn: [64]ps4.Simd_Slot = ---
+			stack_jit: [256]u64 = ---
+			local_sc := ps4.Eval_Scratch{
+				regs          = stack_regs[:],
+				dyn_stack_buf = stack_dyn[:],
+				jit_regs      = stack_jit[:],
+			}
+			err := ps4.eval_scalar(&fn.ps_compiled, inputs[:fn.num_inputs], outputs[:fn.num_outputs], &local_sc)
 			if err != .None {
 				return false
 			}

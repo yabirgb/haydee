@@ -163,14 +163,14 @@ point_in_image_regions :: #force_inline proc "contextless" (x, y: i32, regions: 
 	return false
 }
 
-// boost_oklab_contrast_to_wcag adjusts pixel OKLab lightness L toward black or white
-// (whichever achieves target_ratio against bg_srgb) while preserving hue/chroma as much as possible.
-boost_oklab_contrast_to_wcag :: proc "contextless" (fg_srgb, bg_srgb: [3]f32, target_ratio: f32) -> [3]f32 {
-	if wcag_contrast_ratio(fg_srgb, bg_srgb) >= target_ratio {
-		return fg_srgb
+// boost_oklab_contrast_to_wcag_linear adjusts linear-sRGB pixel OKLab lightness L toward black or white
+// (whichever achieves target_ratio against bg_lum) in linear space (zero pow calls in the search loop).
+@(private)
+boost_oklab_contrast_to_wcag_linear :: proc "contextless" (fg_lin: [3]f32, bg_lum: f32, target_ratio: f32) -> [3]f32 {
+	if wcag_contrast_ratio_lum(relative_luminance_linear(fg_lin), bg_lum) >= target_ratio {
+		return fg_lin
 	}
-	bg_lum := relative_luminance_srgb(bg_srgb)
-	lab := srgb_to_oklab(fg_srgb)
+	lab := linear_srgb_to_oklab(fg_lin)
 
 	// Decide direction: darken if background is light (bg_lum > 0.18), lighten if dark
 	darken := bg_lum > 0.18
@@ -182,33 +182,44 @@ boost_oklab_contrast_to_wcag :: proc "contextless" (fg_srgb, bg_srgb: [3]f32, ta
 	}
 
 	// Binary search OKLab L in 12 iterations to hit exact target contrast ratio
-	best := fg_srgb
+	best_lin := fg_lin
 	for iter := 0; iter < 12; iter += 1 {
 		mid := 0.5 * (lo + hi)
 		// Gently taper chroma near extreme L=0/1 so neutral high-contrast inks remain crisp
 		chroma_scale := clamp(1.0 - abs(mid - lab.l) * 0.5, 0.25, 1.0)
-		cand := oklab_to_srgb(OKLab{l = mid, a = lab.a * chroma_scale, b = lab.b * chroma_scale})
-		cr := wcag_contrast_ratio(cand, bg_srgb)
+		cand_lin := oklab_to_linear_srgb(OKLab{l = mid, a = lab.a * chroma_scale, b = lab.b * chroma_scale})
+		cr := wcag_contrast_ratio_lum(relative_luminance_linear(cand_lin), bg_lum)
 		if darken {
 			if cr >= target_ratio {
-				best = cand
+				best_lin = cand_lin
 				lo = mid
 			} else {
 				hi = mid
 			}
 		} else {
 			if cr >= target_ratio {
-				best = cand
+				best_lin = cand_lin
 				hi = mid
 			} else {
 				lo = mid
 			}
 		}
 	}
-	if wcag_contrast_ratio(best, bg_srgb) < target_ratio {
+	if wcag_contrast_ratio_lum(relative_luminance_linear(best_lin), bg_lum) < target_ratio {
 		return [3]f32{0.0, 0.0, 0.0} if darken else [3]f32{1.0, 1.0, 1.0}
 	}
-	return best
+	return best_lin
+}
+
+// boost_oklab_contrast_to_wcag adjusts pixel OKLab lightness L toward black or white
+// (whichever achieves target_ratio against bg_srgb) while preserving hue/chroma as much as possible.
+boost_oklab_contrast_to_wcag :: proc "contextless" (fg_srgb, bg_srgb: [3]f32, target_ratio: f32) -> [3]f32 {
+	fg_lin := srgb_to_linear(fg_srgb)
+	bg_lum := relative_luminance_srgb(bg_srgb)
+	if wcag_contrast_ratio_lum(relative_luminance_linear(fg_lin), bg_lum) >= target_ratio {
+		return fg_srgb
+	}
+	return linear_to_srgb(boost_oklab_contrast_to_wcag_linear(fg_lin, bg_lum, target_ratio))
 }
 
 // apply_perceptual_lens transforms an RGBA framebuffer in-place (stride = width * 4):
@@ -231,7 +242,19 @@ apply_perceptual_lens :: proc(
 		f32(params.paper_bg[1]) / 255.0,
 		f32(params.paper_bg[2]) / 255.0,
 	}
+	bg_lum := relative_luminance_linear(u8_to_linear_srgb([4]u8{params.paper_bg[0], params.paper_bg[1], params.paper_bg[2], 255}))
+	darken := bg_lum > 0.18
 	target := params.target_ratio if params.target_ratio > 1.0 else 7.0
+	search_target := min(target + 0.18, f32(20.9)) if target < 20.9 else target
+
+	// Small direct-mapped RGB cache on stack for repeated non-image ink colors (text/rules).
+	RGB_Cache_Entry :: struct {
+		key:   u32, // 0x01_RR_GG_BB (top bit set = valid)
+		out_r: u8,
+		out_g: u8,
+		out_b: u8,
+	}
+	rgb_cache: [256]RGB_Cache_Entry
 
 	// Fast SIMD batch path when only linear daltonism matrix adjustment without per-pixel photo/WCAG branching is needed?
 	// Here we use SIMD for 4-pixel non-image rows or pixel-exact OKLab when contrast boost is active.
@@ -290,6 +313,13 @@ apply_perceptual_lens :: proc(
 				continue
 			}
 
+			rgb_key := u32(0x01000000) | (u32(px[0]) << 16) | (u32(px[1]) << 8) | u32(px[2])
+			slot := ((u32(px[0]) * 73) ~ (u32(px[1]) * 151) ~ (u32(px[2]) * 283)) & 255
+			if rgb_cache[slot].key == rgb_key {
+				rgba[off], rgba[off+1], rgba[off+2] = rgb_cache[slot].out_r, rgb_cache[slot].out_g, rgb_cache[slot].out_b
+				continue
+			}
+
 			srgb := u8_to_srgb(px)
 			if params.cvd_mode != .None {
 				srgb = compensate_cvd_srgb(srgb, params.cvd_mode, params.cvd_strength)
@@ -299,30 +329,29 @@ apply_perceptual_lens :: proc(
 			dr := srgb[0] - bg_srgb[0]
 			dg := srgb[1] - bg_srgb[1]
 			db := srgb[2] - bg_srgb[2]
+			out: [4]u8
 			if dr*dr + dg*dg + db*db <= 0.004 {
-				out := srgb_to_u8(srgb, px[3])
-				rgba[off], rgba[off+1], rgba[off+2] = out[0], out[1], out[2]
-				continue
-			}
-
-			search_target := min(target + 0.18, f32(20.9)) if target < 20.9 else target
-			boosted := boost_oklab_contrast_to_wcag(srgb, bg_srgb, search_target)
-			out := srgb_to_u8(boosted, px[3])
-			// Verify after 8-bit quantization; nudge toward black/white if u8 rounding dipped below target
-			if wcag_contrast_ratio(u8_to_srgb(out), bg_srgb) < target {
-				darken := relative_luminance_srgb(bg_srgb) > 0.18
-				for step := 0; step < 8 && wcag_contrast_ratio(u8_to_srgb(out), bg_srgb) < target; step += 1 {
-					if darken {
-						if out[0] > 0 { out[0] -= 1 }
-						if out[1] > 0 { out[1] -= 1 }
-						if out[2] > 0 { out[2] -= 1 }
-					} else {
-						if out[0] < 255 { out[0] += 1 }
-						if out[1] < 255 { out[1] += 1 }
-						if out[2] < 255 { out[2] += 1 }
+				out = srgb_to_u8(srgb, px[3])
+			} else {
+				fg_lin := u8_to_linear_srgb(px) if params.cvd_mode == .None else srgb_to_linear(srgb)
+				boosted_lin := boost_oklab_contrast_to_wcag_linear(fg_lin, bg_lum, search_target)
+				out = srgb_to_u8(linear_to_srgb(boosted_lin), px[3])
+				// Verify after 8-bit quantization; nudge toward black/white if u8 rounding dipped below target
+				if wcag_contrast_ratio_lum(relative_luminance_linear(u8_to_linear_srgb(out)), bg_lum) < target {
+					for step := 0; step < 8 && wcag_contrast_ratio_lum(relative_luminance_linear(u8_to_linear_srgb(out)), bg_lum) < target; step += 1 {
+						if darken {
+							if out[0] > 0 { out[0] -= 1 }
+							if out[1] > 0 { out[1] -= 1 }
+							if out[2] > 0 { out[2] -= 1 }
+						} else {
+							if out[0] < 255 { out[0] += 1 }
+							if out[1] < 255 { out[1] += 1 }
+							if out[2] < 255 { out[2] += 1 }
+						}
 					}
 				}
 			}
+			rgb_cache[slot] = RGB_Cache_Entry{key = rgb_key, out_r = out[0], out_g = out[1], out_b = out[2]}
 			rgba[off], rgba[off+1], rgba[off+2] = out[0], out[1], out[2]
 		}
 	}

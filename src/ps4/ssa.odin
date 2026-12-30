@@ -1379,6 +1379,13 @@ compile :: proc(
 	}
 
 	fn.opt_instr_count = count_live_instrs(&fn)
+	max_dyn := u32(64)
+	for &ins in fn.instrs {
+		if ins.op == .Dyn_Roll && ins.extra_len > max_dyn {
+			max_dyn = ins.extra_len
+		}
+	}
+	fn.max_dyn_roll_len = max_dyn
 	if opts.enable_jit {
 		_ = jit_compile_and_verify(&fn, &ast, allocator)
 	}
@@ -1406,13 +1413,8 @@ eval_scratch_init :: proc(scratch: ^Eval_Scratch, fn: ^Compiled_Function, alloca
 		delete(scratch.regs, allocator)
 		scratch.regs = make([]Simd_Slot, need_regs, allocator)
 	}
-	// Reserve enough dynamic stack scratch for Dyn_Roll if ever used
-	need_dyn := 64
-	for &ins in fn.instrs {
-		if ins.op == .Dyn_Roll && int(ins.extra_len) > need_dyn {
-			need_dyn = int(ins.extra_len)
-		}
-	}
+	// Reserve enough dynamic stack scratch for Dyn_Roll if ever used (precomputed at compile time)
+	need_dyn := max(int(fn.max_dyn_roll_len), 64)
 	if len(scratch.dyn_stack_buf) < need_dyn {
 		delete(scratch.dyn_stack_buf, allocator)
 		scratch.dyn_stack_buf = make([]Simd_Slot, need_dyn, allocator)

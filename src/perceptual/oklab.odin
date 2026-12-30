@@ -46,6 +46,24 @@ linear_to_srgb :: proc "contextless" (lin: [3]f32) -> [3]f32 {
 	}
 }
 
+@(private)
+SRGB_U8_TO_LINEAR_LUT: [256]f32
+
+@(init, private="file")
+init_oklab_luts :: proc "contextless" () {
+	for i in 0..<256 {
+		SRGB_U8_TO_LINEAR_LUT[i] = srgb_to_linear_channel(f32(i) / 255.0)
+	}
+}
+
+u8_to_linear_srgb :: #force_inline proc "contextless" (rgba: [4]u8) -> [3]f32 {
+	return [3]f32{
+		SRGB_U8_TO_LINEAR_LUT[rgba[0]],
+		SRGB_U8_TO_LINEAR_LUT[rgba[1]],
+		SRGB_U8_TO_LINEAR_LUT[rgba[2]],
+	}
+}
+
 u8_to_srgb :: #force_inline proc "contextless" (rgba: [4]u8) -> [3]f32 {
 	return [3]f32{f32(rgba[0]) / 255.0, f32(rgba[1]) / 255.0, f32(rgba[2]) / 255.0}
 }
@@ -126,10 +144,12 @@ relative_luminance_srgb :: #force_inline proc "contextless" (srgb: [3]f32) -> f3
 	return relative_luminance_linear(srgb_to_linear(srgb))
 }
 
-wcag_contrast_ratio :: proc "contextless" (fg_srgb, bg_srgb: [3]f32) -> f32 {
-	l1 := relative_luminance_srgb(fg_srgb)
-	l2 := relative_luminance_srgb(bg_srgb)
+wcag_contrast_ratio_lum :: #force_inline proc "contextless" (l1, l2: f32) -> f32 {
 	hi := max(l1, l2)
 	lo := min(l1, l2)
 	return (hi + 0.05) / (lo + 0.05)
+}
+
+wcag_contrast_ratio :: proc "contextless" (fg_srgb, bg_srgb: [3]f32) -> f32 {
+	return wcag_contrast_ratio_lum(relative_luminance_srgb(fg_srgb), relative_luminance_srgb(bg_srgb))
 }

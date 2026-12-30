@@ -255,6 +255,58 @@ mat3_mul_vec3 :: #force_inline proc "contextless" (m: [9]f64, v: [3]f64) -> [3]f
 	}
 }
 
+@(private)
+BRADFORD_CONE_D65: [3]f64
+@(private)
+BRADFORD_D50_TO_D65: [9]f64
+@(private)
+FOGRA39_CORNERS_XYZ_YN: [16][3]f64
+@(private)
+CMYK_BPC_BP: [3]f64
+@(private)
+CMYK_BPC_SCALE: [3]f64
+
+@(init, private="file")
+init_color_tables :: proc "contextless" () {
+	BRADFORD_CONE_D65 = mat3_mul_vec3(BRADFORD_FWD, D65_WHITE)
+
+	// Precompute exact 3x3 Bradford D50 -> D65 matrix: BRADFORD_INV * diag(scale) * BRADFORD_FWD
+	cone_d50 := mat3_mul_vec3(BRADFORD_FWD, D50_WHITE)
+	s0 := BRADFORD_CONE_D65[0] / cone_d50[0]
+	s1 := BRADFORD_CONE_D65[1] / cone_d50[1]
+	s2 := BRADFORD_CONE_D65[2] / cone_d50[2]
+	scaled_fwd := [9]f64{
+		BRADFORD_FWD[0] * s0, BRADFORD_FWD[1] * s0, BRADFORD_FWD[2] * s0,
+		BRADFORD_FWD[3] * s1, BRADFORD_FWD[4] * s1, BRADFORD_FWD[5] * s1,
+		BRADFORD_FWD[6] * s2, BRADFORD_FWD[7] * s2, BRADFORD_FWD[8] * s2,
+	}
+	for r in 0..<3 {
+		for c in 0..<3 {
+			BRADFORD_D50_TO_D65[r * 3 + c] =
+				BRADFORD_INV[r * 3 + 0] * scaled_fwd[0 * 3 + c] +
+				BRADFORD_INV[r * 3 + 1] * scaled_fwd[1 * 3 + c] +
+				BRADFORD_INV[r * 3 + 2] * scaled_fwd[2 * 3 + c]
+		}
+	}
+
+	for idx in 0..<16 {
+		lab := FOGRA39_CORNERS_LAB[idx]
+		xyz := lab_to_xyz(lab[0], lab[1], lab[2], D50_WHITE)
+		FOGRA39_CORNERS_XYZ_YN[idx] = [3]f64{
+			math.pow(max(xyz[0], 0.0), YN_INV_N),
+			math.pow(max(xyz[1], 0.0), YN_INV_N),
+			math.pow(max(xyz[2], 0.0), YN_INV_N),
+		}
+	}
+
+	CMYK_BPC_BP = lab_to_xyz(9.0, 0.0, 0.0, D50_WHITE)
+	CMYK_BPC_SCALE = [3]f64{
+		D50_WHITE[0] / (D50_WHITE[0] - CMYK_BPC_BP[0]),
+		D50_WHITE[1] / (D50_WHITE[1] - CMYK_BPC_BP[1]),
+		D50_WHITE[2] / (D50_WHITE[2] - CMYK_BPC_BP[2]),
+	}
+}
+
 // bradford_adapt_to_d65 chromatically adapts XYZ from src_wp to D65.
 bradford_adapt_to_d65 :: proc "contextless" (xyz: [3]f64, src_wp: [3]f64) -> [3]f64 {
 	wp := src_wp
@@ -267,9 +319,12 @@ bradford_adapt_to_d65 :: proc "contextless" (xyz: [3]f64, src_wp: [3]f64) -> [3]
 	   abs(wp[2] - D65_WHITE[2]) < 1e-7 {
 		return xyz
 	}
+	if wp[0] == D50_WHITE[0] && wp[1] == D50_WHITE[1] && wp[2] == D50_WHITE[2] {
+		return mat3_mul_vec3(BRADFORD_D50_TO_D65, xyz)
+	}
 
 	cone_src := mat3_mul_vec3(BRADFORD_FWD, wp)
-	cone_dst := mat3_mul_vec3(BRADFORD_FWD, D65_WHITE)
+	cone_dst := BRADFORD_CONE_D65
 	cone_xyz := mat3_mul_vec3(BRADFORD_FWD, xyz)
 
 	scale := [3]f64{
@@ -406,11 +461,10 @@ cmyk_to_srgb :: proc "contextless" (c, m, y, k: f64) -> [3]f64 {
 		if w <= 0.0 {
 			continue
 		}
-		lab := FOGRA39_CORNERS_LAB[idx]
-		xyz := lab_to_xyz(lab[0], lab[1], lab[2], D50_WHITE)
-		acc[0] += w * math.pow(max(xyz[0], 0.0), YN_INV_N)
-		acc[1] += w * math.pow(max(xyz[1], 0.0), YN_INV_N)
-		acc[2] += w * math.pow(max(xyz[2], 0.0), YN_INV_N)
+		c_yn := FOGRA39_CORNERS_XYZ_YN[idx]
+		acc[0] += w * c_yn[0]
+		acc[1] += w * c_yn[1]
+		acc[2] += w * c_yn[2]
 	}
 
 	xyz_d50 := [3]f64{
@@ -421,19 +475,13 @@ cmyk_to_srgb :: proc "contextless" (c, m, y, k: f64) -> [3]f64 {
 
 	// ISO 18619 Black-Point Compensation in D50 XYZ:
 	// Source black point is FOGRA39 rich black L*=9, a*=0, b*=0.
-	bp := lab_to_xyz(9.0, 0.0, 0.0, D50_WHITE)
-	denom := [3]f64{
-		D50_WHITE[0] - bp[0],
-		D50_WHITE[1] - bp[1],
-		D50_WHITE[2] - bp[2],
-	}
 	xyz_bpc := [3]f64{
-		max((xyz_d50[0] - bp[0]) * (D50_WHITE[0] / denom[0]), 0.0),
-		max((xyz_d50[1] - bp[1]) * (D50_WHITE[1] / denom[1]), 0.0),
-		max((xyz_d50[2] - bp[2]) * (D50_WHITE[2] / denom[2]), 0.0),
+		max((xyz_d50[0] - CMYK_BPC_BP[0]) * CMYK_BPC_SCALE[0], 0.0),
+		max((xyz_d50[1] - CMYK_BPC_BP[1]) * CMYK_BPC_SCALE[1], 0.0),
+		max((xyz_d50[2] - CMYK_BPC_BP[2]) * CMYK_BPC_SCALE[2], 0.0),
 	}
 
-	xyz_d65 := bradford_adapt_to_d65(xyz_bpc, D50_WHITE)
+	xyz_d65 := mat3_mul_vec3(BRADFORD_D50_TO_D65, xyz_bpc)
 	return xyz_d65_to_srgb(xyz_d65)
 }
 

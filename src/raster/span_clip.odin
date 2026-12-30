@@ -383,9 +383,6 @@ band_clip_apply_rect :: proc(cs: ^Band_Clip_State, rx0, ry0, rx1, ry1: f64) {
 	}
 
 	if cs.kind == .Unclipped || cs.has_exact_rect {
-		if !band_clip_ensure_buffers(cs) {
-			return
-		}
 		new_r := gfx.Rect_F64{x0, y0, x1, y1}
 		if cs.has_exact_rect {
 			new_r = gfx.Rect_F64{

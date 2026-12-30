@@ -53,6 +53,7 @@ Sparse_Strip_Band :: struct {
 	runs:        #soa[dynamic]Sparse_Strip_Run,
 	alpha_pool:  [dynamic]f32,
 	row_scratch: []f32,
+	sm_scratch:  []f32,
 	allocator:   mem.Allocator,
 }
 
@@ -65,6 +66,7 @@ sparse_strip_band_init :: proc(sb: ^Sparse_Strip_Band, max_w, max_h: int, alloca
 		runs        = make(#soa[dynamic]Sparse_Strip_Run, 0, max(h * 4, 64), allocator),
 		alpha_pool  = make([dynamic]f32, 0, max(w * 4, 256), allocator),
 		row_scratch = make([]f32, w, allocator),
+		sm_scratch  = make([]f32, w, allocator),
 		allocator   = allocator,
 	}
 }
@@ -78,6 +80,7 @@ sparse_strip_band_destroy :: proc(sb: ^Sparse_Strip_Band) {
 	delete(sb.runs)
 	delete(sb.alpha_pool)
 	delete(sb.row_scratch, sb.allocator)
+	delete(sb.sm_scratch, sb.allocator)
 	sb^ = {}
 }
 
@@ -95,6 +98,10 @@ sparse_strip_reset_window :: proc(sb: ^Sparse_Strip_Band, win: Surf_Window) {
 	if w > len(sb.row_scratch) {
 		delete(sb.row_scratch, sb.allocator)
 		sb.row_scratch = make([]f32, w, sb.allocator)
+	}
+	if w > len(sb.sm_scratch) {
+		delete(sb.sm_scratch, sb.allocator)
+		sb.sm_scratch = make([]f32, w, sb.allocator)
 	}
 	for r in 0..<h {
 		sb.row_start[r] = 0
@@ -523,8 +530,11 @@ sparse_composite_strips_onto_surf :: proc(
 				}
 				sm_row: []f32 = nil
 				if smask_ref != nil {
-					sm_slice := make([]f32, span, context.temp_allocator)
-					defer delete(sm_slice, context.temp_allocator)
+					if span > len(sb.sm_scratch) {
+						delete(sb.sm_scratch, sb.allocator)
+						sb.sm_scratch = make([]f32, span, sb.allocator)
+					}
+					sm_slice := sb.sm_scratch[:span]
 					smask_ref_fill_row(smask_ref, row, rx0, rx1, sm_slice)
 					sm_row = sm_slice
 				}
@@ -551,8 +561,11 @@ sparse_composite_strips_onto_surf :: proc(
 						composite_coverage_row_win(surf, surf_win.x0, surf_win.y0, surf_w, row, rx0, rx1, sb.row_scratch[:span], nil, src_rgba, alpha_is_shape, blend_mode)
 					}
 				} else {
-					sm_slice := make([]f32, span, context.temp_allocator)
-					defer delete(sm_slice, context.temp_allocator)
+					if span > len(sb.sm_scratch) {
+						delete(sb.sm_scratch, sb.allocator)
+						sb.sm_scratch = make([]f32, span, sb.allocator)
+					}
+					sm_slice := sb.sm_scratch[:span]
 					smask_ref_fill_row(smask_ref, row, rx0, rx1, sm_slice)
 					composite_coverage_row_win(surf, surf_win.x0, surf_win.y0, surf_w, row, rx0, rx1, vals, sm_slice, src_rgba, alpha_is_shape, blend_mode)
 				}
@@ -892,7 +905,10 @@ subpixel_conflate_ensure :: proc(cb: ^Subpixel_Conflation_Buf, band_w, band_h: i
 
 @(private)
 subpixel_conflate_flush :: proc(cb: ^Subpixel_Conflation_Buf, surf: ^Band_Surface, surf_win: Surf_Window) {
-	if cb == nil || !cb.has_data || surf == nil || surf_window_empty(cb.active_win) {
+	if cb == nil {
+		return
+	}
+	if !cb.has_data || surf == nil || surf_window_empty(cb.active_win) {
 		cb.has_data = false
 		cb.active_win = {}
 		cb.line_bb = gfx.RECT_EMPTY

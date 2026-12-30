@@ -409,9 +409,10 @@ Compiled_Function :: struct {
 	phys_merge_then: []u32,
 	phys_merge_else: []u32,
 
-	num_vregs:     u32,
-	num_phys_regs: u32,
-	max_block_depth: int,
+	num_vregs:        u32,
+	num_phys_regs:    u32,
+	max_dyn_roll_len: u32,
+	max_block_depth:  int,
 
 	// Compilation stats (useful for tests & diagnostics)
 	raw_instr_count:  int,

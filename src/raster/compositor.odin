@@ -1,5 +1,6 @@
 package haydee_raster
 
+import "core:math"
 import "core:mem"
 import "core:simd"
 import gfx "../gfx"
@@ -294,16 +295,108 @@ composite_group_onto_parent_win :: proc(
 	}
 	child_has_shape := child.track_shape && !child.alpha_is_shape && len(child.group_shape) >= cn
 	parent_has_shape := parent.track_shape && len(parent.group_shape) >= pn
+	use_exact_rect_clip := use_clip && clip.has_exact_rect
+	if use_exact_rect_clip {
+		rx0 := max(int(math.floor(clip.exact_rect.x0)), x_start)
+		rx1 := min(int(math.ceil(clip.exact_rect.x1)), x_end)
+		ry0 := max(int(math.floor(clip.exact_rect.y0)), y_start)
+		ry1 := min(int(math.ceil(clip.exact_rect.y1)), y_end)
+		if rx0 >= rx1 || ry0 >= ry1 {
+			return
+		}
+		x_start, x_end = rx0, rx1
+		y_start, y_end = ry0, ry1
+	}
+	fast_normal := !parent.knockout && (child.blend_mode == .Normal || child.blend_mode == .Compatible)
 
 	for row in y_start..<y_end {
 		c_row := row - c_oy
 		p_row := row - p_oy
+		row_yc := f64(1.0)
+		row_spans: []Clip_Span
+		span_idx := 0
+		if use_exact_rect_clip {
+			row_yc = gfx.clamp01(min(clip.exact_rect.y1, f64(row + 1)) - max(clip.exact_rect.y0, f64(row)))
+			if row_yc <= 0.0 {
+				continue
+			}
+		} else if use_clip {
+			row_spans = band_clip_active_row(clip, row)
+			if len(row_spans) == 0 {
+				continue
+			}
+		}
+
 		for x in x_start..<x_end {
 			c_idx := c_row * c_w + (x - c_ox)
 			p_idx := p_row * p_w + (x - p_ox)
 			ag := gfx.clamp01(f64(child.group_alpha[c_idx]))
 			fg_raw := f64(child.group_shape[c_idx]) if child_has_shape else ag
 			if ag <= 1e-7 && (!parent.knockout || fg_raw <= 1e-7) {
+				continue
+			}
+
+			clip_cov := 1.0
+			if use_exact_rect_clip {
+				fx := f64(x)
+				xc := gfx.clamp01(min(clip.exact_rect.x1, fx + 1.0) - max(clip.exact_rect.x0, fx))
+				clip_cov = xc * row_yc
+				if clip_cov <= 0.0 {
+					continue
+				}
+			} else if use_clip {
+				xi := i32(x)
+				for span_idx < len(row_spans) && row_spans[span_idx].x1 <= xi {
+					span_idx += 1
+				}
+				if span_idx >= len(row_spans) {
+					break
+				}
+				sp := row_spans[span_idx]
+				if xi < sp.x0 {
+					continue
+				}
+				clip_cov = f64(clip_mask_coverage(sp.mask))
+				if clip_cov <= 0.0 {
+					continue
+				}
+			}
+
+			smask_val := 1.0
+			if smask_ref != nil {
+				smask_val = f64(smask_ref_sample(smask_ref, x, row))
+			} else if has_legacy_smask {
+				smask_val = f64(child.smask_cov[p_idx])
+			}
+
+			if fast_normal {
+				if parent_has_shape {
+					sh := f32(gfx.clamp01(fg_raw * clip_cov))
+					parent.group_shape[p_idx] = parent.group_shape[p_idx] + sh - parent.group_shape[p_idx] * sh
+				}
+				scale := gfx.clamp01(clip_cov * group_alpha * smask_val)
+				eff_alpha := gfx.clamp01(ag * scale)
+				if eff_alpha <= 0.0 {
+					continue
+				}
+				pr, pg, pb_c: f64
+				if child.isolated {
+					px_c := child.pixels[c_idx]
+					pr = clamp(f64(px_c.r), 0.0, ag)
+					pg = clamp(f64(px_c.g), 0.0, ag)
+					pb_c = clamp(f64(px_c.b), 0.0, ag)
+				} else {
+					p_n := child.pixels[c_idx]
+					p_0 := child.initial_backdrop[c_idx]
+					one_minus_ag := 1.0 - ag
+					pr = clamp(f64(p_n.r) - one_minus_ag * f64(p_0.r), 0.0, ag)
+					pg = clamp(f64(p_n.g) - one_minus_ag * f64(p_0.g), 0.0, ag)
+					pb_c = clamp(f64(p_n.b) - one_minus_ag * f64(p_0.b), 0.0, ag)
+				}
+				src_pm := simd.f32x4{f32(pr * scale), f32(pg * scale), f32(pb_c * scale), f32(eff_alpha)}
+				parent.pixels[p_idx] = simd_blend_normal_premul_pixel(parent.pixels[p_idx], src_pm, f32(1.0 - eff_alpha))
+				pag := f64(parent.group_alpha[p_idx])
+				parent.group_alpha[p_idx] = f32(pag + eff_alpha - pag * eff_alpha)
 				continue
 			}
 
@@ -336,17 +429,6 @@ composite_group_onto_parent_win :: proc(
 					gfx.clamp01(p_g.g * inv_ag),
 					gfx.clamp01(p_g.b * inv_ag),
 				}
-			}
-
-			clip_cov := f64(band_clip_row_coverage(clip, row, x)) if use_clip else 1.0
-			if clip_cov <= 0.0 {
-				continue
-			}
-			smask_val := 1.0
-			if smask_ref != nil {
-				smask_val = f64(smask_ref_sample(smask_ref, x, row))
-			} else if has_legacy_smask {
-				smask_val = f64(child.smask_cov[p_idx])
 			}
 
 			if !parent.knockout {

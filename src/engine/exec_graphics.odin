@@ -176,6 +176,7 @@ Engine_Context :: struct {
 	pending_clip:       Clip_Pending,
 
 	ledger:             ^ir.Display_Ledger,
+	root_ledger:        ^ir.Display_Ledger,
 	tile_ledger:        ^ir.Display_Ledger,
 	ir_clip_stack:      [dynamic]u32,
 	unit_rect_path:     raster.Path,
@@ -256,6 +257,7 @@ engine_context_init :: proc(
 	eng^ = Engine_Context{
 		doc            = doc,
 		ledger         = ledger,
+		root_ledger    = ledger,
 		sink           = sink,
 		cur_mcid       = -1,
 		ocg_default_on = true,
@@ -264,10 +266,12 @@ engine_context_init :: proc(
 	if verr := virtual.arena_init_growing(&eng.arena, 2 * mem.Megabyte); verr != nil {
 		return .Out_Of_Memory
 	}
+	eng.arena.flags += {.Single_Thread}
 	if verr2 := virtual.arena_init_growing(&eng.tok_arena, 512 * mem.Kilobyte); verr2 != nil {
 		virtual.arena_destroy(&eng.arena)
 		return .Out_Of_Memory
 	}
+	eng.tok_arena.flags += {.Single_Thread}
 	eng.arena_alloc = virtual.arena_allocator(&eng.arena)
 	eng.tok_alloc = virtual.arena_allocator(&eng.tok_arena)
 
@@ -1940,16 +1944,16 @@ ir_add_path :: proc(eng: ^Engine_Context, p: raster.Path) -> (path_id: u32, path
 	if eng.ledger == nil || len(p.verbs) == 0 {
 		return 0, {}, false
 	}
-	ir_verbs := make([]ir.Path_Verb, len(p.verbs), context.temp_allocator)
-	ir_pts := make([]common.Vec2, len(p.points), context.temp_allocator)
-	defer delete(ir_verbs, context.temp_allocator)
-	defer delete(ir_pts, context.temp_allocator)
-	for v, i in p.verbs {
-		ir_verbs[i] = ir.Path_Verb(v)
-	}
-	for pt, i in p.points {
-		ir_pts[i] = common.Vec2{pt.x, pt.y}
-	}
+	#assert(size_of(raster.Path_Verb) == size_of(ir.Path_Verb))
+	#assert(u8(raster.Path_Verb.Move_To) == u8(ir.Path_Verb.Move_To))
+	#assert(u8(raster.Path_Verb.Line_To) == u8(ir.Path_Verb.Line_To))
+	#assert(u8(raster.Path_Verb.Quad_To) == u8(ir.Path_Verb.Quad_To))
+	#assert(u8(raster.Path_Verb.Cubic_To) == u8(ir.Path_Verb.Cubic_To))
+	#assert(u8(raster.Path_Verb.Close) == u8(ir.Path_Verb.Close))
+	#assert(size_of(gfx.Vec2) == size_of(common.Vec2))
+	#assert(offset_of(gfx.Vec2, x) == 0 && offset_of(gfx.Vec2, y) == size_of(f64))
+	ir_verbs := transmute([]ir.Path_Verb)p.verbs
+	ir_pts := transmute([]common.Vec2)p.points
 	pbbox := raster.path_compute_bbox(p)
 	path_rect = common.Rect{pbbox.x0, pbbox.y0, pbbox.x1, pbbox.y1}
 	pid, perr := ir.ledger_add_path(eng.ledger, ir_verbs, ir_pts, path_rect)
@@ -2320,8 +2324,7 @@ finish_stream_exec_frame :: proc(eng: ^Engine_Context, f: ^Stream_Exec_Frame) {
 		content_stream_reader_destroy(&f.csr)
 	}
 	if f.is_form {
-		cur_prims := int(eng.ledger.prim_count) if eng.ledger != nil else 0
-		if f.owner.num != 0 && !f.has_group && eng.oc_hidden_depth == 0 && cur_prims == f.cmds_before_body {
+		if eng.ledger != nil && f.owner.num != 0 && !f.has_group && eng.oc_hidden_depth == 0 && int(eng.ledger.prim_count) == f.cmds_before_body {
 			eng.empty_forms[f.ref_key] = true
 		}
 		if f.has_group {
@@ -4196,29 +4199,6 @@ pop_graphics_state :: proc(eng: ^Engine_Context) {
 	}
 }
 
-@(private="file")
-STATIC_LINE_VERBS := [2]raster.Path_Verb{.Move_To, .Line_To}
-
-@(private)
-snapshot_current_path :: proc(eng: ^Engine_Context) -> raster.Path {
-	src := raster.path_builder_as_path(&eng.path_builder)
-	if len(src.verbs) == 0 {
-		return {}
-	}
-	if len(src.verbs) == 2 && len(src.points) == 2 &&
-	   src.verbs[0] == .Move_To && src.verbs[1] == .Line_To {
-		pts := make([]gfx.Vec2, 2, eng.arena_alloc)
-		pts[0] = src.points[0]
-		pts[1] = src.points[1]
-		return raster.Path{verbs = STATIC_LINE_VERBS[:], points = pts}
-	}
-	verbs := make([]raster.Path_Verb, len(src.verbs), eng.arena_alloc)
-	pts := make([]gfx.Vec2, len(src.points), eng.arena_alloc)
-	copy(verbs, src.verbs)
-	copy(pts, src.points)
-	return raster.Path{verbs = verbs, points = pts}
-}
-
 @(private)
 emit_ir_path_draw :: proc(
 	eng: ^Engine_Context,
@@ -4228,16 +4208,35 @@ emit_ir_path_draw :: proc(
 	gs: ^gfx.Graphics_State,
 	ctm: gfx.Matrix_2D,
 	fill_override: ^gfx.RGBA_F64 = nil,
+	pre_path_id: u32 = 0,
+	pre_path_rect: common.Rect = {},
+	has_pre_path: bool = false,
 ) {
 	if eng.ledger == nil || len(p.verbs) == 0 {
 		return
 	}
-	path_id, path_rect, ok_p := ir_add_path(eng, p)
-	if !ok_p {
-		return
+	path_id: u32
+	path_rect: common.Rect
+	if has_pre_path {
+		path_id = pre_path_id
+		path_rect = pre_path_rect
+	} else {
+		ok_p: bool
+		path_id, path_rect, ok_p = ir_add_path(eng, p)
+		if !ok_p {
+			return
+		}
 	}
-	fill_c := fill_override^ if fill_override != nil else gfx.gstate_resolve_fill_rgba(gs)
-	strk_c := gfx.gstate_resolve_stroke_rgba(gs)
+	fill_c: gfx.RGBA_F64
+	strk_c: gfx.RGBA_F64
+	if kind == .Path_Fill {
+		fill_c = fill_override^ if fill_override != nil else gfx.gstate_resolve_fill_rgba(gs)
+	} else if kind == .Path_Stroke {
+		strk_c = gfx.gstate_resolve_stroke_rgba(gs)
+	} else {
+		fill_c = fill_override^ if fill_override != nil else gfx.gstate_resolve_fill_rgba(gs)
+		strk_c = gfx.gstate_resolve_stroke_rgba(gs)
+	}
 	style_id, err_s := ir.ledger_add_style(eng.ledger, ir.Style_Input{
 		fill_color     = {f32(fill_c.r), f32(fill_c.g), f32(fill_c.b), f32(fill_c.a)},
 		stroke_color   = {f32(strk_c.r), f32(strk_c.g), f32(strk_c.b), f32(strk_c.a)},
@@ -4279,12 +4278,8 @@ emit_ir_path_draw :: proc(
 
 	// Optional tiled semantic IR mirror when caller supplied a bucketed Display_Ledger
 	if eng.tile_ledger != nil && fill_override == nil {
-		ir_verbs := make([]ir.Path_Verb, len(p.verbs), context.temp_allocator)
-		ir_pts := make([]common.Vec2, len(p.points), context.temp_allocator)
-		defer delete(ir_verbs, context.temp_allocator)
-		defer delete(ir_pts, context.temp_allocator)
-		for v, i in p.verbs { ir_verbs[i] = ir.Path_Verb(v) }
-		for pt, i in p.points { ir_pts[i] = common.Vec2{pt.x, pt.y} }
+		ir_verbs := transmute([]ir.Path_Verb)p.verbs
+		ir_pts := transmute([]common.Vec2)p.points
 		if tpid, tperr := ir.ledger_add_path(eng.tile_ledger, ir_verbs, ir_pts, path_rect); tperr == .None {
 			if tsid, tserr := ir.ledger_add_style(eng.tile_ledger, ir.Style_Input{
 				fill_color     = {f32(fill_c.r), f32(fill_c.g), f32(fill_c.b), f32(fill_c.a)},
@@ -4310,7 +4305,7 @@ emit_ir_path_draw :: proc(
 paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fill_Rule, do_stroke: bool) {
 	gs := gfx.gstate_current(&eng.gstate_stack)
 	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
-	p := snapshot_current_path(eng)
+	p := raster.path_builder_as_path(&eng.path_builder)
 
 	if len(p.verbs) > 0 && eng.oc_hidden_depth == 0 && !(eng.group_depth > 0 && eng.group_prim_count >= MAX_GROUP_PRIMS) {
 		if eng.group_depth > 0 {
@@ -4360,12 +4355,10 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 
 	if eng.pending_clip != .None && len(p.verbs) > 0 {
 		if !do_fill && !do_stroke && len(p.verbs) > MAX_CLIP_VERBS {
-			// Bound pathological multi-million-point clip paths (e.g. recorte_millones) cleanly
-			clipped_verbs := make([]raster.Path_Verb, MAX_CLIP_VERBS, eng.arena_alloc)
-			copy(clipped_verbs, p.verbs[:MAX_CLIP_VERBS - 1])
-			clipped_verbs[MAX_CLIP_VERBS - 1] = .Close
+			// Bound pathological multi-million-point clip paths (e.g. recorte_millones) in-place before reset
+			eng.path_builder.verbs[MAX_CLIP_VERBS - 1] = .Close
 			pt_cap := min(len(p.points), MAX_CLIP_VERBS)
-			p.verbs = clipped_verbs
+			p.verbs = eng.path_builder.verbs[:MAX_CLIP_VERBS]
 			p.points = p.points[:pt_cap]
 		}
 		clip_rule := raster.Fill_Rule.Non_Zero if eng.pending_clip == .Non_Zero else raster.Fill_Rule.Even_Odd

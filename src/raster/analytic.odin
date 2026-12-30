@@ -45,7 +45,8 @@ scanline_scratch_destroy :: proc(s: ^Scanline_Scratch) {
 
 @(private)
 even_odd_triangle_cov :: #force_inline proc "contextless" (w: f64) -> f64 {
-	m := math.mod(abs(w), 2.0)
+	v := abs(w)
+	m := v - 2.0 * math.floor(0.5 * v)
 	if m > 1.0 {
 		return gfx.clamp01(2.0 - m)
 	}
@@ -562,18 +563,21 @@ rasterize_band_edges_window :: proc(
 	row_edges := make(#soa[dynamic]Band_Edge, 0, min(len(edges), 256), context.temp_allocator)
 	defer delete(row_edges)
 
-	dense_edges := make(#soa[dynamic]Dense_Edge, 0, 0, context.temp_allocator)
-	defer delete(dense_edges)
-	dense_crossings := make(#soa[dynamic]Dense_Crossing, 0, 128, context.temp_allocator)
-	defer delete(dense_crossings)
-	dense_sorted := make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
-	defer delete(dense_sorted)
-	radix_tmp := make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
-	defer delete(radix_tmp)
-	dense_offsets := make([]int, 5 * vw + 1, context.temp_allocator)
-	defer delete(dense_offsets, context.temp_allocator)
-	dense_ys := make([dynamic]f64, 0, 96, context.temp_allocator)
-	defer delete(dense_ys)
+	dense_inited := false
+	dense_edges: #soa[dynamic]Dense_Edge
+	dense_crossings: #soa[dynamic]Dense_Crossing
+	dense_sorted: #soa[dynamic]Dense_Crossing
+	radix_tmp: #soa[dynamic]Dense_Crossing
+	dense_offsets: []int
+	dense_ys: [dynamic]f64
+	defer if dense_inited {
+		delete(dense_edges)
+		delete(dense_crossings)
+		delete(dense_sorted)
+		delete(radix_tmp)
+		delete(dense_offsets, context.temp_allocator)
+		delete(dense_ys)
+	}
 
 	bucket_head: []int
 	edge_next: []int
@@ -654,9 +658,17 @@ rasterize_band_edges_window :: proc(
 			}
 			ex0 := re_x0[ri]
 			ex1 := re_x1[ri]
-			inv_dy := 1.0 / (ey1 - ey0)
-			sx0 := ex0 if sy0 == ey0 else (ex0 + (sy0 - ey0) * (ex1 - ex0) * inv_dy)
-			sx1 := ex1 if sy1 == ey1 else (ex0 + (sy1 - ey0) * (ex1 - ex0) * inv_dy)
+			sx0 := ex0
+			sx1 := ex1
+			if sy0 != ey0 || sy1 != ey1 {
+				slope := (ex1 - ex0) / (ey1 - ey0)
+				if sy0 != ey0 {
+					sx0 = ex0 + (sy0 - ey0) * slope
+				}
+				if sy1 != ey1 {
+					sx1 = ex0 + (sy1 - ey0) * slope
+				}
+			}
 			accumulate_row_segment(scratch, &start_winding, sx0, sy0, sx1, sy1, re_dr[ri], vx0, vw)
 		}
 
@@ -669,6 +681,15 @@ rasterize_band_edges_window :: proc(
 		}
 
 		if has_dense {
+			if !dense_inited {
+				dense_edges = make(#soa[dynamic]Dense_Edge, 0, 0, context.temp_allocator)
+				dense_crossings = make(#soa[dynamic]Dense_Crossing, 0, 128, context.temp_allocator)
+				dense_sorted = make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
+				radix_tmp = make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
+				dense_offsets = make([]int, 5 * vw + 1, context.temp_allocator)
+				dense_ys = make([dynamic]f64, 0, 96, context.temp_allocator)
+				dense_inited = true
+			}
 			rasterize_dense_row_fallback(row_edges[:], row_y0, row_y1, rule, vx0, vw, scratch, row_out, &dense_edges, &dense_crossings, &dense_sorted, &radix_tmp, dense_offsets, &dense_ys)
 		} else {
 			w := start_winding

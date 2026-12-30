@@ -497,6 +497,7 @@ default_engine_page_sampler :: proc(
 	opts.thread_count = 1
 	opts.band_height = 256
 	opts.semantic_sink = &sink
+	opts.skip_raster = !sctx.measure_bg
 
 	fb: raster.Framebuffer
 	_, rerr := eng.session_render_page(&sctx.session, doc, &pg, &fb, opts)
@@ -504,7 +505,9 @@ default_engine_page_sampler :: proc(
 		eng.semantic_sink_destroy(&sink)
 		return {}, false
 	}
-	defer raster.framebuffer_destroy(&fb, sctx.allocator)
+	defer if !opts.skip_raster {
+		raster.framebuffer_destroy(&fb, sctx.allocator)
+	}
 
 	if sctx.measure_bg {
 		for &sp in sink.spans {

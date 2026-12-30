@@ -99,7 +99,6 @@ Band_Pattern_Memo :: struct {
 band_pattern_memo_init :: proc(m: ^Band_Pattern_Memo, allocator := context.allocator) {
 	m^ = Band_Pattern_Memo{
 		allocator = allocator,
-		entries   = make(map[Band_Pattern_Key]Band_Pattern_Entry, 32, allocator),
 	}
 }
 
@@ -923,6 +922,9 @@ render_pattern_fill_onto_surface :: proc(
 			if e1 == nil && e2 == nil {
 				copy(px_copy, pat_surf.pixels)
 				copy(ga_copy, pat_surf.group_alpha)
+				if cap(ctx.band_memo.entries) == 0 {
+					ctx.band_memo.entries = make(map[Band_Pattern_Key]Band_Pattern_Entry, 32, ctx.band_memo.allocator)
+				}
 				ctx.band_memo.entries[memo_key] = Band_Pattern_Entry{
 					covered_rect = vis_dev,
 					pixels       = px_copy,

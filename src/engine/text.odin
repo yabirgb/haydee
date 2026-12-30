@@ -4,6 +4,7 @@ import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
 import codec "../codec"
+import common "../common"
 import font "../font"
 import gfx "../gfx"
 import pdf "../pdf"
@@ -30,9 +31,12 @@ Glyph_Cache_Key :: struct {
 }
 
 Cached_Glyph_Path :: struct {
-	path:        raster.Path,
-	bbox_1pt:    gfx.Rect_F64,
-	has_outline: bool,
+	path:         raster.Path,
+	bbox_1pt:     gfx.Rect_F64,
+	has_outline:  bool,
+	has_ir_path:  bool,
+	ir_path_id:   u32,
+	ir_path_rect: common.Rect,
 }
 
 Font_Res_Cache_Key :: struct {
@@ -264,20 +268,22 @@ semantic_sink_record_image :: proc(eng: ^Engine_Context, gs: ^gfx.Graphics_State
 
 // Text_Engine_State tracks ISO 32000-1 §9.3–9.4 text object matrices and text clipping accumulation.
 Text_Engine_State :: struct {
-	in_text_obj:     bool,
-	tm:              gfx.Matrix_2D,
-	tlm:             gfx.Matrix_2D,
-	clip_pb:         raster.Path_Builder,
-	has_clip_pb:     bool,
-	scratch_outline: font.Outline,
-	has_scratch:     bool,
+	in_text_obj:         bool,
+	tm:                  gfx.Matrix_2D,
+	tlm:                 gfx.Matrix_2D,
+	clip_pb:             raster.Path_Builder,
+	has_clip_pb:         bool,
+	scratch_outline:     font.Outline,
+	has_scratch:         bool,
+	colr_layers_scratch: [dynamic]font.COLR_Layer,
 }
 
 text_state_init :: proc(ts: ^Text_Engine_State, arena_alloc, std_alloc: mem.Allocator) {
 	ts^ = Text_Engine_State{
-		in_text_obj = false,
-		tm          = gfx.MATRIX_IDENTITY,
-		tlm         = gfx.MATRIX_IDENTITY,
+		in_text_obj         = false,
+		tm                  = gfx.MATRIX_IDENTITY,
+		tlm                 = gfx.MATRIX_IDENTITY,
+		colr_layers_scratch = make([dynamic]font.COLR_Layer, 0, 8, std_alloc),
 	}
 	raster.path_builder_init(&ts.clip_pb, arena_alloc)
 	font.outline_init(&ts.scratch_outline, std_alloc)
@@ -299,6 +305,8 @@ text_state_destroy :: proc(ts: ^Text_Engine_State) {
 		font.outline_destroy(&ts.scratch_outline)
 		ts.has_scratch = false
 	}
+	delete(ts.colr_layers_scratch)
+	ts.colr_layers_scratch = nil
 	ts.in_text_obj = false
 	ts.has_clip_pb = false
 }
@@ -671,14 +679,22 @@ _text_show_bytes :: proc(eng: ^Engine_Context, raw: []u8) {
 	capture_sem := eng.sink != nil && eng.oc_hidden_depth == 0
 	sem_buf: [dynamic]u8
 	sem_bbox := gfx.RECT_EMPTY
-	sem_start_pt := gfx.matrix_transform_point(gfx.matrix_multiply(t_text, gfx.matrix_multiply(ts.tm, gs.ctm)), gfx.Vec2{0, 0})
+	sem_start_pt: gfx.Vec2
 	sem_missing_tu := false
 	if capture_sem {
+		sem_start_pt = gfx.matrix_transform_point(gfx.matrix_multiply(t_text, gfx.matrix_multiply(ts.tm, gs.ctm)), gfx.Vec2{0, 0})
 		sem_buf = make([dynamic]u8, 0, len(raw) * 2, context.temp_allocator)
 	}
 	defer if capture_sem {
 		delete(sem_buf)
 	}
+
+	// Hoist loop-invariant scale computations (glyph advancement only translates ts.tm; t_v is pure translation).
+	ctm_max_scale := gfx.matrix_max_scale(gs.ctm)
+	ppem := abs(t_fs) * ctm_max_scale
+	base_t_rm := gfx.matrix_multiply(gfx.matrix_multiply(t_text, ts.tm), gs.ctm)
+	subpixel_elide := rf.subtype != .Type3 && !has_clip && gfx.matrix_max_scale(base_t_rm) < 0.02
+	can_have_color := font.font_can_have_color_glyph(rf)
 
 	pos := 0
 	for pos < len(raw) {
@@ -690,10 +706,11 @@ _text_show_bytes :: proc(eng: ^Engine_Context, raw: []u8) {
 		pos += used
 
 		adv_text := font.font_code_advance_text(rf, code, eng.fallbacks)
-		v_orig   := font.font_code_vertical_origin_text(rf, code)
-		t_v := gfx.Matrix_2D{1, 0, 0, 1, v_orig.x, v_orig.y} if vertical else gfx.MATRIX_IDENTITY
-
-		t_glyph_to_user := gfx.matrix_multiply(t_v, gfx.matrix_multiply(t_text, ts.tm))
+		t_glyph_to_user := gfx.matrix_multiply(t_text, ts.tm)
+		if vertical {
+			v_orig := font.font_code_vertical_origin_text(rf, code)
+			t_glyph_to_user = gfx.matrix_multiply(gfx.Matrix_2D{1, 0, 0, 1, v_orig.x, v_orig.y}, t_glyph_to_user)
+		}
 		t_rm := gfx.matrix_multiply(t_glyph_to_user, gs.ctm)
 
 		// Capture Unicode + bbox for Semantic_Sink if active
@@ -720,15 +737,13 @@ _text_show_bytes :: proc(eng: ^Engine_Context, raw: []u8) {
 		}
 
 		// Render glyph (ISO 32000-1 §9.3.6: Tr does not affect Type 3 fonts; elide subpixel < 0.02px outline draws).
-		subpixel_elide := rf.subtype != .Type3 && !has_clip && gfx.matrix_max_scale(t_rm) < 0.02
 		if rf.subtype == .Type3 {
 			if eng.oc_hidden_depth == 0 {
 				_exec_type3_glyph(eng, rf, code.bytes[0], t_glyph_to_user)
 			}
 		} else if !subpixel_elide && (mode != .Invisible || has_clip) && eng.ledger != nil && int(eng.ledger.prim_count) < MAX_RENDER_CMDS {
-			ppem := abs(t_fs) * gfx.matrix_max_scale(gs.ctm)
 			emitted_color := false
-			if eng.oc_hidden_depth == 0 && has_fill && !has_clip {
+			if can_have_color && eng.oc_hidden_depth == 0 && has_fill && !has_clip {
 				emitted_color = _try_emit_color_glyph(eng, rf, code, ppem, t_rm, gs, ef)
 			}
 			if !emitted_color {
@@ -736,7 +751,7 @@ _text_show_bytes :: proc(eng: ^Engine_Context, raw: []u8) {
 				if ok_gp && glyph_path.has_outline {
 					if eng.oc_hidden_depth == 0 {
 						if has_fill && !has_stroke {
-							_emit_glyph_fill(eng, glyph_path.path, t_rm, gs, ef)
+							_emit_glyph_fill(eng, glyph_path.path, t_rm, gs, ef, glyph_path)
 						} else if has_stroke {
 							user_path := _transform_path_to_arena(eng.arena_alloc, glyph_path.path, t_glyph_to_user)
 							if has_fill {
@@ -885,6 +900,13 @@ _get_or_extract_glyph_path :: proc(
 		bbox_1pt    = bb,
 		has_outline = len(path.verbs) > 0,
 	}
+	if res.has_outline && eng.ledger != nil && eng.ledger == eng.root_ledger {
+		if pid, prect, ok_pid := ir_add_path(eng, path); ok_pid {
+			res.has_ir_path = true
+			res.ir_path_id = pid
+			res.ir_path_rect = prect
+		}
+	}
 	eng.glyph_path_cache[key] = res
 	return res, true
 }
@@ -948,12 +970,12 @@ _try_emit_color_glyph :: proc(
 	}
 
 	// 2. COLR v0 + CPAL layered vector glyphs
-	layers := make([dynamic]font.COLR_Layer, 0, 8, context.temp_allocator)
-	defer delete(layers)
-	if sfnt_face, cff_face, has_cff, ok_colr := font.font_resolve_colr_layers(rf, code, eng.fallbacks, &layers); ok_colr {
+	layers := &eng.text_state.colr_layers_scratch
+	clear(layers)
+	if sfnt_face, cff_face, has_cff, ok_colr := font.font_resolve_colr_layers(rf, code, eng.fallbacks, layers); ok_colr {
 		out := &eng.text_state.scratch_outline
 		emitted_any := false
-		for layer in layers {
+		for layer in layers^ {
 			if font.font_extract_sfnt_gid_outline(sfnt_face, cff_face, has_cff, layer.gid, out, ppem, .Auto_Fallback) != .None {
 				continue
 			}
@@ -1002,6 +1024,7 @@ _emit_glyph_fill :: proc(
 	ctm: gfx.Matrix_2D,
 	gs: ^gfx.Graphics_State,
 	ef: ^Engine_State_Frame,
+	cached: Cached_Glyph_Path = {},
 ) {
 	if gs.alpha_fill <= 0.0 || len(p.verbs) == 0 || eng.ledger == nil || int(eng.ledger.prim_count) >= MAX_RENDER_CMDS {
 		return
@@ -1018,7 +1041,8 @@ _emit_glyph_fill :: proc(
 		base_ctm := eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]
 		emit_ir_pattern_draw(eng, p, .Non_Zero, ctm, cur_gs.flatness, c_pat, cur_gs.blend_mode, cur_gs.alpha_is_shape, cur_ef.fill_pattern, true, base_ctm)
 	} else {
-		emit_ir_path_draw(eng, p, .Path_Fill, .Non_Zero, cur_gs, ctm)
+		use_cached := cached.has_ir_path && eng.ledger == eng.root_ledger
+		emit_ir_path_draw(eng, p, .Path_Fill, .Non_Zero, cur_gs, ctm, nil, cached.ir_path_id, cached.ir_path_rect, use_cached)
 	}
 }
 

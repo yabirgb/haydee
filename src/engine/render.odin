@@ -19,6 +19,7 @@ Page_Render_Options :: struct {
 	render_annots:  bool,
 	ledger:         ^ir.Display_Ledger,
 	semantic_sink:  ^Semantic_Sink, // Optional single-pass text/rule/image extractor (nil by default)
+	skip_raster:    bool,           // When true, execute streams into semantic_sink only without allocating/rasterizing fb
 }
 
 Render_Session :: struct {
@@ -352,8 +353,10 @@ _render_page_impl :: proc(
 		return {}, .Invalid_Page
 	}
 
-	if raster.framebuffer_alloc(fb, dims.width_px, dims.height_px, .Straight_RGBA8, allocator) != .None {
-		return {}, .Out_Of_Memory
+	if !opts.skip_raster {
+		if raster.framebuffer_alloc(fb, dims.width_px, dims.height_px, .Straight_RGBA8, allocator) != .None {
+			return {}, .Out_Of_Memory
+		}
 	}
 
 	if opts.semantic_sink != nil {
@@ -374,7 +377,7 @@ _render_page_impl :: proc(
 	local_ir_arena: common.Page_IR_Arena
 	local_ledger: ir.Display_Ledger
 	owns_local_ir := false
-	if active_ledger == nil || active_ledger.bucket_on_emit {
+	if !opts.skip_raster && (active_ledger == nil || active_ledger.bucket_on_emit) {
 		if active_ledger != nil && active_ledger.bucket_on_emit {
 			tile_ledger = active_ledger
 		}
@@ -408,7 +411,9 @@ _render_page_impl :: proc(
 		opts.semantic_sink,
 	)
 	if init_err != .None {
-		raster.framebuffer_destroy(fb, allocator)
+		if !opts.skip_raster {
+			raster.framebuffer_destroy(fb, allocator)
+		}
 		return {}, init_err
 	}
 	eng.tile_ledger = tile_ledger
@@ -428,10 +433,12 @@ _render_page_impl :: proc(
 		exec_page_annotations(&eng, page)
 	}
 
-	_, rerr := raster.render_ledger_parallel(fb, active_ledger, cfg)
-	if rerr != .None {
-		raster.framebuffer_destroy(fb, allocator)
-		return {}, .Render_Failed
+	if !opts.skip_raster {
+		_, rerr := raster.render_ledger_parallel(fb, active_ledger, cfg)
+		if rerr != .None {
+			raster.framebuffer_destroy(fb, allocator)
+			return {}, .Render_Failed
+		}
 	}
 
 	return dims, .None

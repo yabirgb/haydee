@@ -685,7 +685,24 @@ _supports_dct_coeffs :: proc "contextless" (ft: image.JPEG_Marker) -> bool {
 }
 
 @(private="file")
-_build_dct_downsample_table :: proc($OUT: int) -> [OUT][8]f32 {
+_DCT_DOWNSAMPLE_TBL_1: [1][8]f32
+@(private="file")
+_DCT_DOWNSAMPLE_TBL_2: [2][8]f32
+@(private="file")
+_DCT_DOWNSAMPLE_TBL_4: [4][8]f32
+@(private="file")
+_DCT_DOWNSAMPLE_TBL_8: [8][8]f32
+
+@(init, private="file")
+_init_dct_downsample_tables :: proc "contextless" () {
+	_DCT_DOWNSAMPLE_TBL_1 = _build_dct_downsample_table(1)
+	_DCT_DOWNSAMPLE_TBL_2 = _build_dct_downsample_table(2)
+	_DCT_DOWNSAMPLE_TBL_4 = _build_dct_downsample_table(4)
+	_DCT_DOWNSAMPLE_TBL_8 = _build_dct_downsample_table(8)
+}
+
+@(private="file")
+_build_dct_downsample_table :: proc "contextless" ($OUT: int) -> [OUT][8]f32 {
 	// Exact block-average of 8-point orthonormal IDCT over groups of 8/OUT adjacent pixels.
 	tbl: [OUT][8]f32
 	group := 8 / OUT
@@ -705,6 +722,30 @@ _build_dct_downsample_table :: proc($OUT: int) -> [OUT][8]f32 {
 }
 
 @(private="file")
+_get_dct_downsample_table :: #force_inline proc "contextless" ($OUT: int) -> ^[OUT][8]f32 {
+	when OUT == 1 {
+		return &_DCT_DOWNSAMPLE_TBL_1
+	} else when OUT == 2 {
+		return &_DCT_DOWNSAMPLE_TBL_2
+	} else when OUT == 4 {
+		return &_DCT_DOWNSAMPLE_TBL_4
+	} else {
+		return &_DCT_DOWNSAMPLE_TBL_8
+	}
+}
+
+@(private="file")
+_dct_clamp_sample :: #force_inline proc "contextless" (v: f32, maxval: i32) -> i32 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= f32(maxval) {
+		return maxval
+	}
+	return i32(v)
+}
+
+@(private="file")
 _dct_block_to_patch_rect :: proc(
 	coeffs: []i16,
 	quant: ^[64]u16,
@@ -717,28 +758,40 @@ _dct_block_to_patch_rect :: proc(
 ) {
 	when OUT_W == 1 && OUT_H == 1 {
 		dc := f32(coeffs[0]) * f32(quant[0]) * 0.125 + center
-		out[0] = clamp(i32(math.floor(f64(dc))), 0, maxval)
+		out[0] = _dct_clamp_sample(dc, maxval)
 	} else {
-		tbl_x := _build_dct_downsample_table(OUT_W)
-		tbl_y := _build_dct_downsample_table(OUT_H)
+		tbl_x := _get_dct_downsample_table(OUT_W)
+		tbl_y := _get_dct_downsample_table(OUT_H)
 		tmp: [8][OUT_W]f32
-		for r in 0 ..< 8 {
+		#no_bounds_check for r in 0 ..< 8 {
+			row_off := r * 8
+			deq: [8]f32
+			nonzero := false
+			for u in 0 ..< 8 {
+				c := coeffs[row_off + u]
+				if c != 0 {
+					deq[u] = f32(c) * f32(quant[row_off + u])
+					nonzero = true
+				}
+			}
+			if !nonzero {
+				continue
+			}
 			for j in 0 ..< OUT_W {
 				acc: f32 = 0
 				for u in 0 ..< 8 {
-					deq := f32(coeffs[r * 8 + u]) * f32(quant[r * 8 + u])
-					acc += deq * tbl_x[j][u]
+					acc += deq[u] * tbl_x[j][u]
 				}
 				tmp[r][j] = acc
 			}
 		}
-		for i in 0 ..< OUT_H {
+		#no_bounds_check for i in 0 ..< OUT_H {
 			for j in 0 ..< OUT_W {
 				acc: f32 = center
 				for v in 0 ..< 8 {
 					acc += tmp[v][j] * tbl_y[i][v]
 				}
-				out[i * out_stride + j] = clamp(i32(math.floor(f64(acc))), 0, maxval)
+				out[i * out_stride + j] = _dct_clamp_sample(acc, maxval)
 			}
 		}
 	}

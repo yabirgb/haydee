@@ -446,23 +446,67 @@ csr_next_byte :: proc(r: ^Content_Stream_Reader) -> (u8, bool) {
 	return b, true
 }
 
+@(private="file", rodata)
+PDF_CHAR_CLASS := [256]u8{
+	0    = 1, '\t' = 1, '\n' = 1, '\f' = 1, '\r' = 1, ' ' = 1,
+	'('  = 2, ')'  = 2, '<'  = 2, '>'  = 2, '['  = 2, ']' = 2,
+	'{'  = 2, '}'  = 2, '/'  = 2, '%'  = 2,
+}
+
 @(private)
 is_pdf_ws :: #force_inline proc "contextless" (b: u8) -> bool {
-	return b == 0 || b == '\t' || b == '\n' || b == '\f' || b == '\r' || b == ' '
+	return PDF_CHAR_CLASS[b] == 1
 }
 
 @(private)
 is_pdf_delim :: #force_inline proc "contextless" (b: u8) -> bool {
-	switch b {
-	case '(', ')', '<', '>', '[', ']', '{', '}', '/', '%':
-		return true
-	}
-	return false
+	return PDF_CHAR_CLASS[b] == 2
 }
 
 @(private)
 csr_skip_ws_and_comments :: proc(r: ^Content_Stream_Reader) {
 	for {
+		// Fast slice scan when reading directly from cur_buf without pushback/pending_sep
+		if len(r.pushback) == 0 && !r.pending_sep && r.cur_pos < r.cur_len {
+			buf := r.cur_buf
+			pos := r.cur_pos
+			lim := r.cur_len
+			#no_bounds_check for pos < lim {
+				b := buf[pos]
+				if PDF_CHAR_CLASS[b] == 1 {
+					pos += 1
+					continue
+				}
+				if b == '%' {
+					pos += 1
+					for pos < lim {
+						cb := buf[pos]
+						pos += 1
+						if cb == '\n' || cb == '\r' {
+							break
+						}
+					}
+					if pos >= lim {
+						// Comment reached end of current buffer; continue via slow path in case stream continues
+						r.cur_pos = pos
+						for {
+							cb, ok2 := csr_next_byte(r)
+							if !ok2 || cb == '\n' || cb == '\r' {
+								break
+							}
+						}
+						break
+					}
+					continue
+				}
+				r.cur_pos = pos
+				return
+			}
+			if pos >= lim {
+				r.cur_pos = pos
+			}
+		}
+
 		b, ok := csr_peek_byte(r)
 		if !ok {
 			return
@@ -634,18 +678,90 @@ csr_read_hex_string :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -> 
 }
 
 @(private)
-csr_read_bare_word :: proc(r: ^Content_Stream_Reader, buf: ^[dynamic]u8) {
-	clear(buf)
+csr_read_bare_word_buf :: proc(r: ^Content_Stream_Reader, buf: ^[512]u8) -> (n: int, has_dot: bool) {
 	for {
+		if len(r.pushback) == 0 && !r.pending_sep && r.cur_pos < r.cur_len {
+			src := r.cur_buf
+			pos := r.cur_pos
+			lim := r.cur_len
+			start := pos
+			#no_bounds_check for pos < lim && PDF_CHAR_CLASS[src[pos]] == 0 {
+				if src[pos] == '.' {
+					has_dot = true
+				}
+				pos += 1
+			}
+			chunk := pos - start
+			if chunk > 0 && n < len(buf) {
+				take := min(chunk, len(buf) - n)
+				copy(buf[n:n+take], src[start:start+take])
+				n += take
+			}
+			r.cur_pos = pos
+			if pos < lim {
+				return n, has_dot
+			}
+		}
+
 		b, ok := csr_peek_byte(r)
-		if !ok || is_pdf_ws(b) || is_pdf_delim(b) {
-			break
+		if !ok || PDF_CHAR_CLASS[b] != 0 {
+			return n, has_dot
 		}
 		_, _ = csr_next_byte(r)
-		if len(buf) < 512 {
-			append(buf, b)
+		if b == '.' {
+			has_dot = true
+		}
+		if n < len(buf) {
+			buf[n] = b
+			n += 1
 		}
 	}
+}
+
+@(private="file")
+csr_parse_word_number :: #force_inline proc(w: string, has_dot: bool) -> (iv: i64, rv: f64, kind: u8) {
+	// kind: 0 = not number, 1 = int, 2 = real
+	if len(w) == 0 {
+		return 0, 0, 0
+	}
+	b0 := w[0]
+	if !((b0 >= '0' && b0 <= '9') || b0 == '-' || b0 == '+' || b0 == '.') {
+		return 0, 0, 0
+	}
+	if !has_dot {
+		// Fast path exact base-10 integer (up to 18 digits cannot overflow i64)
+		start := 0
+		neg := false
+		if b0 == '-' {
+			neg = true
+			start = 1
+		} else if b0 == '+' {
+			start = 1
+		}
+		ndigits := len(w) - start
+		if ndigits >= 1 && ndigits <= 18 {
+			acc: i64 = 0
+			all_dig := true
+			#no_bounds_check for i in start..<len(w) {
+				ch := w[i]
+				if ch < '0' || ch > '9' {
+					all_dig = false
+					break
+				}
+				acc = acc * 10 + i64(ch - '0')
+			}
+			if all_dig {
+				return (-acc if neg else acc), 0, 1
+			}
+		}
+		if i_val, ok_i := strconv.parse_i64_of_base(w, 10); ok_i {
+			return i_val, 0, 1
+		}
+	}
+	if r_val, ok_r := strconv.parse_f64(w); ok_r {
+		return 0, r_val, 2
+	}
+	return 0, 0, 0
 }
 
 @(private)
@@ -694,8 +810,7 @@ token_to_pdf_object :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -> 
 		return nil, false, true
 	}
 
-	word_buf := make([dynamic]u8, 0, 64, context.temp_allocator)
-	defer delete(word_buf)
+	word_buf: [512]u8
 
 	for {
 		csr_skip_ws_and_comments(r)
@@ -804,8 +919,8 @@ token_to_pdf_object :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -> 
 			}
 
 		case:
-			csr_read_bare_word(r, &word_buf)
-			w := string(word_buf[:])
+			wn, has_dot := csr_read_bare_word_buf(r, &word_buf)
+			w := string(word_buf[:wn])
 			val: pdf.Object
 			if w == "true" {
 				val = true
@@ -813,12 +928,15 @@ token_to_pdf_object :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -> 
 				val = false
 			} else if w == "null" {
 				val = nil
-			} else if iv, ok_i := strconv.parse_i64_of_base(w, 10); ok_i {
-				val = iv
-			} else if rv, ok_r := strconv.parse_f64(w); ok_r {
-				val = rv
 			} else {
-				return nil, false
+				iv, rv, nk := csr_parse_word_number(w, has_dot)
+				if nk == 1 {
+					val = iv
+				} else if nk == 2 {
+					val = rv
+				} else {
+					return nil, false
+				}
 			}
 			done_o, is_done, ok_p := push_val(&stack, val, alloc)
 			if !ok_p {
@@ -1045,8 +1163,7 @@ csr_read_inline_image :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -
 	entries := make([dynamic]pdf.Dict_Entry, 0, 8, context.temp_allocator)
 	defer delete(entries)
 
-	word_buf := make([dynamic]u8, 0, 32, context.temp_allocator)
-	defer delete(word_buf)
+	word_buf: [512]u8
 
 	for {
 		csr_skip_ws_and_comments(r)
@@ -1069,8 +1186,8 @@ csr_read_inline_image :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -
 			append(&entries, pdf.Dict_Entry{key = k, value = val})
 			continue
 		}
-		csr_read_bare_word(r, &word_buf)
-		if string(word_buf[:]) == "ID" {
+		wn, _ := csr_read_bare_word_buf(r, &word_buf)
+		if string(word_buf[:wn]) == "ID" {
 			break
 		}
 		return {}, false
@@ -1397,8 +1514,7 @@ csr_read_inline_image :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -
 csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -> (arr: pdf.Array, more: bool, ok: bool) {
 	items := make([dynamic]pdf.Object, 0, 16, context.temp_allocator)
 	defer delete(items)
-	word_buf := make([dynamic]u8, 0, 32, context.temp_allocator)
-	defer delete(word_buf)
+	word_buf: [512]u8
 
 	for {
 		csr_skip_ws_and_comments(r)
@@ -1449,8 +1565,8 @@ csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator
 			r.in_long_array = false
 			return {}, false, false
 		case:
-			csr_read_bare_word(r, &word_buf)
-			w := string(word_buf[:])
+			wn, has_dot := csr_read_bare_word_buf(r, &word_buf)
+			w := string(word_buf[:wn])
 			if len(w) == 0 {
 				r.in_long_array = false
 				return {}, false, false
@@ -1462,13 +1578,16 @@ csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator
 				val = false
 			} else if w == "null" {
 				val = nil
-			} else if iv, ok_i := strconv.parse_i64_of_base(w, 10); ok_i {
-				val = iv
-			} else if rv, ok_r := strconv.parse_f64(w); ok_r {
-				val = rv
 			} else {
-				r.in_long_array = false
-				return {}, false, false
+				iv, rv, nk := csr_parse_word_number(w, has_dot)
+				if nk == 1 {
+					val = iv
+				} else if nk == 2 {
+					val = rv
+				} else {
+					r.in_long_array = false
+					return {}, false, false
+				}
 			}
 			append(&items, val)
 		}
@@ -1548,10 +1667,9 @@ content_stream_next_token :: proc(
 		return Content_Token{kind = .Error}
 
 	case:
-		word_buf := make([dynamic]u8, 0, 32, context.temp_allocator)
-		defer delete(word_buf)
-		csr_read_bare_word(r, &word_buf)
-		w := string(word_buf[:])
+		word_buf: [512]u8
+		wn, has_dot := csr_read_bare_word_buf(r, &word_buf)
+		w := string(word_buf[:wn])
 		if w == "BI" {
 			ii, ok_ii := csr_read_inline_image(r, alloc)
 			if !ok_ii {
@@ -1568,10 +1686,11 @@ content_stream_next_token :: proc(
 		if w == "null" {
 			return Content_Token{kind = .Null}
 		}
-		if iv, ok_i := strconv.parse_i64_of_base(w, 10); ok_i {
+		iv, rv, nk := csr_parse_word_number(w, has_dot)
+		if nk == 1 {
 			return Content_Token{kind = .Int, int_val = iv}
 		}
-		if rv, ok_r := strconv.parse_f64(w); ok_r {
+		if nk == 2 {
 			return Content_Token{kind = .Real, real_val = rv}
 		}
 		if len(w) <= len(r.kw_scratch) {

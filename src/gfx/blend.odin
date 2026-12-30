@@ -198,6 +198,16 @@ composite_premul_pixel :: proc "contextless" (
 		}
 	}
 
+	if mode == .Normal || mode == .Compatible {
+		one_minus_as := 1.0 - as
+		return RGBA_F64{
+			r = one_minus_as * pb.r + as * clamp01(cs[0]),
+			g = one_minus_as * pb.g + as * clamp01(cs[1]),
+			b = one_minus_as * pb.b + as * clamp01(cs[2]),
+			a = ab + as - ab * as,
+		}
+	}
+
 	inv_ab := 1.0 / ab
 	cb := [3]f64{
 		clamp01(pb.r * inv_ab),

@@ -98,11 +98,10 @@ test_100k_chained_clips_o_row_width_memory :: proc(t: ^testing.T) {
 	cs: raster.Band_Clip_State
 	raster.band_clip_init(&cs, BAND_W, BAND_H, virtual.arena_allocator(&arena))
 
-	// Apply first clip -> allocates ping-pong buffers O(BAND_H * BAND_W)
+	// Apply first rect clip -> exact-rect fast path avoids allocating ping-pong span buffers
 	raster.band_clip_apply_rect(&cs, 10.5, 2.25, 100.5, 12.75)
-	used_after_first := virtual.arena_total_used(&arena)
-	testing.expect(t, used_after_first > 0)
-	testing.expect(t, used_after_first <= 512 * 1024) // strictly O(band_h * row_width)
+	used_after_rect := virtual.arena_total_used(&arena)
+	testing.expect(t, used_after_rect <= 8192)
 
 	// Chain 100,000 W/W* clips without q/Q (shrinking gradually to [20.5, 40.5) x [4.25, 8.75))
 	pb: raster.Path_Builder
@@ -112,6 +111,7 @@ test_100k_chained_clips_o_row_width_memory :: proc(t: ^testing.T) {
 	defer delete(edges)
 
 	// Mix 99,990 rect clips + 10 general path edge clips without q/Q
+	used_after_first_edge: uint = 0
 	for i in 1..=100_000 {
 		frac := f64(i) / 100_000.0
 		x0 := 10.5 + 10.0 * frac // ends at 20.5
@@ -124,6 +124,11 @@ test_100k_chained_clips_o_row_width_memory :: proc(t: ^testing.T) {
 			clear(&edges)
 			raster.flatten_path_to_band_edges(&edges, raster.path_builder_as_path(&pb), gfx.MATRIX_IDENTITY, 0, 0, BAND_W, BAND_H)
 			raster.band_clip_apply_edges(&cs, edges[:], .Non_Zero)
+			if used_after_first_edge == 0 {
+				used_after_first_edge = virtual.arena_total_used(&arena)
+				testing.expect(t, used_after_first_edge > 0)
+				testing.expect(t, used_after_first_edge <= 512 * 1024) // strictly O(band_h * row_width)
+			}
 		} else {
 			raster.band_clip_apply_rect(&cs, x0, y0, x1, y1)
 		}
@@ -131,7 +136,7 @@ test_100k_chained_clips_o_row_width_memory :: proc(t: ^testing.T) {
 
 	used_after_100k := virtual.arena_total_used(&arena)
 	// Memory MUST NOT grow with number of clips (0 extra bytes beyond initial ping-pong + 1 scratch crossing capacity)
-	testing.expect(t, used_after_100k <= used_after_first + 8192)
+	testing.expect(t, used_after_100k <= used_after_first_edge + 8192)
 
 	// Verify exact final subpixel boundaries with ZERO coverage decay!
 	// Pixel row 6 (inside y [4.25, 8.75)):
