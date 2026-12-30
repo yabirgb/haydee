@@ -22,9 +22,13 @@ IMAGE_STREAM_THRESHOLD  :: 16 * 1024 * 1024
 MAX_SAMPLED_IMG_DIM     :: 4096
 MAX_GIANT_ROW_BYTES     :: 32 * 1024 * 1024
 MAX_FORM_CACHE_BYTES    :: 8 * 1024 * 1024
-MAX_XOBJECT_INVOCATIONS :: 2_000_000
-MAX_EXECUTED_FORM_CALLS :: 512_000
-MAX_RENDER_CMDS         :: 2_000_000
+MAX_XOBJECT_INVOCATIONS    :: 2_000_000
+MAX_EXECUTED_FORM_CALLS    :: 512_000
+MAX_RENDER_CMDS            :: 2_000_000
+MAX_CACHED_FORM_TOKENS     :: 131_072
+MAX_TOTAL_CACHED_FORM_TOKS :: 2_000_000
+DECIMATE_PATH_THRESHOLD    :: 100_000
+MAX_PATH_VERBS             :: 250_000
 
 Engine_Error :: enum u8 {
 	None = 0,
@@ -111,6 +115,9 @@ Engine_State_Frame :: struct {
 	fill_uncol_rgba:    gfx.RGBA_F64,
 	stroke_uncol_rgba:  gfx.RGBA_F64,
 	has_smask:          bool,
+	smask_id:           u64,
+	raster_smask_id:    u64,
+	smask_dict:         pdf.Dict,
 	tr_fn:              ^Pdf_Function,
 	cur_font:           ^font.Resolved_Font,
 }
@@ -155,6 +162,7 @@ Engine_Context :: struct {
 	last_tf_name:       string,
 	last_tf_epoch:      u64,
 	last_tf_font:       ^font.Resolved_Font,
+	last_tf_failed:     bool,
 
 	// Semantic single-pass capture hook (nil when rendering pixels only)
 	sink:               ^Semantic_Sink,
@@ -165,6 +173,7 @@ Engine_Context :: struct {
 	ocg_default_on:     bool,
 	ocg_map:            map[u32]bool,
 	oc_vis_cache:       map[u64]bool,
+	ve_memo:            map[u64]bool,
 	oc_hidden_depth:    int,
 	oc_stack:           [dynamic]bool, // whether each BDC/BMC pushed a hidden toggle
 
@@ -172,13 +181,17 @@ Engine_Context :: struct {
 	resolved_objs:             map[u64]pdf.Object,
 	cat_index_cache:           map[Cat_Dict_Key]map[string]pdf.Object,
 	extgstate_cache:           map[u64]Cached_ExtGState,
+	icc_cs_cache:              map[u64]^gfx.Color_Space,
 	pattern_cache:             map[u64]^raster.Tiling_Pattern_Desc,
 	shading_cache:             map[u64]^raster.Shading_Desc,
 	form_stream_cache:         map[u64][]u8,
+	form_token_cache:          map[u64][]Content_Token,
+	total_cached_form_tokens:  int,
 	empty_forms:               map[u64]bool,
 	image_cache:               map[Image_Cache_Key]Cached_Image_Entry,
 	total_xobject_invocations: int,
 	executed_form_calls:       int,
+	next_smask_id:             u64,
 
 	// Owned heap allocations cleaned up in engine_context_destroy
 	owned_iccs:         [dynamic]^gfx.ICC_Profile,
@@ -265,23 +278,27 @@ engine_context_init :: proc(
 	eng.glyph_path_cache = make(map[Glyph_Cache_Key]Cached_Glyph_Path, 128, allocator)
 	eng.mcid_stack = make([dynamic]i64, 0, 16, allocator)
 
-	raster.path_builder_init(&eng.path_builder, eng.arena_alloc)
+	raster.path_builder_init(&eng.path_builder, allocator)
 	eng.cmds = make([dynamic]raster.Render_Cmd, 0, 256, allocator)
 	eng.ir_clip_stack = make([dynamic]u32, 0, 32, allocator)
 	append(&eng.ir_clip_stack, ir.CLIP_NONE)
 
 	eng.ocg_map = make(map[u32]bool, 64, allocator)
 	eng.oc_vis_cache = make(map[u64]bool, 64, allocator)
+	eng.ve_memo = make(map[u64]bool, 64, allocator)
 	eng.oc_stack = make([dynamic]bool, 0, 32, allocator)
 
 	eng.resolved_objs = make(map[u64]pdf.Object, 128, allocator)
 	eng.cat_index_cache = make(map[Cat_Dict_Key]map[string]pdf.Object, 32, allocator)
 	eng.extgstate_cache = make(map[u64]Cached_ExtGState, 32, allocator)
+	eng.icc_cs_cache = make(map[u64]^gfx.Color_Space, 16, allocator)
 	eng.pattern_cache = make(map[u64]^raster.Tiling_Pattern_Desc, 16, allocator)
 	eng.shading_cache = make(map[u64]^raster.Shading_Desc, 16, allocator)
 	eng.form_stream_cache = make(map[u64][]u8, 32, allocator)
+	eng.form_token_cache = make(map[u64][]Content_Token, 32, allocator)
 	eng.empty_forms = make(map[u64]bool, 32, allocator)
 	eng.image_cache = make(map[Image_Cache_Key]Cached_Image_Entry, 32, allocator)
+	eng.next_smask_id = 1
 
 	eng.owned_iccs = make([dynamic]^gfx.ICC_Profile, 0, 16, allocator)
 	eng.owned_funcs = make([dynamic]^Pdf_Function, 0, 32, allocator)
@@ -338,16 +355,20 @@ engine_context_destroy :: proc(eng: ^Engine_Context) {
 	delete(eng.cat_index_cache)
 	delete(eng.resolved_objs)
 	delete(eng.extgstate_cache)
+	delete(eng.icc_cs_cache)
 	delete(eng.pattern_cache)
 	delete(eng.shading_cache)
 	delete(eng.form_stream_cache)
+	delete(eng.form_token_cache)
 	delete(eng.empty_forms)
 	delete(eng.image_cache)
+	delete(eng.ve_memo)
 	delete(eng.oc_vis_cache)
 	delete(eng.ocg_map)
 	delete(eng.oc_stack)
 	delete(eng.ir_clip_stack)
 	delete(eng.cmds)
+	raster.path_builder_destroy(&eng.path_builder)
 	delete(eng.active_patterns)
 	delete(eng.active_xobjects)
 	delete(eng.base_ctm_stack)
@@ -513,7 +534,7 @@ ocg_is_visible :: proc(eng: ^Engine_Context, ref: pdf.Obj_Ref) -> bool {
 	return eng.ocg_default_on
 }
 
-// Iterative evaluation of ISO 32000-1 §8.11.2.2.2 /VE (/Not, /And, /Or) at arbitrary depth.
+// Iterative evaluation of ISO 32000-1 §8.11.2.2.2 /VE (/Not, /And, /Or) with DAG memoization & cycle guard.
 eval_visibility_expression_iterative :: proc(eng: ^Engine_Context, root_expr: pdf.Object) -> bool {
 	Op_Kind :: enum u8 { Not, And, Or }
 	Frame :: struct {
@@ -522,6 +543,8 @@ eval_visibility_expression_iterative :: proc(eng: ^Engine_Context, root_expr: pd
 		idx:      int,
 		acc:      bool,
 		shorted:  bool,
+		has_ref:  bool,
+		ref_key:  u64,
 	}
 
 	stack := make([dynamic]Frame, 0, 16, context.temp_allocator)
@@ -529,10 +552,23 @@ eval_visibility_expression_iterative :: proc(eng: ^Engine_Context, root_expr: pd
 
 	push_expr :: proc(eng: ^Engine_Context, stack: ^[dynamic]Frame, expr: pdf.Object) -> (immediate: bool, has_imm: bool) {
 		cur := expr
+		has_ref := false
+		ref_key := u64(0)
 		if r, is_r := cur.(pdf.Obj_Ref); is_r {
 			// O(1) fast path: registered OCGs never need re-parsing PDF objects (ocmd_miles)
 			if _, in_ocg := eng.ocg_map[r.num]; in_ocg {
 				return ocg_is_visible(eng, r), true
+			}
+			ref_key = (u64(r.num) << 16) | u64(r.gen)
+			has_ref = true
+			if cached_v, hit := eng.ve_memo[ref_key]; hit {
+				return cached_v, true
+			}
+			for fr in stack {
+				if fr.has_ref && fr.ref_key == ref_key {
+					// Break cyclic /VE reference cleanly without exponential blowup (capas_ciclo).
+					return true, true
+				}
 			}
 			ro, _, ok_r := resolve_to_arena(eng, r)
 			if !ok_r {
@@ -541,12 +577,16 @@ eval_visibility_expression_iterative :: proc(eng: ^Engine_Context, root_expr: pd
 			if _, is_arr := ro.(pdf.Array); is_arr {
 				cur = ro
 			} else if d, is_d := ro.(pdf.Dict); is_d {
+				v := ocg_is_visible(eng, r)
 				if tp, has_tp := pdf.dict_get_name(d, "Type"); has_tp && tp == "OCMD" {
-					return eval_oc_dict_visible(eng, r), true
+					v = eval_oc_dict_visible(eng, r)
 				}
-				return ocg_is_visible(eng, r), true
+				eng.ve_memo[ref_key] = v
+				return v, true
 			} else {
-				return ocg_is_visible(eng, r), true
+				v := ocg_is_visible(eng, r)
+				eng.ve_memo[ref_key] = v
+				return v, true
 			}
 		}
 
@@ -579,10 +619,12 @@ eval_visibility_expression_iterative :: proc(eng: ^Engine_Context, root_expr: pd
 			return true, true
 		}
 		append(stack, Frame{
-			op    = op_k,
-			items = arr.items[1:],
-			idx   = 0,
-			acc   = init_acc,
+			op      = op_k,
+			items   = arr.items[1:],
+			idx     = 0,
+			acc     = init_acc,
+			has_ref = has_ref,
+			ref_key = ref_key,
 		})
 		return false, false
 	}
@@ -618,6 +660,9 @@ eval_visibility_expression_iterative :: proc(eng: ^Engine_Context, root_expr: pd
 
 		if top.shorted || top.idx >= len(top.items) {
 			res := top.acc
+			if top.has_ref {
+				eng.ve_memo[top.ref_key] = res
+			}
 			pop(&stack)
 			last_val = res
 			has_child_val = true
@@ -995,6 +1040,12 @@ resolve_color_space :: proc(
 			if !ok_s || !is_stm {
 				return &gfx.DEVICE_RGB_CS, false, nil
 			}
+			icc_ref_key := (u64(s_ref.num) << 16) | u64(s_ref.gen)
+			if s_ref.num != 0 {
+				if cached_cs, hit := eng.icc_cs_cache[icc_ref_key]; hit {
+					return cached_cs, false, nil
+				}
+			}
 			n_comps := int(3)
 			if n_val, has_n := pdf.dict_get_int(stm.dict, "N"); has_n && (n_val == 1 || n_val == 3 || n_val == 4) {
 				n_comps = int(n_val)
@@ -1027,6 +1078,9 @@ resolve_color_space :: proc(
 					profile      = prof_ptr,
 					alternate    = alt_cs,
 				},
+			}
+			if s_ref.num != 0 {
+				eng.icc_cs_cache[icc_ref_key] = cs_ptr
 			}
 			return cs_ptr, false, nil
 
@@ -1706,17 +1760,38 @@ apply_extgstate :: proc(eng: ^Engine_Context, gs_name: string) {
 
 	if c.has_smask {
 		if c.smask_none {
-			if ef.has_smask {
-				append(&eng.cmds, raster.Render_Cmd{kind = .Clear_SMask})
-				ef.has_smask = false
-				gs.soft_mask = nil
-			}
+			ef.has_smask = false
+			ef.smask_id = 0
+			ef.smask_dict = {}
+			gs.soft_mask = nil
 		} else if sm_res, _, ok_sm := resolve_to_arena(eng, c.smask_obj); ok_sm {
 			if sm_dict, is_smd := sm_res.(pdf.Dict); is_smd {
-				apply_extgstate_smask(eng, sm_dict)
+				s_name, has_s := pdf.dict_get_name(sm_dict, "S")
+				_, has_g := pdf.dict_get(sm_dict, "G")
+				if has_s && (s_name == "Alpha" || s_name == "Luminosity") && has_g {
+					ef.has_smask = true
+					ef.smask_id = eng.next_smask_id
+					eng.next_smask_id += 1
+					ef.smask_dict = sm_dict
+				}
 			}
 		}
 	}
+}
+
+@(private)
+ensure_smask_synced :: proc(eng: ^Engine_Context) {
+	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+	if ef.smask_id == ef.raster_smask_id {
+		return
+	}
+	if !ef.has_smask {
+		append(&eng.cmds, raster.Render_Cmd{kind = .Clear_SMask})
+		ef.raster_smask_id = 0
+		return
+	}
+	ef.raster_smask_id = ef.smask_id
+	apply_extgstate_smask(eng, ef.smask_dict)
 }
 
 @(private)
@@ -1778,9 +1853,6 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 		pop(&eng.active_xobjects)
 	}
 	append(&eng.cmds, raster.Render_Cmd{kind = .End_SMask})
-
-	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
-	ef.has_smask = true
 }
 
 // ---------- Form XObjects & Tiling Patterns ----------
@@ -1798,6 +1870,13 @@ Stream_Exec_Frame :: struct {
 	pushed_res:       bool,
 	has_group:        bool,
 	cmds_before_body: int,
+	has_replay:       bool,
+	replay_tokens:    []Content_Token,
+	replay_idx:       int,
+	recording:        bool,
+	record_tokens:    [dynamic]Content_Token,
+	record_aborted:   bool,
+	hit_eof:          bool,
 }
 
 @(private)
@@ -1807,7 +1886,18 @@ finish_stream_exec_frame :: proc(eng: ^Engine_Context, f: ^Stream_Exec_Frame) {
 	}
 	virtual.arena_temp_end(f.tok_mark)
 	delete(f.operands)
-	content_stream_reader_destroy(&f.csr)
+	if !f.has_replay {
+		if f.recording && !f.record_aborted && f.hit_eof && f.owner.num != 0 && f.ref_key != 0 {
+			if _, already := eng.form_token_cache[f.ref_key]; !already {
+				toks_slice := make([]Content_Token, len(f.record_tokens), eng.arena_alloc)
+				copy(toks_slice, f.record_tokens[:])
+				eng.form_token_cache[f.ref_key] = toks_slice
+				eng.total_cached_form_tokens += len(toks_slice)
+			}
+		}
+		delete(f.record_tokens)
+		content_stream_reader_destroy(&f.csr)
+	}
 	if f.is_form {
 		if f.owner.num != 0 && !f.has_group && eng.oc_hidden_depth == 0 && len(eng.cmds) == f.cmds_before_body {
 			eng.empty_forms[f.ref_key] = true
@@ -1856,6 +1946,12 @@ push_form_xobject_frame :: proc(
 		return false
 	}
 	eng.executed_form_calls += 1
+
+	if !force_no_group {
+		if _, has_grp := pdf.dict_get(stm.dict, "Group"); has_grp {
+			ensure_smask_synced(eng)
+		}
+	}
 
 	f, ferr := new(Stream_Exec_Frame, eng.allocator)
 	if ferr != .None {
@@ -1922,21 +2018,15 @@ push_form_xobject_frame :: proc(
 
 	cmds_before_body := len(eng.cmds)
 	csr_ok := false
+	has_replay := false
+	replay_toks: []Content_Token = nil
 	if owner.num != 0 {
-		if cached_bytes, hit := eng.form_stream_cache[ref_key]; hit {
-			csr_ok = content_stream_reader_init_bytes(&f.csr, eng.doc, cached_bytes, eng.allocator)
+		if cached_toks, hit := eng.form_token_cache[ref_key]; hit {
+			has_replay = true
+			replay_toks = cached_toks
+			csr_ok = true
 		} else {
-			raw_len, lerr := pdf.resolve_stream_length(eng.doc, stm, owner)
-			if lerr == .None && raw_len > 0 && raw_len <= MAX_FORM_CACHE_BYTES {
-				if dec_bytes, ok_dec := decode_pdf_stream_via_codec(eng.doc, stm, owner, MAX_FORM_CACHE_BYTES, eng.arena_alloc); ok_dec {
-					eng.form_stream_cache[ref_key] = dec_bytes
-					csr_ok = content_stream_reader_init_bytes(&f.csr, eng.doc, dec_bytes, eng.allocator)
-				} else {
-					csr_ok = content_stream_reader_init(&f.csr, eng.doc, pdf.Object(owner), eng.allocator)
-				}
-			} else {
-				csr_ok = content_stream_reader_init(&f.csr, eng.doc, pdf.Object(owner), eng.allocator)
-			}
+			csr_ok = content_stream_reader_init(&f.csr, eng.doc, pdf.Object(owner), eng.allocator)
 		}
 	} else {
 		csr_ok = content_stream_reader_init(&f.csr, eng.doc, pdf.Object(stm), eng.allocator)
@@ -1967,6 +2057,12 @@ push_form_xobject_frame :: proc(
 	f.pushed_res = pushed_res
 	f.has_group = has_group
 	f.cmds_before_body = cmds_before_body
+	f.has_replay = has_replay
+	f.replay_tokens = replay_toks
+	if !has_replay && owner.num != 0 && eng.total_cached_form_tokens < MAX_TOTAL_CACHED_FORM_TOKS {
+		f.recording = true
+		f.record_tokens = make([dynamic]Content_Token, 0, 32, eng.allocator)
+	}
 	append(frames, f)
 	return true
 }
@@ -2027,6 +2123,7 @@ compile_tiling_pattern :: proc(
 	defer {
 		delete(eng.active_xobjects)
 		eng.active_xobjects = saved_active_xo
+		raster.path_builder_destroy(&eng.path_builder)
 		eng.path_builder = saved_pb
 		eng.cur_pt = saved_cur_pt
 		eng.subpath_start = saved_sub
@@ -2035,7 +2132,7 @@ compile_tiling_pattern :: proc(
 		eng.oc_hidden_depth = saved_oc_hidden
 	}
 
-	raster.path_builder_init(&eng.path_builder, eng.arena_alloc)
+	raster.path_builder_init(&eng.path_builder, eng.allocator)
 	eng.cur_pt = {}
 	eng.subpath_start = {}
 	eng.has_cur_pt = false
@@ -2868,6 +2965,7 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 	if gs.alpha_fill <= 0.0 {
 		return
 	}
+	ensure_smask_synced(eng)
 	semantic_sink_record_image(eng, gs)
 
 	if is_imagemask {
@@ -3125,6 +3223,9 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 
 	if len(p.verbs) > 0 && eng.oc_hidden_depth == 0 {
 		semantic_sink_record_rule_from_path(eng, p, gs, do_fill, do_stroke)
+		if do_fill || do_stroke {
+			ensure_smask_synced(eng)
+		}
 		need_knockout_group := do_fill && do_stroke && (
 			gs.alpha_fill < 1.0 ||
 			gs.alpha_stroke < 1.0 ||
@@ -3272,6 +3373,44 @@ exec_content_stream_bytes :: proc(eng: ^Engine_Context, decoded: []u8) {
 }
 
 @(private)
+append_path_line_decimated :: proc(eng: ^Engine_Context, gs: ^gfx.Graphics_State, x, y: f64) {
+	n_verbs := len(eng.path_builder.verbs)
+	n_pts := len(eng.path_builder.points)
+	if n_verbs >= DECIMATE_PATH_THRESHOLD && n_pts >= 1 {
+		// Compare against the last retained vertex so micro-steps don't drift cumulatively.
+		p_prev := gfx.matrix_transform_point(gs.ctm, eng.path_builder.points[n_pts - 1])
+		p_next := gfx.matrix_transform_point(gs.ctm, gfx.Vec2{x, y})
+		dx := p_next.x - p_prev.x
+		dy := p_next.y - p_prev.y
+		if math.hypot(dx, dy) < 0.05 {
+			eng.cur_pt = {x, y}
+			eng.has_cur_pt = true
+			return
+		}
+		if n_verbs >= 2 && n_pts >= 2 && eng.path_builder.verbs[n_verbs - 1] == .Line_To {
+			p0 := gfx.matrix_transform_point(gs.ctm, eng.path_builder.points[n_pts - 2])
+			vx := p_next.x - p0.x
+			vy := p_next.y - p0.y
+			vlen := math.hypot(vx, vy)
+			if vlen > 1e-12 {
+				cross := abs((p_prev.x - p0.x) * vy - (p_prev.y - p0.y) * vx)
+				if cross <= 0.05 * vlen {
+					eng.path_builder.points[n_pts - 1] = {x, y}
+					eng.cur_pt = {x, y}
+					eng.has_cur_pt = true
+					return
+				}
+			}
+		}
+	}
+	if n_verbs < MAX_PATH_VERBS {
+		raster.path_line_to(&eng.path_builder, x, y)
+	}
+	eng.cur_pt = {x, y}
+	eng.has_cur_pt = true
+}
+
+@(private)
 exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_Exec_Frame) {
 	defer {
 		for len(frames^) > 0 {
@@ -3290,10 +3429,50 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 
 	for len(frames^) > 0 {
 		f := frames[len(frames^) - 1]
-		tok := content_stream_next_token(&f.csr, eng.tok_alloc)
+		tok: Content_Token
+		if f.has_replay {
+			if f.replay_idx >= len(f.replay_tokens) {
+				tok = Content_Token{kind = .EOF}
+			} else {
+				tok = f.replay_tokens[f.replay_idx]
+				f.replay_idx += 1
+			}
+		} else {
+			rec_active := f.recording && !f.record_aborted && !f.csr.in_long_array &&
+				len(f.record_tokens) < MAX_CACHED_FORM_TOKENS &&
+				eng.total_cached_form_tokens < MAX_TOTAL_CACHED_FORM_TOKS
+			tok_alloc := eng.arena_alloc if rec_active else eng.tok_alloc
+			tok = content_stream_next_token(&f.csr, tok_alloc)
+			if tok.kind == .EOF {
+				f.hit_eof = true
+			} else if tok.kind == .Error {
+				f.record_aborted = true
+			} else if tok.more_array_chunks {
+				f.record_aborted = true
+			} else if rec_active {
+				rec_tok := tok
+				if rec_tok.kind == .Keyword && len(rec_tok.text) > 0 {
+					buf := make([]u8, len(rec_tok.text), eng.arena_alloc)
+					copy(buf, rec_tok.text)
+					rec_tok.text = string(buf)
+				}
+				append(&f.record_tokens, rec_tok)
+			} else if f.recording {
+				f.record_aborted = true
+			}
+		}
+
 		if tok.kind == .EOF || tok.kind == .Error {
 			_ = pop(frames)
 			finish_stream_exec_frame(eng, f)
+			continue
+		}
+
+		if tok.kind == .Array && tok.more_array_chunks {
+			text_show_array_chunk(eng, tok.arr)
+			clear(&f.operands)
+			virtual.arena_temp_end(f.tok_mark)
+			f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
 			continue
 		}
 
@@ -3422,7 +3601,9 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 				x, ok0 := tok_num(operands[n_ops - 2])
 				y, ok1 := tok_num(operands[n_ops - 1])
 				if ok0 && ok1 {
-					raster.path_move_to(&eng.path_builder, x, y)
+					if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+						raster.path_move_to(&eng.path_builder, x, y)
+					}
 					eng.cur_pt = {x, y}
 					eng.subpath_start = {x, y}
 					eng.has_cur_pt = true
@@ -3433,9 +3614,7 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 				x, ok0 := tok_num(operands[n_ops - 2])
 				y, ok1 := tok_num(operands[n_ops - 1])
 				if ok0 && ok1 {
-					raster.path_line_to(&eng.path_builder, x, y)
-					eng.cur_pt = {x, y}
-					eng.has_cur_pt = true
+					append_path_line_decimated(eng, gs, x, y)
 				}
 			}
 		case "c":
@@ -3447,7 +3626,9 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 				x3, ok4 := tok_num(operands[n_ops - 2])
 				y3, ok5 := tok_num(operands[n_ops - 1])
 				if ok0 && ok1 && ok2 && ok3 && ok4 && ok5 {
-					raster.path_cubic_to(&eng.path_builder, x1, y1, x2, y2, x3, y3)
+					if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+						raster.path_cubic_to(&eng.path_builder, x1, y1, x2, y2, x3, y3)
+					}
 					eng.cur_pt = {x3, y3}
 					eng.has_cur_pt = true
 				}
@@ -3459,7 +3640,9 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 				x3, ok2 := tok_num(operands[n_ops - 2])
 				y3, ok3 := tok_num(operands[n_ops - 1])
 				if ok0 && ok1 && ok2 && ok3 {
-					raster.path_cubic_to(&eng.path_builder, eng.cur_pt.x, eng.cur_pt.y, x2, y2, x3, y3)
+					if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+						raster.path_cubic_to(&eng.path_builder, eng.cur_pt.x, eng.cur_pt.y, x2, y2, x3, y3)
+					}
 					eng.cur_pt = {x3, y3}
 				}
 			}
@@ -3470,13 +3653,17 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 				x3, ok2 := tok_num(operands[n_ops - 2])
 				y3, ok3 := tok_num(operands[n_ops - 1])
 				if ok0 && ok1 && ok2 && ok3 {
-					raster.path_cubic_to(&eng.path_builder, x1, y1, x3, y3, x3, y3)
+					if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+						raster.path_cubic_to(&eng.path_builder, x1, y1, x3, y3, x3, y3)
+					}
 					eng.cur_pt = {x3, y3}
 					eng.has_cur_pt = true
 				}
 			}
 		case "h":
-			raster.path_close(&eng.path_builder)
+			if len(eng.path_builder.verbs) <= MAX_PATH_VERBS {
+				raster.path_close(&eng.path_builder)
+			}
 			eng.cur_pt = eng.subpath_start
 		case "re":
 			if n_ops >= 4 {
@@ -3485,7 +3672,9 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 				w, ok2 := tok_num(operands[n_ops - 2])
 				h, ok3 := tok_num(operands[n_ops - 1])
 				if ok0 && ok1 && ok2 && ok3 {
-					raster.path_rect(&eng.path_builder, x, y, w, h)
+					if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+						raster.path_rect(&eng.path_builder, x, y, w, h)
+					}
 					eng.cur_pt = {x, y}
 					eng.subpath_start = {x, y}
 					eng.has_cur_pt = true
@@ -3632,6 +3821,7 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 			if eng.oc_hidden_depth == 0 && gs.alpha_fill > 0.0 && n_ops >= 1 && operands[n_ops - 1].kind == .Name {
 				if sh_obj, _, found := lookup_resource(eng, "Shading", operands[n_ops - 1].text); found {
 					if sh_desc, ok_sh := parse_shading_desc(eng, sh_obj); ok_sh {
+						ensure_smask_synced(eng)
 						append(&eng.cmds, raster.Render_Cmd{
 							kind              = .Fill_Shading,
 							ctm               = gs.ctm,

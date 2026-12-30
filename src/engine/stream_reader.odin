@@ -10,6 +10,7 @@ STREAM_CHUNK_BYTES       :: 64 * 1024
 MAX_CONTENT_TOKENS       :: 200_000_000
 MAX_INLINE_IMAGE_BYTES   :: 32 * 1024 * 1024
 STREAM_FLATE_MAX_UNPACK  :: 512 * 1024 * 1024
+MAX_ARRAY_CHUNK          :: 4096
 
 Content_Token_Kind :: enum u8 {
 	EOF,
@@ -32,15 +33,16 @@ Inline_Image_Data :: struct {
 }
 
 Content_Token :: struct {
-	kind:         Content_Token_Kind,
-	int_val:      i64,
-	real_val:     f64,
-	bool_val:     bool,
-	text:         string,
-	str_bytes:    []u8,
-	arr:          pdf.Array,
-	dict:         pdf.Dict,
-	inline_image: Inline_Image_Data,
+	kind:              Content_Token_Kind,
+	int_val:           i64,
+	real_val:          f64,
+	bool_val:          bool,
+	text:              string,
+	str_bytes:         []u8,
+	arr:               pdf.Array,
+	dict:              pdf.Dict,
+	inline_image:      Inline_Image_Data,
+	more_array_chunks: bool,
 }
 
 Content_Stream_Reader :: struct {
@@ -68,6 +70,7 @@ Content_Stream_Reader :: struct {
 
 	token_count:        int,
 	eof:                bool,
+	in_long_array:      bool,
 	resolved_root:      pdf.Object,
 	owns_resolved_root: bool,
 	kw_scratch:         [128]u8,
@@ -1390,12 +1393,102 @@ csr_read_inline_image :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -
 
 // content_stream_next_token reads the next content-stream token into `alloc`
 // (typically a per-page or command arena).
+@(private)
+csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -> (arr: pdf.Array, more: bool, ok: bool) {
+	items := make([dynamic]pdf.Object, 0, 16, context.temp_allocator)
+	defer delete(items)
+	word_buf := make([dynamic]u8, 0, 32, context.temp_allocator)
+	defer delete(word_buf)
+
+	for {
+		csr_skip_ws_and_comments(r)
+		b, ok_b := csr_peek_byte(r)
+		if !ok_b {
+			r.in_long_array = false
+			return {}, false, false
+		}
+		if b == ']' {
+			_, _ = csr_next_byte(r)
+			r.in_long_array = false
+			out := make([]pdf.Object, len(items), alloc)
+			copy(out, items[:])
+			return pdf.Array{items = out}, false, true
+		}
+		if len(items) >= MAX_ARRAY_CHUNK {
+			r.in_long_array = true
+			out := make([]pdf.Object, len(items), alloc)
+			copy(out, items[:])
+			return pdf.Array{items = out}, true, true
+		}
+
+		switch b {
+		case '[', '<':
+			sub_obj, ok_sub := token_to_pdf_object(r, alloc)
+			if !ok_sub {
+				r.in_long_array = false
+				return {}, false, false
+			}
+			append(&items, sub_obj)
+		case '/':
+			_, _ = csr_next_byte(r)
+			nm, ok_nm := csr_read_name(r, alloc)
+			if !ok_nm {
+				r.in_long_array = false
+				return {}, false, false
+			}
+			append(&items, pdf.Object(pdf.Name(nm)))
+		case '(':
+			_, _ = csr_next_byte(r)
+			sbytes, ok_s := csr_read_literal_string(r, alloc)
+			if !ok_s {
+				r.in_long_array = false
+				return {}, false, false
+			}
+			append(&items, pdf.Object(pdf.Pdf_String{bytes = sbytes, is_hex = false}))
+		case '>', ')', '{', '}':
+			r.in_long_array = false
+			return {}, false, false
+		case:
+			csr_read_bare_word(r, &word_buf)
+			w := string(word_buf[:])
+			if len(w) == 0 {
+				r.in_long_array = false
+				return {}, false, false
+			}
+			val: pdf.Object
+			if w == "true" {
+				val = true
+			} else if w == "false" {
+				val = false
+			} else if w == "null" {
+				val = nil
+			} else if iv, ok_i := strconv.parse_i64_of_base(w, 10); ok_i {
+				val = iv
+			} else if rv, ok_r := strconv.parse_f64(w); ok_r {
+				val = rv
+			} else {
+				r.in_long_array = false
+				return {}, false, false
+			}
+			append(&items, val)
+		}
+	}
+}
+
 content_stream_next_token :: proc(
 	r: ^Content_Stream_Reader,
 	alloc: mem.Allocator,
 ) -> Content_Token {
 	if r.token_count >= MAX_CONTENT_TOKENS {
 		return Content_Token{kind = .Error}
+	}
+	if r.in_long_array {
+		r.token_count += 1
+		arr, more, ok_arr := csr_read_top_array_chunk(r, alloc)
+		if !ok_arr {
+			return Content_Token{kind = .Error}
+		}
+		return Content_Token{kind = .Array, arr = arr, more_array_chunks = more}
 	}
 	csr_skip_ws_and_comments(r)
 	b, ok := csr_peek_byte(r)
@@ -1405,7 +1498,15 @@ content_stream_next_token :: proc(
 	r.token_count += 1
 
 	switch b {
-	case '[', '<':
+	case '[':
+		_, _ = csr_next_byte(r)
+		arr, more, ok_arr := csr_read_top_array_chunk(r, alloc)
+		if !ok_arr {
+			return Content_Token{kind = .Error}
+		}
+		return Content_Token{kind = .Array, arr = arr, more_array_chunks = more}
+
+	case '<':
 		obj, ok_o := token_to_pdf_object(r, alloc)
 		if !ok_o {
 			return Content_Token{kind = .Error}

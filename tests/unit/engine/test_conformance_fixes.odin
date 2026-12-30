@@ -5,6 +5,7 @@ import "core:crypto/legacy/md5"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import engine "../../../src/engine"
 import pdf "../../../src/pdf"
 import raster "../../../src/raster"
@@ -713,3 +714,365 @@ test_encrypted_single_contents_ref_rc4_and_aes128 :: proc(t: ^testing.T) {
 		testing.expect(t, px[1] >= 250 && px[0] <= 5 && px[2] <= 5, "Encrypted AES-128 single /Contents Obj_Ref decrypted and painted green")
 	}
 }
+
+_append_u32_be :: proc(buf: ^[dynamic]u8, v: u32) {
+	append(buf, u8((v >> 24) & 0xFF), u8((v >> 16) & 0xFF), u8((v >> 8) & 0xFF), u8(v & 0xFF))
+}
+
+_append_u16_be :: proc(buf: ^[dynamic]u8, v: u16) {
+	append(buf, u8((v >> 8) & 0xFF), u8(v & 0xFF))
+}
+
+_build_minimal_icc_profile :: proc(extra_pad_bytes := 256 * 1024, allocator := context.temp_allocator) -> []u8 {
+	Tag :: struct {
+		sig:  string,
+		data: []u8,
+	}
+	make_xyz_tag := proc(x, y, z: f64, alloc := context.temp_allocator) -> []u8 {
+		b := make([dynamic]u8, 0, 20, alloc)
+		append(&b, 'X', 'Y', 'Z', ' ', 0, 0, 0, 0)
+		_append_u32_be(&b, u32(i32(x * 65536.0 + 0.5)))
+		_append_u32_be(&b, u32(i32(y * 65536.0 + 0.5)))
+		_append_u32_be(&b, u32(i32(z * 65536.0 + 0.5)))
+		return b[:]
+	}
+	make_curv_tag := proc(gamma_u88: u16, alloc := context.temp_allocator) -> []u8 {
+		b := make([dynamic]u8, 0, 16, alloc)
+		append(&b, 'c', 'u', 'r', 'v', 0, 0, 0, 0)
+		_append_u32_be(&b, 1)
+		_append_u16_be(&b, gamma_u88)
+		append(&b, 0, 0)
+		return b[:]
+	}
+
+	pad_data := make([]u8, 8 + extra_pad_bytes, allocator)
+	copy(pad_data[:4], "text")
+	tags := []Tag{
+		{"rXYZ", make_xyz_tag(0.4361, 0.2225, 0.0139, allocator)},
+		{"gXYZ", make_xyz_tag(0.3851, 0.7169, 0.0971, allocator)},
+		{"bXYZ", make_xyz_tag(0.1431, 0.0606, 0.7141, allocator)},
+		{"wtpt", make_xyz_tag(0.9642, 1.0000, 0.8249, allocator)},
+		{"rTRC", make_curv_tag(563, allocator)},
+		{"gTRC", make_curv_tag(563, allocator)},
+		{"bTRC", make_curv_tag(563, allocator)},
+		{"zzzz", pad_data},
+	}
+
+	data_off := u32(132 + 12 * len(tags))
+	total_size := data_off
+	for tg in tags {
+		total_size += u32(len(tg.data))
+	}
+
+	out := make([dynamic]u8, 0, int(total_size), allocator)
+	_append_u32_be(&out, total_size)
+	append(&out, 0, 0, 0, 0) // CMM
+	append(&out, 0x02, 0x10, 0, 0) // version 2.1
+	append(&out, ..transmute([]u8)string("mntrRGB XYZ "))
+	for _ in 0..<12 { append(&out, 0) }
+	append(&out, ..transmute([]u8)string("acsp"))
+	for _ in 0..<28 { append(&out, 0) }
+	// D50 illuminant
+	_append_u32_be(&out, 0x0000F6D6)
+	_append_u32_be(&out, 0x00010000)
+	_append_u32_be(&out, 0x0000D32D)
+	for len(out) < 128 { append(&out, 0) }
+
+	_append_u32_be(&out, u32(len(tags)))
+	cur_off := data_off
+	for tg in tags {
+		append(&out, ..transmute([]u8)tg.sig)
+		_append_u32_be(&out, cur_off)
+		_append_u32_be(&out, u32(len(tg.data)))
+		cur_off += u32(len(tg.data))
+	}
+	for tg in tags {
+		append(&out, ..tg.data)
+	}
+	return out[:]
+}
+
+@(test)
+test_hostile_ve_cycle_and_ocmd_dag_memo :: proc(t: ^testing.T) {
+	// 1. Self-referential /VE cycle (`capas_ciclo`: 7 0 R = [/And 7 0 R * 8])
+	{
+		b: Test_Pdf_Builder
+		builder_init(&b)
+		defer builder_destroy(&b)
+
+		ocg := builder_add_obj(&b, "<< /Type /OCG /Name (L) >>")
+		ve_cyc := builder_reserve_obj(&b)
+		ocmd := builder_add_obj(&b, fmt.tprintf("<< /Type /OCMD /OCGs [%d 0 R] /VE %d 0 R >>", ocg, ve_cyc))
+		builder_set_obj(&b, ve_cyc, fmt.tprintf("[/And %d 0 R %d 0 R %d 0 R %d 0 R %d 0 R %d 0 R %d 0 R %d 0 R]",
+			ve_cyc, ve_cyc, ve_cyc, ve_cyc, ve_cyc, ve_cyc, ve_cyc, ve_cyc))
+		cs_id := builder_add_stream(&b, "", transmute([]u8)string("/OC /X BDC 0 1 0 rg 0 0 100 100 re f EMC"))
+
+		data := build_single_page_pdf(
+			&b, "[0 0 100 100]", fmt.tprintf("/Properties << /X %d 0 R >>", ocmd), fmt.tprintf("%d 0 R", cs_id),
+			extra_catalog_entries = fmt.tprintf("/OCProperties << /OCGs [%d 0 R] /D << /BaseState /ON >> >>", ocg),
+		)
+		defer delete(data)
+
+		doc, derr := pdf.open_bytes(data)
+		testing.expect_value(t, derr, pdf.Error.None)
+		defer pdf.close(&doc)
+
+		fb: raster.Framebuffer
+		opts := engine.DEFAULT_RENDER_OPTIONS
+		opts.width_px = 32
+		opts.height_px = 32
+		_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+		testing.expect_value(t, rerr, engine.Engine_Error.None)
+		defer raster.framebuffer_destroy(&fb)
+	}
+
+	// 2. 40-level binary /VE DAG (`ocmd_ramas`: 2^40 paths) must evaluate in O(nodes)
+	{
+		b: Test_Pdf_Builder
+		builder_init(&b)
+		defer builder_destroy(&b)
+
+		ocg := builder_add_obj(&b, "<< /Type /OCG /Name (A) >>")
+		leaf := builder_add_obj(&b, fmt.tprintf("[/And %d 0 R]", ocg))
+		cur := leaf
+		for _ in 0..<40 {
+			cur = builder_add_obj(&b, fmt.tprintf("[/And %d 0 R %d 0 R]", cur, cur))
+		}
+		ocmd := builder_add_obj(&b, fmt.tprintf("<< /Type /OCMD /VE %d 0 R >>", cur))
+		cs_id := builder_add_stream(&b, "", transmute([]u8)string("/OC /C BDC 1 0 0 rg 0 0 100 100 re f EMC"))
+
+		data := build_single_page_pdf(
+			&b, "[0 0 100 100]", fmt.tprintf("/Properties << /C %d 0 R >>", ocmd), fmt.tprintf("%d 0 R", cs_id),
+			extra_catalog_entries = fmt.tprintf("/OCProperties << /OCGs [%d 0 R] /D << /BaseState /ON >> >>", ocg),
+		)
+		defer delete(data)
+
+		doc, derr := pdf.open_bytes(data)
+		testing.expect_value(t, derr, pdf.Error.None)
+		defer pdf.close(&doc)
+
+		fb: raster.Framebuffer
+		opts := engine.DEFAULT_RENDER_OPTIONS
+		opts.width_px = 32
+		opts.height_px = 32
+		start := time.now()
+		_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+		testing.expect_value(t, rerr, engine.Engine_Error.None)
+		defer raster.framebuffer_destroy(&fb)
+		testing.expect(t, time.duration_milliseconds(time.diff(start, time.now())) < 1000.0, "40-level VE DAG memoized")
+		px := px_rgba(&fb, 16, 16)
+		testing.expect(t, px[0] >= 250 && px[1] <= 5, "40-level VE DAG visible layer painted red")
+	}
+}
+
+@(test)
+test_hostile_icc_repeated_and_differences_enorme :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// 1. 256 KB ICCBased profile selected 5,000 times (`icc_repetido`) -> cached by stream Obj_Ref
+	icc_bytes := _build_minimal_icc_profile(256 * 1024)
+	icc_stm := builder_add_stream(&b, "/N 3 /Alternate /DeviceRGB", icc_bytes)
+
+	// 2. Hostile >1M token /Differences font `/F` interleaved 1,000x with valid `/G` Courier (`differences_enorme`)
+	sb_f: strings.Builder
+	strings.builder_init(&sb_f)
+	defer strings.builder_destroy(&sb_f)
+	strings.write_string(&sb_f, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [")
+	for _ in 0..<520_000 {
+		strings.write_string(&sb_f, "65 /A ")
+	}
+	strings.write_string(&sb_f, "] >> >>")
+	bad_font := builder_add_obj(&b, strings.to_string(sb_f))
+
+	sb_cs: strings.Builder
+	strings.builder_init(&sb_cs)
+	defer strings.builder_destroy(&sb_cs)
+	for _ in 0..<5000 {
+		strings.write_string(&sb_cs, "/C cs 0 1 0 sc ")
+	}
+	strings.write_string(&sb_cs, "0 0 100 100 re f BT 10 40 Td ")
+	for _ in 0..<1000 {
+		strings.write_string(&sb_cs, "/F 24 Tf /G 24 Tf ")
+	}
+	strings.write_string(&sb_cs, "0 0 1 rg (HI) Tj ET")
+
+	cs_id := builder_add_stream(&b, "", transmute([]u8)strings.to_string(sb_cs))
+	res := fmt.tprintf(
+		"/ColorSpace << /C [/ICCBased %d 0 R] >> /Font << /F %d 0 R /G << /Type /Font /Subtype /Type1 /BaseFont /Courier >> >>",
+		icc_stm, bad_font,
+	)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	start := time.now()
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	testing.expect(t, time.duration_milliseconds(time.diff(start, time.now())) < 5000.0, "ICC + negative font cache handled thousands of repeats quickly")
+	bg := px_rgba(&fb, 5, 5)
+	testing.expect(t, bg[1] >= 240 && bg[0] <= 20, "ICCBased cache preserved green background")
+}
+
+@(test)
+test_hostile_lazy_smask_and_large_whitespace_form :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// 1. `mascara_cambiada`: outer SMask /A (0.5 gray), 4,000 empty `q /B gs Q` blocks, then full red rect
+	g_a := builder_add_stream(&b, "/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", transmute([]u8)string("0.5 g 0 0 100 100 re f"))
+	g_b := builder_add_stream(&b, "/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", transmute([]u8)string("1 g 0 0 100 100 re f"))
+	gs_a := builder_add_obj(&b, fmt.tprintf("<< /Type /ExtGState /SMask << /S /Luminosity /G %d 0 R >> >>", g_a))
+	gs_b := builder_add_obj(&b, fmt.tprintf("<< /Type /ExtGState /SMask << /S /Luminosity /G %d 0 R >> >>", g_b))
+
+	// 2. `form_blancos_flate`: 9 MiB whitespace-prefixed Form (> old 8 MiB MAX_FORM_CACHE_BYTES!) invoked 500 times
+	big_ws_size :: 9 * 1024 * 1024
+	ws_raw := make([]u8, big_ws_size + 32, context.temp_allocator)
+	for i in 0..<big_ws_size {
+		ws_raw[i] = ' '
+	}
+	draw_cmd := "0 1 0 rg 50 0 50 100 re f"
+	copy(ws_raw[big_ws_size:], draw_cmd)
+	ws_flate := zlib_store_compress(ws_raw[:big_ws_size + len(draw_cmd)])
+	defer delete(ws_flate)
+	form_ws := builder_add_stream(&b, "/Subtype /Form /BBox [0 0 100 100] /Filter /FlateDecode", ws_flate)
+
+	sb_cs: strings.Builder
+	strings.builder_init(&sb_cs)
+	defer strings.builder_destroy(&sb_cs)
+	strings.write_string(&sb_cs, "0 0 0 rg 0 0 100 100 re f q /A gs ")
+	for _ in 0..<4000 {
+		strings.write_string(&sb_cs, "q /B gs Q ")
+	}
+	strings.write_string(&sb_cs, "1 0 0 rg 0 0 50 100 re f Q ")
+	for _ in 0..<500 {
+		strings.write_string(&sb_cs, "/WS Do ")
+	}
+	cs_id := builder_add_stream(&b, "", transmute([]u8)strings.to_string(sb_cs))
+
+	res := fmt.tprintf("/ExtGState << /A %d 0 R /B %d 0 R >> /XObject << /WS %d 0 R >>", gs_a, gs_b, form_ws)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	start := time.now()
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	testing.expect(t, time.duration_milliseconds(time.diff(start, time.now())) < 3000.0, "4,000 empty SMask switches + 500x 9MB Flate Form rendered quickly")
+	left := px_rgba(&fb, 16, 32)
+	right := px_rgba(&fb, 48, 32)
+	testing.expect(t, left[0] >= 110 && left[0] <= 145 && left[1] <= 5, "Outer 0.5 SMask stayed intact across 4,000 un-painted /B switches")
+	testing.expect(t, right[1] >= 250 && right[0] <= 5, "9MB Flate whitespace Form cached tokens across 500 invocations")
+}
+
+@(test)
+test_hostile_tj_chunked_subpixel_and_giant_clip_decimation :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// 1. Long >4096-item TJ array at normal 12pt size AND 20,000-item TJ array at 0.0001pt subpixel size (`tj_diminuto`)
+	// 2. 150,000-vertex path (`> 100k` decimation threshold) containing micro-steps + collinear segments before `h W n`
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "1 1 1 rg 0 0 100 100 re f ")
+
+	// Subpixel 20,000-element TJ (> MAX_ARRAY_CHUNK 4096 -> exercises chunking + subpixel elision)
+	strings.write_string(&sb, "BT /F1 0.0001 Tf 10 10 Td [")
+	for _ in 0..<20_000 {
+		strings.write_string(&sb, "(abcd) ")
+	}
+	strings.write_string(&sb, "] TJ ET ")
+
+	// 150,000-vertex polygon clip covering [0..100, 0..100] with micro-segments & collinear steps on edge
+	strings.write_string(&sb, "q 0 0 m ")
+	for i in 0..<75_000 {
+		// Walk along bottom edge [0..100] in collinear / sub-0.05px steps
+		x := f64(i) * (100.0 / 75_000.0)
+		fmt.sbprintf(&sb, "%.4f 0 l ", x)
+	}
+	for i in 0..<75_000 {
+		y := f64(i) * (100.0 / 75_000.0)
+		fmt.sbprintf(&sb, "100 %.4f l ", y)
+	}
+	strings.write_string(&sb, "0 100 l h W n 0 1 0 rg 0 0 100 100 re f Q ")
+
+	// Normal visible 5,000-item chunked TJ (> 4096 items): place (III) in chunk 2 AFTER 4096 zeros so both chunks execute!
+	strings.write_string(&sb, "BT /F1 18 Tf 5 50 Td 0 0 1 rg [")
+	for i in 0..<5000 {
+		if i == 4500 {
+			strings.write_string(&sb, "(III) ")
+		} else {
+			strings.write_string(&sb, "0 ")
+		}
+	}
+	strings.write_string(&sb, "] TJ ET ")
+
+	// 3. 300,000 non-collinear zig-zag vertices (> MAX_PATH_VERBS 250k, `recorte_millones` pattern) must stay bounded
+	strings.write_string(&sb, "q 0 0 m ")
+	for i in 0..<300_000 {
+		zx := (i * 37) % 100
+		zy := 100 * (i & 1)
+		fmt.sbprintf(&sb, "%d %d l ", zx, zy)
+	}
+	strings.write_string(&sb, "h W n 0 1 0 rg 0 0 5 5 re f Q")
+
+	cs_flate := zlib_store_compress(transmute([]u8)strings.to_string(sb))
+	defer delete(cs_flate)
+	cs_id := builder_add_stream(&b, "/Filter /FlateDecode", cs_flate)
+	res := "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+	data := build_single_page_pdf(&b, "[0 0 100 100]", res, fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	green_bg := px_rgba(&fb, 32, 16)
+	testing.expect(t, green_bg[1] >= 250 && green_bg[0] <= 5, "150k-vertex decimated polygon clip filled interior green cleanly")
+
+	saw_blue_glyph := false
+	for y in 16..<40 {
+		for x in 0..<32 {
+			p := px_rgba(&fb, x, y)
+			if p[2] >= 200 && p[0] <= 50 {
+				saw_blue_glyph = true
+				break
+			}
+		}
+		if saw_blue_glyph {
+			break
+		}
+	}
+	testing.expect(t, saw_blue_glyph, "Chunked >4096-item TJ array rendered glyph in second chunk")
+}
+

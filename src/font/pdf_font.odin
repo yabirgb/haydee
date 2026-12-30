@@ -169,8 +169,9 @@ Font_Cache_Key :: union {
 }
 
 Resolved_Font_Cache :: struct {
-	allocator: runtime.Allocator,
-	entries:   map[Font_Cache_Key]^Resolved_Font,
+	allocator:      runtime.Allocator,
+	entries:        map[Font_Cache_Key]^Resolved_Font,
+	failed_entries: map[Font_Cache_Key]Font_Error,
 }
 
 // -----------------------------------------------------------------------------
@@ -182,8 +183,9 @@ font_cache_init :: proc(c: ^Resolved_Font_Cache, allocator := context.allocator)
 		return
 	}
 	c^ = Resolved_Font_Cache{
-		allocator = allocator,
-		entries   = make(map[Font_Cache_Key]^Resolved_Font, 32, allocator),
+		allocator      = allocator,
+		entries        = make(map[Font_Cache_Key]^Resolved_Font, 32, allocator),
+		failed_entries = make(map[Font_Cache_Key]Font_Error, 16, allocator),
 	}
 }
 
@@ -198,6 +200,7 @@ font_cache_destroy :: proc(c: ^Resolved_Font_Cache) {
 		}
 	}
 	delete(c.entries)
+	delete(c.failed_entries)
 	c^ = {}
 }
 
@@ -216,9 +219,18 @@ font_cache_get_or_resolve :: proc(
 		if cached, ok := c.entries[key]; ok {
 			return cached, .None
 		}
+		if ferr, failed := c.failed_entries[key]; failed {
+			return nil, ferr
+		}
 	}
 
-	resolved := font_resolve_pdf_font(doc, font_obj, owner_ref, fallbacks, c.allocator) or_return
+	resolved, rerr := font_resolve_pdf_font(doc, font_obj, owner_ref, fallbacks, c.allocator)
+	if rerr != .None {
+		if has_key {
+			c.failed_entries[key] = rerr
+		}
+		return nil, rerr
+	}
 	ptr, aerr := new(Resolved_Font, c.allocator)
 	if aerr != nil {
 		font_destroy(&resolved)

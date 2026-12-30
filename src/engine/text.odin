@@ -40,6 +40,7 @@ Font_Res_Cache_Key :: struct {
 
 Font_Res_Cache_Val :: struct {
 	rf:         ^font.Resolved_Font,
+	failed:     bool,
 	owned_name: string,
 }
 
@@ -519,7 +520,7 @@ text_exec_operator :: proc(
 @(private="file")
 _text_select_font :: proc(eng: ^Engine_Context, name: string) {
 	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
-	if eng.last_tf_font != nil && eng.last_tf_epoch == eng.res_epoch && eng.last_tf_name == name {
+	if (eng.last_tf_font != nil || eng.last_tf_failed) && eng.last_tf_epoch == eng.res_epoch && eng.last_tf_name == name {
 		ef.cur_font = eng.last_tf_font
 		return
 	}
@@ -530,22 +531,39 @@ _text_select_font :: proc(eng: ^Engine_Context, name: string) {
 		eng.last_tf_name = cached.owned_name
 		eng.last_tf_epoch = eng.res_epoch
 		eng.last_tf_font = cached.rf
+		eng.last_tf_failed = cached.failed
 		return
 	}
 
+	name_clone := strings.clone(name, eng.arena_alloc)
 	font_obj, owner, found := lookup_resource(eng, "Font", name)
 	if !found || eng.font_cache == nil {
+		eng.font_res_cache[Font_Res_Cache_Key{epoch = eng.res_epoch, name = name_clone}] = Font_Res_Cache_Val{
+			failed     = true,
+			owned_name = name_clone,
+		}
 		ef.cur_font = nil
+		eng.last_tf_name = name_clone
+		eng.last_tf_epoch = eng.res_epoch
+		eng.last_tf_font = nil
+		eng.last_tf_failed = true
 		return
 	}
 
 	rf, ferr := font.font_cache_get_or_resolve(eng.font_cache, eng.doc, font_obj, owner, eng.fallbacks)
 	if ferr != .None {
+		eng.font_res_cache[Font_Res_Cache_Key{epoch = eng.res_epoch, name = name_clone}] = Font_Res_Cache_Val{
+			failed     = true,
+			owned_name = name_clone,
+		}
 		ef.cur_font = nil
+		eng.last_tf_name = name_clone
+		eng.last_tf_epoch = eng.res_epoch
+		eng.last_tf_font = nil
+		eng.last_tf_failed = true
 		return
 	}
 
-	name_clone := strings.clone(name, eng.arena_alloc)
 	eng.font_res_cache[Font_Res_Cache_Key{epoch = eng.res_epoch, name = name_clone}] = Font_Res_Cache_Val{
 		rf         = rf,
 		owned_name = name_clone,
@@ -554,6 +572,7 @@ _text_select_font :: proc(eng: ^Engine_Context, name: string) {
 	eng.last_tf_name = name_clone
 	eng.last_tf_epoch = eng.res_epoch
 	eng.last_tf_font = rf
+	eng.last_tf_failed = false
 }
 
 // Applies an ExtGState /Font [font_obj size] entry directly to the active state.
@@ -575,6 +594,11 @@ text_select_font_object :: proc(eng: ^Engine_Context, font_obj: pdf.Object, font
 		return
 	}
 	ef.cur_font = rf
+}
+
+@(private)
+text_show_array_chunk :: proc(eng: ^Engine_Context, arr: pdf.Array) {
+	_text_show_array(eng, arr)
 }
 
 @(private="file")
@@ -697,12 +721,13 @@ _text_show_bytes :: proc(eng: ^Engine_Context, raw: []u8) {
 			sem_bbox = gfx.rect_union(sem_bbox, gbox_dev)
 		}
 
-		// Render glyph (ISO 32000-1 §9.3.6: Tr does not affect Type 3 fonts)
+		// Render glyph (ISO 32000-1 §9.3.6: Tr does not affect Type 3 fonts; elide subpixel < 0.02px outline draws).
+		subpixel_elide := rf.subtype != .Type3 && !has_clip && gfx.matrix_max_scale(t_rm) < 0.02
 		if rf.subtype == .Type3 {
 			if eng.oc_hidden_depth == 0 {
 				_exec_type3_glyph(eng, rf, code.bytes[0], t_glyph_to_user)
 			}
-		} else if (mode != .Invisible || has_clip) && len(eng.cmds) < MAX_RENDER_CMDS {
+		} else if !subpixel_elide && (mode != .Invisible || has_clip) && len(eng.cmds) < MAX_RENDER_CMDS {
 			ppem := abs(t_fs) * gfx.matrix_max_scale(gs.ctm)
 			glyph_path, ok_gp := _get_or_extract_glyph_path(eng, rf, code, ppem)
 			if ok_gp && glyph_path.has_outline {
@@ -866,6 +891,7 @@ _emit_glyph_fill :: proc(
 	if gs.alpha_fill <= 0.0 || len(p.verbs) == 0 || len(eng.cmds) >= MAX_RENDER_CMDS {
 		return
 	}
+	ensure_smask_synced(eng)
 	if ef.fill_is_pattern && ef.fill_shading_pat != nil {
 		append(&eng.cmds, raster.Render_Cmd{
 			kind                 = .Fill_Shading,
@@ -921,6 +947,7 @@ _emit_glyph_stroke :: proc(
 	if gs.alpha_stroke <= 0.0 || len(p.verbs) == 0 || len(eng.cmds) >= MAX_RENDER_CMDS {
 		return
 	}
+	ensure_smask_synced(eng)
 	dash_src := gfx.gstate_dash_slice(gs)
 	dash_copy: []f64 = nil
 	if len(dash_src) > 0 {

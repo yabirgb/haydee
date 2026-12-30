@@ -1089,4 +1089,50 @@ test_usecmap_inheritance_stream_and_cycle_guard :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_font_cache_negative_cache_hostile_differences :: proc(t: ^testing.T) {
+	// Font 5 fails resolution because /Differences has > 1M tokens (exceeds pdf parser limit);
+	// font_cache_get_or_resolve must negative-cache the failure so 2,000 repeated Tf lookups finish in O(1).
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [")
+	for _ in 0..<520_000 {
+		strings.write_string(&sb, "65 /A ")
+	}
+	strings.write_string(&sb, "] >> >>")
+
+	pdf_bytes := _build_pdf_bytes([]_Pdf_Obj_Def{
+		{1, transmute([]u8)string("<< /Type /Catalog /Pages 2 0 R >>")},
+		{2, transmute([]u8)string("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")},
+		{3, transmute([]u8)string("<< /Type /Page /Parent 2 0 R >>")},
+		{5, transmute([]u8)strings.to_string(sb)},
+		{6, transmute([]u8)string("<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>")},
+	})
+
+	doc, derr := pdf.open_bytes(pdf_bytes)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	reg: font.Fallback_Registry
+	font.fallback_registry_init(&reg)
+	defer font.fallback_registry_destroy(&reg)
+
+	cache: font.Resolved_Font_Cache
+	font.font_cache_init(&cache)
+	defer font.font_cache_destroy(&cache)
+
+	start := time.now()
+	for _ in 0..<2000 {
+		_, ferr := font.font_cache_get_or_resolve(&cache, &doc, pdf.Obj_Ref{num = 5, gen = 0}, pdf.Obj_Ref{num = 5, gen = 0}, &reg)
+		testing.expect(t, ferr != .None, "Hostile >1M token Differences fails cleanly")
+		rf_ok, ok_err := font.font_cache_get_or_resolve(&cache, &doc, pdf.Obj_Ref{num = 6, gen = 0}, pdf.Obj_Ref{num = 6, gen = 0}, &reg)
+		testing.expect_value(t, ok_err, font.Font_Error.None)
+		testing.expect(t, rf_ok != nil, "Valid font still cached cleanly alongside negative-cached failure")
+	}
+	elapsed_ms := time.duration_milliseconds(time.diff(start, time.now()))
+	testing.expect(t, elapsed_ms < 2000.0, "2,000 cached font lookups + negative hits completed quickly")
+}
+
+
 
