@@ -23,14 +23,17 @@ DCT_Image_Result :: struct {
 }
 
 DCT_Info :: struct {
-	width:            int,
-	height:           int,
-	channels:         int,
-	precision:        int,
-	depth:            int,
-	color_space:      image.JPEG_Color_Space,
-	frame_type:       image.JPEG_Marker,
-	has_eoi:          bool,
+	width:             int,
+	height:            int,
+	channels:          int,
+	precision:         int,
+	depth:             int,
+	color_space:       image.JPEG_Color_Space,
+	frame_type:        image.JPEG_Marker,
+	progressive:       bool,
+	arithmetic:        bool,
+	has_sos:           bool,
+	has_eoi:           bool,
 	full_output_bytes: int,
 }
 
@@ -218,11 +221,98 @@ _jpeg_core_options :: proc "contextless" (params: DCT_Params) -> image.Options {
 }
 
 @(private="file")
-_scan_jpeg_headers :: proc(src: []u8) -> (precision: int, has_eoi: bool, ok: bool) {
-	if len(src) < 2 || src[0] != 0xFF || src[1] != u8(image.JPEG_Marker.SOI) {
-		return 0, false, false
+_JPEG_Header_Info :: struct {
+	width:           int,
+	height:          int,
+	raw_channels:    int,
+	precision:       int,
+	frame_type:      image.JPEG_Marker,
+	progressive:     bool,
+	arithmetic:      bool,
+	lossless:        bool,
+	hierarchical:    bool,
+	hier_precision:  int,
+	has_sof:         bool,
+	has_sos:         bool,
+	has_eoi:         bool,
+	jfif:            bool,
+	adobe:           bool,
+	adobe_transform: u8,
+	comp_ids:        [4]u8,
+}
+
+@(private="file")
+_scan_dnl_height :: proc(scan_data: []u8) -> int {
+	state := 0
+	nl: [4]u8
+	for b in scan_data {
+		switch state {
+		case 0:
+			if b == 0xFF {
+				state = 1
+			}
+		case 1:
+			switch {
+			case b == 0xFF:
+			case b == 0x00, b >= u8(image.JPEG_Marker.RST0) && b <= u8(image.JPEG_Marker.RST7):
+				state = 0
+			case b == u8(image.JPEG_Marker.DNL):
+				state = 2
+			case:
+				return 0
+			}
+		case:
+			nl[state - 2] = b
+			state += 1
+			if state == 6 {
+				seg_len := int(u16(nl[0]) << 8 | u16(nl[1]))
+				if seg_len < 4 {
+					return 0
+				}
+				return int(u16(nl[2]) << 8 | u16(nl[3]))
+			}
+		}
 	}
-	precision = 8
+	return 0
+}
+
+@(private="file")
+_validate_sof_components :: proc(payload: []u8, ncomp: int) -> (ids: [4]u8, ok: bool) {
+	if ncomp < 1 || ncomp > 4 || len(payload) < 6 + 3 * ncomp {
+		return {}, false
+	}
+	for ci in 0 ..< ncomp {
+		base := 6 + ci * 3
+		cid := payload[base]
+		sampling := payload[base + 1]
+		qi := payload[base + 2]
+		h_samp := sampling >> 4
+		v_samp := sampling & 0x0F
+		if h_samp < 1 || h_samp > 4 || v_samp < 1 || v_samp > 4 || qi > 3 {
+			return {}, false
+		}
+		for prev in 0 ..< ci {
+			if ids[prev] == cid {
+				return {}, false
+			}
+		}
+		ids[ci] = cid
+	}
+	return ids, true
+}
+
+@(private="file")
+_scan_jpeg_headers :: proc(src: []u8) -> (hdr: _JPEG_Header_Info, err: Error) {
+	if len(src) < 2 {
+		if len(src) == 1 && src[0] == 0xFF {
+			return {}, .Truncated_Input
+		}
+		return {}, .JPEG_Error
+	}
+	if src[0] != 0xFF || src[1] != u8(image.JPEG_Marker.SOI) {
+		return {}, .JPEG_Error
+	}
+
 	i := 2
 	for i < len(src) {
 		if src[i] != 0xFF {
@@ -237,36 +327,154 @@ _scan_jpeg_headers :: proc(src: []u8) -> (precision: int, has_eoi: bool, ok: boo
 		}
 		m := src[i]
 		i += 1
-		if m == 0x00 || (m >= 0xD0 && m <= 0xD7) || m == 0x01 {
+		marker := image.JPEG_Marker(m)
+		if m == 0x00 || (m >= u8(image.JPEG_Marker.RST0) && m <= u8(image.JPEG_Marker.RST7)) || marker == .TEM {
 			continue
 		}
-		if m == u8(image.JPEG_Marker.EOI) {
-			has_eoi = true
+		if marker == .SOI {
+			return {}, .JPEG_Error
+		}
+		if marker == .EOI {
+			hdr.has_eoi = true
 			break
 		}
 		if i + 2 > len(src) {
+			if !hdr.has_sof {
+				return {}, .Truncated_Input
+			}
 			break
 		}
 		seg_len := int(u16(src[i]) << 8 | u16(src[i + 1]))
-		if seg_len < 2 || i + seg_len > len(src) {
+		if seg_len < 2 {
+			return {}, .JPEG_Error
+		}
+		if i + seg_len > len(src) {
+			if !hdr.has_sof {
+				return {}, .Truncated_Input
+			}
 			break
 		}
-		#partial switch image.JPEG_Marker(m) {
+		payload := src[i + 2 : i + seg_len]
+
+		#partial switch marker {
+		case .APP0:
+			if len(payload) >= 5 && payload[4] == 0 && slice.equal(payload[:4], image.JFIF_Magic[:]) {
+				hdr.jfif = true
+			}
+		case .APP14:
+			if len(payload) >= 12 && string(payload[:5]) == "Adobe" {
+				hdr.adobe = true
+				hdr.adobe_transform = payload[11]
+			}
+		case .DHP:
+			if hdr.has_sof || hdr.hierarchical || len(payload) < 6 {
+				return {}, .JPEG_Error
+			}
+			prec := int(payload[0])
+			h := int(u16(payload[1]) << 8 | u16(payload[2]))
+			w := int(u16(payload[3]) << 8 | u16(payload[4]))
+			ncomp := int(payload[5])
+			if prec < 2 || prec > 16 || w == 0 {
+				return {}, .JPEG_Error
+			}
+			ids, comp_ok := _validate_sof_components(payload, ncomp)
+			if !comp_ok {
+				return {}, .JPEG_Error
+			}
+			hdr.hierarchical = true
+			hdr.hier_precision = prec
+			hdr.precision = prec
+			hdr.width = w
+			hdr.height = h
+			hdr.raw_channels = ncomp
+			hdr.comp_ids = ids
 		case .SOF0, .SOF1, .SOF2, .SOF3, .SOF5, .SOF6, .SOF7, .SOF9, .SOF10, .SOF11, .SOF13, .SOF14, .SOF15:
-			if seg_len >= 8 {
-				precision = int(src[i + 2])
+			differential := (marker >= .SOF5 && marker <= .SOF7) || marker >= .SOF13
+			if differential && !hdr.hierarchical {
+				return {}, .JPEG_Error
 			}
+			if hdr.has_sof && !hdr.hierarchical {
+				return {}, .JPEG_Error
+			}
+			if len(payload) < 6 {
+				return {}, .JPEG_Error
+			}
+			prec := int(payload[0])
+			h := int(u16(payload[1]) << 8 | u16(payload[2]))
+			w := int(u16(payload[3]) << 8 | u16(payload[4]))
+			ncomp := int(payload[5])
+
+			lossless := marker == .SOF3 || marker == .SOF7 || marker == .SOF11 || marker == .SOF15
+			switch {
+			case lossless:
+				if prec < 2 || prec > 16 {
+					return {}, .JPEG_Error
+				}
+			case marker == .SOF0:
+				if prec != 8 {
+					return {}, .JPEG_Error
+				}
+			case:
+				if prec != 8 && prec != 12 {
+					return {}, .JPEG_Error
+				}
+			}
+			if w == 0 {
+				return {}, .JPEG_Error
+			}
+			ids, comp_ok := _validate_sof_components(payload, ncomp)
+			if !comp_ok {
+				return {}, .JPEG_Error
+			}
+			if hdr.hierarchical {
+				if prec != hdr.hier_precision || w > hdr.width || (hdr.height > 0 && h > hdr.height) {
+					return {}, .JPEG_Error
+				}
+				if !hdr.has_sof {
+					hdr.frame_type = marker
+					hdr.progressive = marker == .SOF2 || marker == .SOF6 || marker == .SOF10 || marker == .SOF14
+					hdr.arithmetic = marker >= .SOF9
+					hdr.lossless = lossless
+				}
+			} else {
+				hdr.width = w
+				hdr.height = h
+				hdr.raw_channels = ncomp
+				hdr.precision = prec
+				hdr.frame_type = marker
+				hdr.progressive = marker == .SOF2 || marker == .SOF6 || marker == .SOF10 || marker == .SOF14
+				hdr.arithmetic = marker >= .SOF9
+				hdr.lossless = lossless
+				hdr.comp_ids = ids
+			}
+			hdr.has_sof = true
 		case .SOS:
-			// Check tail for EOI marker cleanly.
-			if len(src) >= 2 && src[len(src) - 2] == 0xFF && src[len(src) - 1] == u8(image.JPEG_Marker.EOI) {
-				has_eoi = true
+			if !hdr.has_sof {
+				return {}, .JPEG_Error
 			}
-			return precision, has_eoi, true
+			hdr.has_sos = true
+			if hdr.height == 0 {
+				if dnl_h := _scan_dnl_height(src[i + seg_len:]); dnl_h > 0 {
+					hdr.height = dnl_h
+				}
+			}
+			// Check trailing EOI marker cleanly in O(1) without scanning all entropy bytes.
+			if len(src) >= 2 && src[len(src) - 2] == 0xFF && src[len(src) - 1] == u8(image.JPEG_Marker.EOI) {
+				hdr.has_eoi = true
+			}
+			return hdr, .None
 		case:
 		}
 		i += seg_len
 	}
-	return precision, has_eoi, true
+
+	if !hdr.has_sof {
+		if hdr.has_eoi {
+			return {}, .JPEG_Error
+		}
+		return {}, .Truncated_Input
+	}
+	return hdr, .None
 }
 
 @(private="file")
@@ -304,25 +512,17 @@ _open_jpeg_context :: proc(
 	return false, .None
 }
 
-// Inspects JPEG headers without allocating image pixel planes.
+// Inspects JPEG markers directly without calling core:image/jpeg or allocating pixel planes.
 probe_dct_info :: proc(src: []u8, params := DEFAULT_DCT_PARAMS) -> (info: DCT_Info, err: Error) {
-	precision, has_eoi, hdr_ok := _scan_jpeg_headers(src)
-	if !hdr_ok {
-		return {}, .JPEG_Error
-	}
-	opts := _jpeg_core_options(params) + {.do_not_decompress_image}
-	img, jerr := jpeg.load_from_bytes(src, opts)
-	if jerr != nil {
-		return {}, _map_jpeg_err(jerr)
-	}
-	defer jpeg.destroy(img)
+	hdr := _scan_jpeg_headers(src) or_return
 
-	out_channels := img.channels
-	if img.channels == 1 && params.expand_grayscale_to_rgb {
+	out_channels := hdr.raw_channels
+	if hdr.raw_channels == 1 && params.expand_grayscale_to_rgb {
 		out_channels = 3
 	}
-	bytes_per_sample := 2 if img.depth > 8 else 1
-	px_count, ok1 := checked_mul_int(img.width, img.height)
+	depth := 8 if hdr.precision <= 8 else 16
+	bytes_per_sample := 2 if depth > 8 else 1
+	px_count, ok1 := checked_mul_int(hdr.width, hdr.height)
 	if !ok1 {
 		return {}, .Output_Budget_Exceeded
 	}
@@ -335,27 +535,51 @@ probe_dct_info :: proc(src: []u8, params := DEFAULT_DCT_PARAMS) -> (info: DCT_In
 		return {}, .Output_Budget_Exceeded
 	}
 
-	jmeta, has_meta := img.metadata.(^image.JPEG_Info)
-	cs := jmeta.color_space if has_meta else .YCbCr
-	ft := jmeta.frame_type if has_meta else .SOF0
+	cs: image.JPEG_Color_Space = .YCbCr
+	switch hdr.raw_channels {
+	case 1:
+		cs = .Gray
+	case 2:
+		cs = .Gray_Alpha
+	case 3:
+		if hdr.adobe {
+			cs = .RGB if hdr.adobe_transform == 0 else .YCbCr
+		} else if hdr.jfif {
+			cs = .YCbCr
+		} else if hdr.comp_ids[0] == 'R' && hdr.comp_ids[1] == 'G' && hdr.comp_ids[2] == 'B' {
+			cs = .RGB
+		} else if hdr.lossless {
+			cs = .RGB
+		} else {
+			cs = .YCbCr
+		}
+	case 4:
+		cs = .YCCK if (hdr.adobe && hdr.adobe_transform == 2) else .CMYK
+	}
 
 	if ct, has_ct := params.color_transform.?; has_ct {
-		if img.channels == 3 {
+		if ct != 0 && ct != 1 {
+			return {}, .Invalid_Options
+		}
+		if hdr.raw_channels == 3 {
 			cs = .RGB if ct == 0 else .YCbCr
-		} else if img.channels == 4 {
+		} else if hdr.raw_channels == 4 {
 			cs = .CMYK if ct == 0 else .YCCK
 		}
 	}
 
 	return DCT_Info{
-		width             = img.width,
-		height            = img.height,
+		width             = hdr.width,
+		height            = hdr.height,
 		channels          = out_channels,
-		precision         = precision,
-		depth             = img.depth,
+		precision         = hdr.precision,
+		depth             = depth,
 		color_space       = cs,
-		frame_type        = ft,
-		has_eoi           = has_eoi,
+		frame_type        = hdr.frame_type,
+		progressive       = hdr.progressive,
+		arithmetic        = hdr.arithmetic,
+		has_sos           = hdr.has_sos,
+		has_eoi           = hdr.has_eoi,
 		full_output_bytes = total_bytes,
 	}, .None
 }
@@ -370,6 +594,9 @@ decode_dct :: proc(
 		return {}, .Invalid_Options
 	}
 	info := probe_dct_info(src, params) or_return
+	if !info.has_sos {
+		return {}, .Truncated_Input
+	}
 	if params.strict_eoi && !info.has_eoi {
 		return {}, .Truncated_Input
 	}
@@ -433,6 +660,20 @@ decode_dct :: proc(
 // ============================================================================
 // DCT-Domain Downscaled & ROI Helpers
 // ============================================================================
+
+@(private="file")
+_validate_dct_component :: proc(h, v, blocks_w, blocks_h, stride: int, coeffs: []i16) -> Error {
+	if h <= 0 || v <= 0 || blocks_w <= 0 || blocks_h <= 0 || stride < blocks_w || coeffs == nil {
+		return .JPEG_Error
+	}
+	needed_blocks, ok_nb := checked_mul_int(blocks_h - 1, stride)
+	needed_end, ok_ne := checked_add_int(needed_blocks, blocks_w)
+	needed_coeffs, ok_nc := checked_mul_int(needed_end, 64)
+	if !ok_nb || !ok_ne || !ok_nc || needed_coeffs > len(coeffs) {
+		return .Truncated_Input
+	}
+	return .None
+}
 
 @(private="file")
 _supports_dct_coeffs :: proc "contextless" (ft: image.JPEG_Marker) -> bool {
@@ -834,14 +1075,24 @@ decode_dct_downscaled :: proc(
 	}
 
 	info := probe_dct_info(src, params) or_return
+	if !info.has_sos {
+		return {}, .Truncated_Input
+	}
 	if params.strict_eoi && !info.has_eoi {
 		return {}, .Truncated_Input
+	}
+	if info.width <= 0 || info.height <= 0 || info.channels <= 0 {
+		return {}, .JPEG_Error
 	}
 
 	dst_w := max(1, (info.width + scale_denom - 1) / scale_denom)
 	dst_h := max(1, (info.height + scale_denom - 1) / scale_denom)
 	bytes_per_sample := 2 if info.depth > 8 else 1
-	out_bytes := checked_mul_int(dst_w * dst_h, info.channels * bytes_per_sample) or_else -1
+	dst_px, ok_px := checked_mul_int(dst_w, dst_h)
+	if !ok_px {
+		return {}, .Output_Budget_Exceeded
+	}
+	out_bytes := checked_mul_int(dst_px, info.channels * bytes_per_sample) or_else -1
 	if out_bytes < 0 || out_bytes > max_output_bytes {
 		return {}, .Output_Budget_Exceeded
 	}
@@ -871,6 +1122,22 @@ decode_dct_downscaled :: proc(
 	}
 	defer jpeg.destroy_coefficients(&dct)
 
+	if dct.width <= 0 || dct.height <= 0 || dct.component_count < 1 || dct.component_count > 4 || dct.hmax <= 0 || dct.vmax <= 0 {
+		return {}, .JPEG_Error
+	}
+	if dct.width != info.width || dct.height != info.height {
+		dst_w = max(1, (dct.width + scale_denom - 1) / scale_denom)
+		dst_h = max(1, (dct.height + scale_denom - 1) / scale_denom)
+		res_px, ok_rpx := checked_mul_int(dst_w, dst_h)
+		if !ok_rpx {
+			return {}, .Output_Budget_Exceeded
+		}
+		out_bytes = checked_mul_int(res_px, info.channels * bytes_per_sample) or_else -1
+		if out_bytes < 0 || out_bytes > max_output_bytes {
+			return {}, .Output_Budget_Exceeded
+		}
+	}
+
 	out_pixels, aerr := make([]u8, out_bytes, allocator)
 	if aerr != nil {
 		return {}, .Allocation_Failed
@@ -895,6 +1162,10 @@ decode_dct_downscaled :: proc(
 
 	for ci in 0 ..< dct.component_count {
 		c := &dct.components[ci]
+		if verr := _validate_dct_component(c.h, c.v, c.blocks_w, c.blocks_h, c.stride, c.coefficients); verr != .None {
+			return {}, verr
+		}
+
 		// Effective component downscale keeps chroma proportional to downscaled luma.
 		comp_scale_x := clamp((scale_denom * c.h) / dct.hmax, 1, 8)
 		comp_scale_y := clamp((scale_denom * c.v) / dct.vmax, 1, 8)
@@ -907,9 +1178,13 @@ decode_dct_downscaled :: proc(
 		if ph_blk != 1 && ph_blk != 2 && ph_blk != 4 && ph_blk != 8 {
 			ph_blk = 4 if ph_blk >= 3 else 2
 		}
-		pw := c.blocks_w * pw_blk
-		ph := c.blocks_h * ph_blk
-		plane, perr := make([]i32, pw * ph, allocator)
+		pw, ok_pw := checked_mul_int(c.blocks_w, pw_blk)
+		ph, ok_ph := checked_mul_int(c.blocks_h, ph_blk)
+		plane_len, ok_plen := checked_mul_int(pw, ph)
+		if !ok_pw || !ok_ph || !ok_plen || plane_len <= 0 {
+			return {}, .Output_Budget_Exceeded
+		}
+		plane, perr := make([]i32, plane_len, allocator)
 		if perr != nil {
 			return {}, .Allocation_Failed
 		}
@@ -960,16 +1235,19 @@ decode_dct_downscaled :: proc(
 			samples: [4]i32
 			for ci in 0 ..< dct.component_count {
 				c := &dct.components[ci]
-				raw_sx := scale_denom * c.h
-				raw_sy := scale_denom * c.v
-				if raw_sx >= dct.hmax && raw_sy >= dct.vmax {
+				if comp_pw[ci] * scale_denom * c.h == 8 * dct.hmax && comp_ph[ci] * scale_denom * c.v == 8 * dct.vmax {
 					// Component patch resolution already matches dst_w x dst_h 1:1.
 					sx := min(x, comp_w[ci] - 1)
 					sy := min(y, comp_h[ci] - 1)
 					samples[ci] = comp_planes[ci][sy * comp_w[ci] + sx]
+				} else if scale_denom * c.h >= dct.hmax && scale_denom * c.v >= dct.vmax {
+					// Non-power-of-two sampling factor (e.g. hmax=3): map proportional coordinates directly.
+					sx := min((x * scale_denom * c.h * comp_pw[ci]) / (8 * dct.hmax), comp_w[ci] - 1)
+					sy := min((y * scale_denom * c.v * comp_ph[ci]) / (8 * dct.vmax), comp_h[ci] - 1)
+					samples[ci] = comp_planes[ci][sy * comp_w[ci] + sx]
 				} else {
-					eff_h := min(dct.hmax, raw_sx)
-					eff_v := min(dct.vmax, raw_sy)
+					eff_h := min(dct.hmax, scale_denom * c.h)
+					eff_v := min(dct.vmax, scale_denom * c.v)
 					cw := max(1, (dst_w * eff_h + dct.hmax - 1) / dct.hmax)
 					ch := max(1, (dst_h * eff_v + dct.vmax - 1) / dct.vmax)
 					samples[ci] = _sample_component_upsampled(
@@ -1021,8 +1299,14 @@ decode_dct_roi :: proc(
 		return {}, .Invalid_ROI
 	}
 	info := probe_dct_info(src, params) or_return
+	if !info.has_sos {
+		return {}, .Truncated_Input
+	}
 	if params.strict_eoi && !info.has_eoi {
 		return {}, .Truncated_Input
+	}
+	if info.width <= 0 || info.height <= 0 || info.channels <= 0 {
+		return {}, .JPEG_Error
 	}
 	end_x, ok_x := checked_add_int(roi.x, roi.w)
 	end_y, ok_y := checked_add_int(roi.y, roi.h)
@@ -1086,8 +1370,15 @@ decode_dct_roi :: proc(
 	center_i := i32(1) << u32(dct.precision - 1)
 	maxval := i32(1) << u32(dct.precision) - 1
 
+	if dct.width <= 0 || dct.height <= 0 || dct.component_count < 1 || dct.component_count > 4 || dct.hmax <= 0 || dct.vmax <= 0 {
+		return {}, .JPEG_Error
+	}
 	for ci in 0 ..< dct.component_count {
 		c := &dct.components[ci]
+		if verr := _validate_dct_component(c.h, c.v, c.blocks_w, c.blocks_h, c.stride, c.coefficients); verr != .None {
+			return {}, verr
+		}
+
 		comp_w := (dct.width * c.h + dct.hmax - 1) / dct.hmax
 		comp_h := (dct.height * c.v + dct.vmax - 1) / dct.vmax
 		cx0 := max(0, (roi.x * c.h) / dct.hmax - 1)
@@ -1102,7 +1393,11 @@ decode_dct_roi :: proc(
 
 		pw := (bx1 - bx0 + 1) * 8
 		ph := (by1 - by0 + 1) * 8
-		data, perr := make([]i32, pw * ph, allocator)
+		patch_len, ok_pl := checked_mul_int(pw, ph)
+		if !ok_pl || patch_len <= 0 {
+			return {}, .Output_Budget_Exceeded
+		}
+		data, perr := make([]i32, patch_len, allocator)
 		if perr != nil {
 			return {}, .Allocation_Failed
 		}

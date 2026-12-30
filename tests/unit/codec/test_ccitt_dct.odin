@@ -972,3 +972,292 @@ test_dct_arena_and_temp_allocator_8_conforme_cases :: proc(t: ^testing.T) {
 	}
 }
 
+@(private="file")
+make_minimal_solid_baseline_jpeg :: proc(width, height, n_comp: int, allocator := context.allocator) -> []u8 {
+	// Constructs a minimal valid baseline JFIF JPEG with constant DC (+5 * quant[0]=8 -> Y=133)
+	// and zero AC coefficients so >64MP JPEGs can be generated and decoded quickly under ASan.
+	out := make([dynamic]u8, 0, 256, allocator)
+	append(&out, 0xFF, 0xD8) // SOI
+	// APP0 JFIF
+	append(&out,
+		0xFF, 0xE0, 0x00, 0x10,
+		'J', 'F', 'I', 'F', 0x00,
+		0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+	)
+	// DQT (table 0, 8-bit, quant = 8 across all 64 coeffs)
+	append(&out, 0xFF, 0xDB, 0x00, 0x43, 0x00)
+	for _ in 0 ..< 64 {
+		append(&out, 8)
+	}
+	// SOF0
+	sof_len := u16(8 + 3 * n_comp)
+	append(&out,
+		0xFF, 0xC0,
+		u8(sof_len >> 8), u8(sof_len & 0xFF),
+		8,
+		u8(height >> 8), u8(height & 0xFF),
+		u8(width >> 8), u8(width & 0xFF),
+		u8(n_comp),
+	)
+	if n_comp == 1 {
+		append(&out, 1, 0x11, 0)
+	} else {
+		append(&out, 1, 0x22, 0) // S420 Y
+		append(&out, 2, 0x11, 0) // S420 Cb
+		append(&out, 3, 0x11, 0) // S420 Cr
+	}
+	// DHT: DC table 0 ({1-bit code 0 -> cat 0, 1-bit code 1 -> cat 3}) & AC table 0 ({0 -> EOB, 1 -> ZRL/unused})
+	append(&out,
+		0xFF, 0xC4, 0x00, 0x15, 0x00,
+		2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0x00, 0x03,
+	)
+	append(&out,
+		0xFF, 0xC4, 0x00, 0x15, 0x10,
+		2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0x00, 0x01,
+	)
+	// SOS
+	sos_len := u16(6 + 2 * n_comp)
+	append(&out, 0xFF, 0xDA, u8(sos_len >> 8), u8(sos_len & 0xFF), u8(n_comp))
+	for ci in 1 ..= n_comp {
+		append(&out, u8(ci), 0x00)
+	}
+	append(&out, 0x00, 0x3F, 0x00)
+
+	// Entropy stream: block 0 sets Y DC = +5 (bits `1` + `101` + `0` = `11010`), rest are 2 zero bits (`00`).
+	total_blocks: int
+	if n_comp == 1 {
+		bx := (width + 7) / 8
+		by := (height + 7) / 8
+		total_blocks = bx * by
+	} else {
+		mcux := (width + 15) / 16
+		mcuy := (height + 15) / 16
+		total_blocks = mcux * mcuy * 6
+	}
+	total_bits := 5 + (total_blocks - 1) * 2
+	entropy_bytes := (total_bits + 7) / 8
+	start := len(out)
+	resize(&out, start + entropy_bytes)
+	out[start] = 0b11010000 // First 5 bits = 11010, followed by zero bits (never produces 0xFF).
+	append(&out, 0xFF, 0xD9) // EOI
+	return out[:]
+}
+
+@(test)
+test_dct_gt64mp_downscaled_and_hostile_sof_guards :: proc(t: ^testing.T) {
+	// 1. >64 MP JPEGs matching `escaneo` (8880x8560 = 76 MP) and `jpeg_gigante` (16000x16000 = 256 MP):
+	//    - `probe_dct_info` must succeed via direct SOF marker parsing with 0 allocations.
+	//    - Full `decode_dct` must fail with .Output_Budget_Exceeded under tight 64 MiB PDF-arena budget.
+	//    - `decode_dct_downscaled` must succeed cleanly with exact downscaled dims & pixels and 0 leaks.
+	Large_Case :: struct {
+		w:      int,
+		h:      int,
+		n_comp: int,
+		scales: []int,
+	}
+	large_cases := [?]Large_Case{
+		{8880, 8560, 3, {8, 4, 2}},
+		{16000, 16000, 3, {8}},
+	}
+	BUDGET_64MIB :: 64 * 1024 * 1024
+
+	for lc in large_cases {
+		jpg := make_minimal_solid_baseline_jpeg(lc.w, lc.h, lc.n_comp)
+		defer delete(jpg)
+
+		orig_alloc := context.allocator
+		probe_track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&probe_track, orig_alloc)
+		context.allocator = mem.tracking_allocator(&probe_track)
+		info, perr := codec.probe_dct_info(jpg)
+		context.allocator = orig_alloc
+		testing.expect_value(t, probe_track.total_allocation_count, 0)
+		testing.expect_value(t, len(probe_track.allocation_map), 0)
+		mem.tracking_allocator_destroy(&probe_track)
+
+		testing.expect_value(t, perr, codec.Error.None)
+		testing.expect_value(t, info.width, lc.w)
+		testing.expect_value(t, info.height, lc.h)
+		testing.expect_value(t, info.channels, lc.n_comp)
+		testing.expect_value(t, info.frame_type, image.JPEG_Marker.SOF0)
+		testing.expect_value(t, info.progressive, false)
+		testing.expect_value(t, info.arithmetic, false)
+		testing.expect_value(t, info.has_sos, true)
+		testing.expect_value(t, info.has_eoi, true)
+		testing.expect_value(t, info.full_output_bytes, lc.w * lc.h * lc.n_comp)
+
+		// Full decode under 64 MiB cap must fail cleanly BEFORE allocating pixels.
+		over_res, over_err := codec.decode_dct(jpg, BUDGET_64MIB)
+		defer codec.dct_result_destroy(&over_res)
+		testing.expect_value(t, over_err, codec.Error.Output_Budget_Exceeded)
+
+		for scale in lc.scales {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			tr_alloc := mem.tracking_allocator(&track)
+
+			ds, derr := codec.decode_dct_downscaled(jpg, scale, BUDGET_64MIB, codec.DEFAULT_DCT_PARAMS, tr_alloc)
+			testing.expect_value(t, derr, codec.Error.None)
+			want_w := (lc.w + scale - 1) / scale
+			want_h := (lc.h + scale - 1) / scale
+			testing.expect_value(t, ds.width, want_w)
+			testing.expect_value(t, ds.height, want_h)
+			testing.expect_value(t, ds.channels, lc.n_comp)
+			testing.expect_value(t, len(ds.pixels), want_w * want_h * lc.n_comp)
+
+			// Verify representative corner/center pixels match Y=133, Cb=128, Cr=128 -> RGB(133,133,133).
+			if len(ds.pixels) >= 3 {
+				testing.expect(t, abs(int(ds.pixels[0]) - 133) <= 2, "top-left pixel R mismatch")
+				testing.expect(t, abs(int(ds.pixels[1]) - 133) <= 2, "top-left pixel G mismatch")
+				testing.expect(t, abs(int(ds.pixels[2]) - 133) <= 2, "top-left pixel B mismatch")
+				mid := ((want_h / 2) * want_w + (want_w / 2)) * lc.n_comp
+				testing.expect(t, abs(int(ds.pixels[mid + 0]) - 133) <= 2, "center pixel R mismatch")
+				testing.expect(t, abs(int(ds.pixels[mid + 1]) - 133) <= 2, "center pixel G mismatch")
+				testing.expect(t, abs(int(ds.pixels[mid + 2]) - 133) <= 2, "center pixel B mismatch")
+				last := len(ds.pixels) - lc.n_comp
+				testing.expect(t, abs(int(ds.pixels[last + 0]) - 133) <= 2, "bottom-right pixel mismatch")
+			}
+
+			codec.dct_result_destroy(&ds)
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+			mem.tracking_allocator_destroy(&track)
+		}
+	}
+
+	// 2. Direct SOF header probing: progressive (SOF2) & arithmetic (SOF9 / SOF10) flags + 0xFF fills.
+	{
+		prog_arith_cases := [?]struct {
+			marker:      u8,
+			want_marker: image.JPEG_Marker,
+			want_prog:   bool,
+			want_arith:  bool,
+		}{
+			{0xC2, .SOF2, true, false},
+			{0xC9, .SOF9, false, true},
+			{0xCA, .SOF10, true, true},
+		}
+		for pc in prog_arith_cases {
+			// SOI + excess 0xFF fills (`jpeg_rellenos`-style) + SOF(100x200, 3ch) + SOS + EOI
+			hdr := [?]u8{
+				0xFF, 0xD8,
+				0xFF, 0xFF, 0xFF, pc.marker,
+				0x00, 0x11, 8,
+				0x00, 0xC8, // height = 200
+				0x00, 0x64, // width  = 100
+				3,
+				1, 0x22, 0,
+				2, 0x11, 0,
+				3, 0x11, 0,
+				0xFF, 0xFF, 0xDA,
+				0x00, 0x0C, 3, 1, 0x00, 2, 0x00, 3, 0x00, 0x00, 0x3F, 0x00,
+				0x00,
+				0xFF, 0xD9,
+			}
+			info, err := codec.probe_dct_info(hdr[:])
+			testing.expect_value(t, err, codec.Error.None)
+			testing.expect_value(t, info.width, 100)
+			testing.expect_value(t, info.height, 200)
+			testing.expect_value(t, info.channels, 3)
+			testing.expect_value(t, info.frame_type, pc.want_marker)
+			testing.expect_value(t, info.progressive, pc.want_prog)
+			testing.expect_value(t, info.arithmetic, pc.want_arith)
+			testing.expect_value(t, info.has_sos, true)
+			testing.expect_value(t, info.has_eoi, true)
+		}
+	}
+
+	// 3. `ancho_gigante` (65535x65535 = 4.29 GP) bomb rejection + hostile/truncated SOF & SOS guards:
+	{
+		giant_sof := [?]u8{
+			0xFF, 0xD8,
+			0xFF, 0xC0, 0x00, 0x11, 8,
+			0xFF, 0xFF, // height = 65535
+			0xFF, 0xFF, // width  = 65535
+			3,
+			1, 0x11, 0,
+			2, 0x11, 0,
+			3, 0x11, 0,
+			0xFF, 0xDA, 0x00, 0x0C, 3, 1, 0x00, 2, 0x00, 3, 0x00, 0x00, 0x3F, 0x00,
+			0xFF, 0xD9,
+		}
+		ginfo, gerr := codec.probe_dct_info(giant_sof[:])
+		testing.expect_value(t, gerr, codec.Error.None)
+		testing.expect_value(t, ginfo.width, 65535)
+		testing.expect_value(t, ginfo.height, 65535)
+
+		d1, e1 := codec.decode_dct(giant_sof[:], BUDGET_64MIB)
+		defer codec.dct_result_destroy(&d1)
+		testing.expect_value(t, e1, codec.Error.Output_Budget_Exceeded)
+
+		// Even 1/8 downscale of 65535x65535x3 = 8192*8192*3 = 192 MiB > 64 MiB -> rejected upfront!
+		d2, e2 := codec.decode_dct_downscaled(giant_sof[:], 8, BUDGET_64MIB)
+		defer codec.dct_result_destroy(&d2)
+		testing.expect_value(t, e2, codec.Error.Output_Budget_Exceeded)
+	}
+
+	// Hostile / malformed SOF & truncated SOS streams (`jpeg_cortado` / `jpeg_dos_marcos` / invalid geometry).
+	Bad_Case :: struct {
+		name:     string,
+		bytes:    []u8,
+		want_err: codec.Error,
+	}
+	bad_decode_cases := [?]Bad_Case{
+		// Truncated right after SOI (`0xFF` dangling or incomplete marker)
+		{"truncated_soi_marker", {0xFF, 0xD8, 0xFF}, .Truncated_Input},
+		// Truncated inside SOF segment length/payload
+		{"truncated_inside_sof", {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 8, 0x00, 0x10}, .Truncated_Input},
+		// Valid SOF but truncated before any SOS (`jpeg_cortado`-style)
+		{"sof_without_sos", {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x08, 0x00, 0x08, 1, 1, 0x11, 0}, .Truncated_Input},
+		// Width == 0
+		{"zero_width", {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x08, 0x00, 0x00, 1, 1, 0x11, 0}, .JPEG_Error},
+		// Zero channels / >4 channels
+		{"zero_channels", {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08, 8, 0x00, 0x08, 0x00, 0x08, 0}, .JPEG_Error},
+		{"five_channels", {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x17, 8, 0x00, 0x08, 0x00, 0x08, 5, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0, 5, 0x11, 0}, .JPEG_Error},
+		// Sampling factor == 0
+		{"zero_sampling", {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x08, 0x00, 0x08, 1, 1, 0x01, 0}, .JPEG_Error},
+		// Duplicate component IDs
+		{"dup_comp_id", {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0E, 8, 0x00, 0x08, 0x00, 0x08, 2, 1, 0x11, 0, 1, 0x11, 0}, .JPEG_Error},
+		// SOF0 with 12-bit precision (invalid for baseline)
+		{"sof0_12bit", {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 12, 0x00, 0x08, 0x00, 0x08, 1, 1, 0x11, 0}, .JPEG_Error},
+		// Non-hierarchical differential SOF5
+		{"non_hier_sof5", {0xFF, 0xD8, 0xFF, 0xC5, 0x00, 0x0B, 8, 0x00, 0x08, 0x00, 0x08, 1, 1, 0x11, 0}, .JPEG_Error},
+		// SOS before SOF
+		{"sos_before_sof", {0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0x00, 0x3F, 0x00}, .JPEG_Error},
+		// Duplicate SOF before SOS (`jpeg_dos_marcos`)
+		{"dup_sof", {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x08, 0x00, 0x08, 1, 1, 0x11, 0, 0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x08, 0x00, 0x08, 1, 1, 0x11, 0}, .JPEG_Error},
+		// Height == 0 without DNL marker
+		{"height_zero_no_dnl", {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x00, 0x00, 0x08, 1, 1, 0x11, 0, 0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0x00, 0x3F, 0x00, 0xFF, 0xD9}, .JPEG_Error},
+	}
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	tr_alloc := mem.tracking_allocator(&track)
+
+	for bc in bad_decode_cases {
+		if bc.name != "sof_without_sos" && bc.name != "height_zero_no_dnl" {
+			_, perr := codec.probe_dct_info(bc.bytes)
+			testing.expect_value(t, perr, bc.want_err)
+		}
+		res_d, derr := codec.decode_dct(bc.bytes, 1024, codec.DEFAULT_DCT_PARAMS, tr_alloc)
+		codec.dct_result_destroy(&res_d)
+		testing.expect_value(t, derr, bc.want_err)
+
+		res_ds, dserr := codec.decode_dct_downscaled(bc.bytes, 2, 1024, codec.DEFAULT_DCT_PARAMS, tr_alloc)
+		codec.dct_result_destroy(&res_ds)
+		testing.expect_value(t, dserr, bc.want_err)
+
+		res_roi, rerr := codec.decode_dct_roi(bc.bytes, codec.DCT_ROI{0, 0, 4, 4}, 1024, codec.DEFAULT_DCT_PARAMS, tr_alloc)
+		codec.dct_result_destroy(&res_roi)
+		if rerr != bc.want_err && rerr != .Invalid_ROI {
+			testing.expect_value(t, rerr, bc.want_err)
+		}
+	}
+
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+

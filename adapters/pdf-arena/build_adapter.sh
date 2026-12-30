@@ -7,7 +7,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 ODIN_BIN="${ODIN:-odin}"
 BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build}"
 MICROARCH_FLAG="${MICROARCH:--microarch:native}"
-VET_FLAGS=(-vet -integer-division-by-zero:trap)
+VET_FLAGS=(-vet -integer-division-by-zero:trap -define:MAX_DIMENSIONS=4294836225)
 
 MODE="release"
 ARENA_DIR=""
