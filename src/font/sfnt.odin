@@ -63,6 +63,11 @@ SFNT_Font :: struct {
 	prep_data:        []byte,
 	cvt_data:         []byte,
 	cff_data:         []byte,
+	colr_data:        []byte,
+	cpal_data:        []byte,
+	sbix_data:        []byte,
+	cbdt_data:        []byte,
+	cblc_data:        []byte,
 
 	cmaps:            [dynamic]SFNT_CMap_Subtable,
 	post_names:       [dynamic]string,
@@ -223,8 +228,14 @@ _sfnt_parse_at :: proc(data: []byte, header_off: u64, init_vm := true, allocator
 	font.prep_data = _find_table(&font, make_tag('p', 'r', 'e', 'p'))
 	font.cvt_data  = _find_table(&font, make_tag('c', 'v', 't', ' '))
 	font.cff_data  = _find_table(&font, make_tag('C', 'F', 'F', ' '))
+	font.colr_data = _find_table(&font, make_tag('C', 'O', 'L', 'R'))
+	font.cpal_data = _find_table(&font, make_tag('C', 'P', 'A', 'L'))
+	font.sbix_data = _find_table(&font, make_tag('s', 'b', 'i', 'x'))
+	font.cbdt_data = _find_table(&font, make_tag('C', 'B', 'D', 'T'))
+	font.cblc_data = _find_table(&font, make_tag('C', 'B', 'L', 'C'))
 
-	if !is_otto && (font.loca_data == nil || font.glyf_data == nil) {
+	has_color_bitmap := font.sbix_data != nil || (font.cbdt_data != nil && font.cblc_data != nil)
+	if !is_otto && !has_color_bitmap && (font.loca_data == nil || font.glyf_data == nil) {
 		return font, .Missing_Required_Table
 	}
 
@@ -235,7 +246,7 @@ _sfnt_parse_at :: proc(data: []byte, header_off: u64, init_vm := true, allocator
 		_parse_post_table(&font)
 	}
 
-	if init_vm && !is_otto {
+	if init_vm && !is_otto && font.glyf_data != nil {
 		vm_err := tt_vm_init(
 			&font.vm,
 			font.units_per_em,

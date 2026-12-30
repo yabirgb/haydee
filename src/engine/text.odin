@@ -3,6 +3,7 @@ package haydee_engine
 import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
+import codec "../codec"
 import font "../font"
 import gfx "../gfx"
 import pdf "../pdf"
@@ -726,22 +727,28 @@ _text_show_bytes :: proc(eng: ^Engine_Context, raw: []u8) {
 			}
 		} else if !subpixel_elide && (mode != .Invisible || has_clip) && eng.ledger != nil && int(eng.ledger.prim_count) < MAX_RENDER_CMDS {
 			ppem := abs(t_fs) * gfx.matrix_max_scale(gs.ctm)
-			glyph_path, ok_gp := _get_or_extract_glyph_path(eng, rf, code, ppem)
-			if ok_gp && glyph_path.has_outline {
-				if eng.oc_hidden_depth == 0 {
-					if has_fill && !has_stroke {
-						_emit_glyph_fill(eng, glyph_path.path, t_rm, gs, ef)
-					} else if has_stroke {
-						user_path := _transform_path_to_arena(eng.arena_alloc, glyph_path.path, t_glyph_to_user)
-						if has_fill {
-							_emit_glyph_fill(eng, user_path, gs.ctm, gs, ef)
+			emitted_color := false
+			if eng.oc_hidden_depth == 0 && has_fill && !has_clip {
+				emitted_color = _try_emit_color_glyph(eng, rf, code, ppem, t_rm, gs, ef)
+			}
+			if !emitted_color {
+				glyph_path, ok_gp := _get_or_extract_glyph_path(eng, rf, code, ppem)
+				if ok_gp && glyph_path.has_outline {
+					if eng.oc_hidden_depth == 0 {
+						if has_fill && !has_stroke {
+							_emit_glyph_fill(eng, glyph_path.path, t_rm, gs, ef)
+						} else if has_stroke {
+							user_path := _transform_path_to_arena(eng.arena_alloc, glyph_path.path, t_glyph_to_user)
+							if has_fill {
+								_emit_glyph_fill(eng, user_path, gs.ctm, gs, ef)
+							}
+							_emit_glyph_stroke(eng, user_path, gs.ctm, gs)
 						}
-						_emit_glyph_stroke(eng, user_path, gs.ctm, gs)
 					}
-				}
-				if has_clip {
-					_append_path_transformed(&ts.clip_pb, glyph_path.path, t_rm)
-					ts.has_clip_pb = true
+					if has_clip {
+						_append_path_transformed(&ts.clip_pb, glyph_path.path, t_rm)
+						ts.has_clip_pb = true
+					}
 				}
 			}
 		}
@@ -880,6 +887,112 @@ _get_or_extract_glyph_path :: proc(
 	}
 	eng.glyph_path_cache[key] = res
 	return res, true
+}
+
+@(private="file")
+_try_emit_color_glyph :: proc(
+	eng: ^Engine_Context,
+	rf: ^font.Resolved_Font,
+	code: font.Font_Code,
+	ppem: f64,
+	t_rm: gfx.Matrix_2D,
+	gs: ^gfx.Graphics_State,
+	ef: ^Engine_State_Frame,
+) -> bool {
+	// 1. Color bitmap strikes (`sbix` / `CBDT`)
+	if bm, ok_bm := font.font_resolve_color_bitmap(rf, code, ppem, eng.fallbacks); ok_bm {
+		png_img, perr := codec.decode_png(bm.png_data, 4096 * 4096, context.temp_allocator)
+		if perr == .None && png_img.width > 0 && png_img.height > 0 {
+			defer delete(png_img.rgba, context.temp_allocator)
+			px_count := png_img.width * png_img.height
+			pixels, aerr := make([]gfx.RGBA_F64, px_count, eng.arena_alloc)
+			if aerr == nil {
+				has_alpha := false
+				for i in 0..<px_count {
+					a := f64(png_img.rgba[i*4 + 3]) / 255.0
+					if a < 1.0 {
+						has_alpha = true
+					}
+					pixels[i] = gfx.RGBA_F64{
+						r = f64(png_img.rgba[i*4 + 0]) / 255.0,
+						g = f64(png_img.rgba[i*4 + 1]) / 255.0,
+						b = f64(png_img.rgba[i*4 + 2]) / 255.0,
+						a = a,
+					}
+				}
+				samp, serr := new(Image_Sampler_Ctx, eng.arena_alloc)
+				if serr == nil {
+					samp^ = Image_Sampler_Ctx{
+						width       = png_img.width,
+						height      = png_img.height,
+						rgba_pixels = pixels,
+						has_alpha   = has_alpha,
+						interpolate = true,
+					}
+					m_em := gfx.Matrix_2D{bm.w_em, 0, 0, bm.h_em, bm.x_em, bm.y_em}
+					img_ctm := gfx.matrix_multiply(m_em, t_rm)
+					if gfx.matrix_is_finite(img_ctm) {
+						push_graphics_state(eng)
+						defer pop_graphics_state(eng)
+						gs_img := gfx.gstate_current(&eng.gstate_stack)
+						gs_img.ctm = img_ctm
+						saved_sink := eng.sink
+						eng.sink = nil
+						defer eng.sink = saved_sink
+						emit_image_commands(eng, samp, false)
+						return true
+					}
+				}
+			}
+		}
+	}
+
+	// 2. COLR v0 + CPAL layered vector glyphs
+	layers := make([dynamic]font.COLR_Layer, 0, 8, context.temp_allocator)
+	defer delete(layers)
+	if sfnt_face, cff_face, has_cff, ok_colr := font.font_resolve_colr_layers(rf, code, eng.fallbacks, &layers); ok_colr {
+		out := &eng.text_state.scratch_outline
+		emitted_any := false
+		for layer in layers {
+			if font.font_extract_sfnt_gid_outline(sfnt_face, cff_face, has_cff, layer.gid, out, ppem, .Auto_Fallback) != .None {
+				continue
+			}
+			if len(out.segments) == 0 {
+				continue
+			}
+			pb: raster.Path_Builder
+			raster.path_builder_init(&pb, eng.arena_alloc)
+			for seg in out.segments {
+				switch seg.kind {
+				case .Move_To:  raster.path_move_to(&pb, seg.p0.x, seg.p0.y)
+				case .Line_To:  raster.path_line_to(&pb, seg.p0.x, seg.p0.y)
+				case .Quad_To:  raster.path_quad_to(&pb, seg.p0.x, seg.p0.y, seg.p1.x, seg.p1.y)
+				case .Cubic_To: raster.path_cubic_to(&pb, seg.p0.x, seg.p0.y, seg.p1.x, seg.p1.y, seg.p2.x, seg.p2.y)
+				case .Close:    raster.path_close(&pb)
+				}
+			}
+			lpath := raster.path_builder_as_path(&pb)
+			if len(lpath.verbs) == 0 {
+				continue
+			}
+			if layer.use_foreground {
+				_emit_glyph_fill(eng, lpath, t_rm, gs, ef)
+			} else {
+				ensure_smask_synced(eng)
+				cur_gs := gfx.gstate_current(&eng.gstate_stack)
+				c := gfx.RGBA_F64{layer.r, layer.g, layer.b, layer.a * cur_gs.alpha_fill}
+				if c.a > 0.0 {
+					emit_ir_path_draw(eng, lpath, .Path_Fill, .Non_Zero, cur_gs, t_rm, &c)
+				}
+			}
+			emitted_any = true
+		}
+		if emitted_any {
+			return true
+		}
+	}
+
+	return false
 }
 
 @(private="file")

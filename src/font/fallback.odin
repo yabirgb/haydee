@@ -89,6 +89,9 @@ Fallback_Role :: enum u8 {
 	Script_Ethiopic,
 	Script_Georgian,
 	Script_Armenian,
+	Script_Symbols,
+	Script_Historic,
+	Emoji,
 	Unicode_Fallback,
 }
 
@@ -411,6 +414,14 @@ fallback_role_for_rune :: proc "contextless" (cp: rune) -> Fallback_Role {
 		return .CJK_Japan
 	case (u >= 0x4E00 && u <= 0x9FFF) || (u >= 0x3400 && u <= 0x4DBF) || (u >= 0x20000 && u <= 0x2A6DF):
 		return .CJK_GB
+	case (u >= 0x1F300 && u <= 0x1F6FF) || (u >= 0x1F900 && u <= 0x1FAFF) || (u >= 0x1F1E6 && u <= 0x1F1FF):
+		return .Emoji
+	case (u >= 0x2100 && u <= 0x27FF) || (u >= 0x2900 && u <= 0x2BFF) ||
+	     (u >= 0x1D000 && u <= 0x1D7FF) || (u >= 0x1F000 && u <= 0x1F1E5) || (u >= 0x1F700 && u <= 0x1F7FF):
+		return .Script_Symbols
+	case (u >= 0x1680 && u <= 0x16FF) || (u >= 0x10000 && u <= 0x10FFF) ||
+	     (u >= 0x12000 && u <= 0x1254F) || (u >= 0x13000 && u <= 0x1345F):
+		return .Script_Historic
 	}
 	return .None
 }
@@ -922,6 +933,32 @@ _CAND_SCRIPT_ARMENIAN := [?]_Fallback_Candidate{
 }
 
 @(private="file")
+_CAND_SCRIPT_SYMBOLS := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Apple Symbols.ttf", 0},
+	{"/System/Library/Fonts/Supplemental/STIXTwoMath-Regular.otf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0},
+}
+
+@(private="file")
+_CAND_SCRIPT_HISTORIC := [?]_Fallback_Candidate{
+	{"/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansEgyptianHieroglyphs-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansCuneiform-Regular.ttf", 0},
+	{"/System/Library/Fonts/Apple Symbols.ttf", 0},
+	{"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0},
+}
+
+@(private="file")
+_CAND_EMOJI := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Apple Color Emoji.ttc", 0},
+	{"/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", 0},
+	{"/usr/share/fonts/opentype/noto/NotoColorEmoji.ttf", 0},
+	{"/usr/share/fonts/truetype/twemoji/TwemojiMozilla.ttf", 0},
+}
+
+@(private="file")
 _CAND_UNICODE := [?]_Fallback_Candidate{
 	{"/Library/Fonts/Arial Unicode.ttf", 0},
 	{"/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0},
@@ -997,6 +1034,12 @@ _candidates_for_role :: proc "contextless" (role: Fallback_Role) -> []_Fallback_
 		return _CAND_SCRIPT_GEORGIAN[:]
 	case .Script_Armenian:
 		return _CAND_SCRIPT_ARMENIAN[:]
+	case .Script_Symbols:
+		return _CAND_SCRIPT_SYMBOLS[:]
+	case .Script_Historic:
+		return _CAND_SCRIPT_HISTORIC[:]
+	case .Emoji:
+		return _CAND_EMOJI[:]
 	case .Unicode_Fallback:
 		return _CAND_UNICODE[:]
 	}
@@ -1082,6 +1125,9 @@ _scan_host_font_for_role :: proc(reg: ^Fallback_Registry, role: Fallback_Role) -
 	case .Script_Ethiopic:  patterns = {"NotoSansEthiopic", "AbyssinicaSIL"}
 	case .Script_Georgian:  patterns = {"NotoSansGeorgian", "DejaVuSans"}
 	case .Script_Armenian:  patterns = {"NotoSansArmenian", "DejaVuSans"}
+	case .Script_Symbols:   patterns = {"Apple Symbols", "NotoSansSymbols2", "NotoSansSymbols", "STIX", "Symbola", "DejaVuSans"}
+	case .Script_Historic:  patterns = {"NotoSansEgyptianHieroglyphs", "NotoSansCuneiform", "NotoSansSymbols2", "Apple Symbols", "DejaVuSans"}
+	case .Emoji:            patterns = {"Apple Color Emoji", "NotoColorEmoji", "Twemoji", "NotoEmoji", "Segoe UI Emoji"}
 	case .Unicode_Fallback: patterns = {"Arial Unicode", "NotoSans-Regular", "DejaVuSans", "LiberationSans-Regular"}
 	case .None, .Times_Roman, .Times_Bold, .Times_Italic, .Times_BoldItalic,
 	     .Helvetica, .Helvetica_Bold, .Helvetica_Oblique, .Helvetica_BoldOblique,

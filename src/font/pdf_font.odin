@@ -2198,6 +2198,164 @@ _extract_fallback_face_outline :: proc(face: ^Fallback_Face, gid: u16, out: ^Out
 	return .None
 }
 
+// Resolves `(rf, code)` to the backing SFNT face and glyph ID for color table inspection.
+@(private="file")
+_resolve_color_sfnt_gid :: proc(
+	rf: ^Resolved_Font,
+	code: Font_Code,
+	fallbacks: ^Fallback_Registry,
+) -> (sfnt_face: ^SFNT_Font, cff_face: ^CFF_Font, has_cff: bool, gid: u16, ok: bool) {
+	if rf == nil {
+		return nil, nil, false, 0, false
+	}
+	if rf.subtype == .Type0 {
+		switch rf.embedded_kind {
+		case .TrueType:
+			return &rf.sfnt, nil, false, _type0_cid_to_gid(rf, code.cid, code), true
+		case .OpenType_CFF:
+			g := _type0_cid_to_gid(rf, code.cid, code)
+			if rf.cff.is_cid && code.cid_mapped && code.cid <= u32(max(u16)) {
+				if cg, found := cff_find_gid_by_cid(&rf.cff, u16(code.cid)); found {
+					g = cg
+				}
+			}
+			return &rf.sfnt, &rf.cff, true, g, true
+		case .CFF, .Type1:
+			return nil, nil, false, 0, false
+		case .None:
+			runes: [4]rune
+			rcnt := font_code_to_unicode(rf, code, runes[:])
+			if rcnt > 0 && (runes[0] == ' ' || runes[0] == '\u3000') {
+				return nil, nil, false, 0, false
+			}
+			if fallbacks != nil && rcnt > 0 {
+				if face := fallback_resolve_role(fallbacks, rf.fallback_role); face != nil {
+					if g, found := fallback_face_lookup_gid(face, "", runes[0]); found {
+						return &face.sfnt, &face.cff, face.has_cff, g, true
+					}
+				}
+				if srole := fallback_role_for_rune(runes[0]); srole != .None && srole != rf.fallback_role {
+					if sface := fallback_resolve_role(fallbacks, srole); sface != nil {
+						if g, found := fallback_face_lookup_gid(sface, "", runes[0]); found {
+							return &sface.sfnt, &sface.cff, sface.has_cff, g, true
+						}
+					}
+				}
+				if rf.fallback_role != .Unicode_Fallback {
+					if uface := fallback_resolve_role(fallbacks, .Unicode_Fallback); uface != nil {
+						if g, found := fallback_face_lookup_gid(uface, "", runes[0]); found {
+							return &uface.sfnt, &uface.cff, uface.has_cff, g, true
+						}
+					}
+				}
+			}
+			return nil, nil, false, 0, false
+		}
+	} else if rf.subtype != .Type3 {
+		switch rf.embedded_kind {
+		case .TrueType:
+			return &rf.sfnt, nil, false, _simple_sfnt_gid(rf, code.bytes[0]), true
+		case .OpenType_CFF:
+			return &rf.sfnt, &rf.cff, true, _simple_sfnt_gid(rf, code.bytes[0]), true
+		case .CFF, .Type1:
+			return nil, nil, false, 0, false
+		case .None:
+			gname := font_simple_glyph_name(rf, code.bytes[0])
+			if gname == "space" || gname == "nonbreakingspace" {
+				return nil, nil, false, 0, false
+			}
+			if fallbacks != nil {
+				cp := rune(0)
+				if r, rok := font_first_rune_simple(rf, code.bytes[0]); rok {
+					cp = r
+				}
+				if face := fallback_resolve_role(fallbacks, rf.fallback_role); face != nil {
+					if g, found := fallback_face_lookup_gid(face, gname, cp); found {
+						return &face.sfnt, &face.cff, face.has_cff, g, true
+					}
+				}
+				if cp > 0 {
+					if srole := fallback_role_for_rune(cp); srole != .None && srole != rf.fallback_role {
+						if sface := fallback_resolve_role(fallbacks, srole); sface != nil {
+							if g, found := fallback_face_lookup_gid(sface, gname, cp); found {
+								return &sface.sfnt, &sface.cff, sface.has_cff, g, true
+							}
+						}
+					}
+				}
+			}
+			return nil, nil, false, 0, false
+		}
+	}
+	return nil, nil, false, 0, false
+}
+
+// Resolves a color bitmap strike (`sbix` or `CBDT`/`CBLC`) for `(rf, code)` at `ppem`.
+font_resolve_color_bitmap :: proc(
+	rf: ^Resolved_Font,
+	code: Font_Code,
+	ppem: f64,
+	fallbacks: ^Fallback_Registry,
+) -> (bm: Color_Bitmap_Glyph, ok: bool) {
+	sf, _, _, gid, found := _resolve_color_sfnt_gid(rf, code, fallbacks)
+	if !found || sf == nil {
+		return {}, false
+	}
+	if sf.sbix_data != nil {
+		if b, bok := sfnt_sbix_bitmap(sf, gid, ppem); bok {
+			return b, true
+		}
+	}
+	if sf.cbdt_data != nil && sf.cblc_data != nil {
+		if b, bok := sfnt_cbdt_bitmap(sf, gid, ppem); bok {
+			return b, true
+		}
+	}
+	return {}, false
+}
+
+// Resolves `COLR` v0 + `CPAL` layers for `(rf, code)`.
+font_resolve_colr_layers :: proc(
+	rf: ^Resolved_Font,
+	code: Font_Code,
+	fallbacks: ^Fallback_Registry,
+	out_layers: ^[dynamic]COLR_Layer,
+) -> (sfnt_face: ^SFNT_Font, cff_face: ^CFF_Font, has_cff: bool, ok: bool) {
+	sf, cf, is_cff, gid, found := _resolve_color_sfnt_gid(rf, code, fallbacks)
+	if !found || sf == nil || sf.colr_data == nil || sf.cpal_data == nil {
+		return nil, nil, false, false
+	}
+	if !sfnt_colr_layers(sf, gid, out_layers) {
+		return nil, nil, false, false
+	}
+	return sf, cf, is_cff, true
+}
+
+// Extracts an outline for a specific `gid` from an SFNT/CFF face, scaled to 1-pt text space.
+font_extract_sfnt_gid_outline :: proc(
+	sfnt_face: ^SFNT_Font,
+	cff_face: ^CFF_Font,
+	has_cff: bool,
+	gid: u16,
+	out: ^Outline,
+	ppem: f64,
+	hint_mode: Hint_Mode = .Auto_Fallback,
+) -> Font_Error {
+	if has_cff && cff_face != nil {
+		cff_extract_glyph_outline(cff_face, gid, out) or_return
+		outline_transform(out, cff_face.font_matrix)
+		outline_stem_darken(out, ppem)
+		return .None
+	}
+	if sfnt_face == nil || sfnt_face.units_per_em == 0 {
+		return .Missing_Required_Table
+	}
+	sfnt_extract_glyph_outline(sfnt_face, gid, out, ppem, hint_mode) or_return
+	scale := 1.0 / f64(sfnt_face.units_per_em)
+	outline_transform(out, common.mat_scale(scale, scale))
+	return .None
+}
+
 @(private="file", require_results)
 _type0_cid_to_gid :: proc(rf: ^Resolved_Font, cid: u32, code: Font_Code) -> u16 {
 	if len(rf.cid_to_gid_stream) > 0 {
