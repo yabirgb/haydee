@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "core:math"
 import "core:mem"
 import "core:slice"
+import gfx "../gfx"
 
 // Clip_Span represents a run of horizontal pixels [x0, x1) sharing an 8x8 subpixel mask.
 // When mask == ~u64(0), every pixel in [x0, x1) is 100% inside the clip region.
@@ -22,12 +23,14 @@ Clip_Kind :: enum u8 {
 }
 
 Clip_Snapshot :: struct {
-	generation:   u64,
-	kind:         Clip_Kind,
-	has_data:     bool,
-	data_offset:  int,
-	data_count:   int,
-	lens_offset:  int,
+	generation:     u64,
+	kind:           Clip_Kind,
+	has_exact_rect: bool,
+	exact_rect:     gfx.Rect_F64,
+	has_data:       bool,
+	data_offset:    int,
+	data_count:     int,
+	lens_offset:    int,
 }
 
 Clip_Crossing :: struct {
@@ -43,6 +46,8 @@ Band_Clip_State :: struct {
 	band_h:            int,
 	kind:              Clip_Kind,
 	generation:        u64,
+	has_exact_rect:    bool,
+	exact_rect:        gfx.Rect_F64,
 
 	// Ping-pong flat buffers of size band_h * band_w each, allocated lazily on first clip
 	buf_a:             []Clip_Span,
@@ -97,6 +102,8 @@ band_clip_destroy :: proc(cs: ^Band_Clip_State) {
 band_clip_reset :: proc(cs: ^Band_Clip_State) {
 	cs.kind = .Unclipped
 	cs.generation = 0
+	cs.has_exact_rect = false
+	cs.exact_rect = {}
 	clear(&cs.save_stack)
 	clear(&cs.snapshot_spans)
 	clear(&cs.snapshot_lens)
@@ -147,6 +154,9 @@ band_clip_row_spans :: proc(cs: ^Band_Clip_State, row: int) -> []Clip_Span {
 	}
 	if cs.kind == .Unclipped {
 		return nil
+	}
+	if cs.has_exact_rect {
+		band_clip_rasterize_exact_rect_to_spans(cs)
 	}
 	return band_clip_active_row(cs, row)
 }
@@ -204,9 +214,11 @@ band_clip_save :: proc(cs: ^Band_Clip_State) {
 		return
 	}
 	append(&cs.save_stack, Clip_Snapshot{
-		generation = cs.generation,
-		kind       = cs.kind,
-		has_data   = false,
+		generation     = cs.generation,
+		kind           = cs.kind,
+		has_exact_rect = cs.has_exact_rect,
+		exact_rect     = cs.exact_rect,
+		has_data       = false,
 	})
 }
 
@@ -216,7 +228,7 @@ band_clip_materialize_top_snapshot :: proc(cs: ^Band_Clip_State) {
 		return
 	}
 	top := &cs.save_stack[len(cs.save_stack) - 1]
-	if top.has_data || top.generation != cs.generation || top.kind != .Masked {
+	if top.has_data || top.generation != cs.generation || top.kind != .Masked || top.has_exact_rect {
 		return
 	}
 	top.has_data = true
@@ -245,7 +257,9 @@ band_clip_restore :: proc(cs: ^Band_Clip_State) -> bool {
 		return true
 	}
 	cs.kind = snap.kind
-	if snap.kind == .Masked && snap.has_data {
+	cs.has_exact_rect = snap.has_exact_rect
+	cs.exact_rect = snap.exact_rect
+	if snap.kind == .Masked && !snap.has_exact_rect && snap.has_data {
 		if !band_clip_ensure_buffers(cs) {
 			return false
 		}
@@ -304,6 +318,12 @@ band_clip_active_bbox :: proc(cs: ^Band_Clip_State) -> (bx0, by0, bx1, by1: f64,
 	if cs.kind == .Unclipped {
 		return 0, 0, f64(cs.band_w), f64(cs.band_h), true
 	}
+	if cs.has_exact_rect {
+		if cs.exact_rect.x1 <= cs.exact_rect.x0 || cs.exact_rect.y1 <= cs.exact_rect.y0 {
+			return 0, 0, 0, 0, false
+		}
+		return cs.exact_rect.x0, cs.exact_rect.y0, cs.exact_rect.x1, cs.exact_rect.y1, true
+	}
 	min_x := i32(cs.band_w)
 	max_x := i32(0)
 	min_r := cs.band_h
@@ -324,6 +344,21 @@ band_clip_active_bbox :: proc(cs: ^Band_Clip_State) -> (bx0, by0, bx1, by1: f64,
 	return f64(min_x), f64(min_r), f64(max_x), f64(max_r + 1), true
 }
 
+@(private)
+band_clip_rasterize_exact_rect_to_spans :: proc(cs: ^Band_Clip_State) -> bool {
+	if cs == nil || !cs.has_exact_rect {
+		return true
+	}
+	r := cs.exact_rect
+	cs.has_exact_rect = false
+	cs.kind = .Unclipped
+	if !band_clip_ensure_buffers(cs) {
+		return false
+	}
+	band_clip_apply_rect_spans(cs, r.x0, r.y0, r.x1, r.y1)
+	return true
+}
+
 // band_clip_apply_rect intersects the band clip with a band-relative axis-aligned rectangle.
 band_clip_apply_rect :: proc(cs: ^Band_Clip_State, rx0, ry0, rx1, ry1: f64) {
 	if cs == nil || cs.kind == .Empty || cs.band_w <= 0 || cs.band_h <= 0 {
@@ -337,12 +372,44 @@ band_clip_apply_rect :: proc(cs: ^Band_Clip_State, rx0, ry0, rx1, ry1: f64) {
 	if x1 <= x0 || y1 <= y0 {
 		band_clip_materialize_top_snapshot(cs)
 		cs.kind = .Empty
+		cs.has_exact_rect = false
 		cs.generation += 1
 		return
 	}
 
 	// Trivial full-band cover check: no-op!
 	if x0 <= 0.0 && y0 <= 0.0 && x1 >= f64(cs.band_w) && y1 >= f64(cs.band_h) {
+		return
+	}
+
+	if cs.kind == .Unclipped || cs.has_exact_rect {
+		if !band_clip_ensure_buffers(cs) {
+			return
+		}
+		new_r := gfx.Rect_F64{x0, y0, x1, y1}
+		if cs.has_exact_rect {
+			new_r = gfx.Rect_F64{
+				x0 = max(cs.exact_rect.x0, x0),
+				y0 = max(cs.exact_rect.y0, y0),
+				x1 = min(cs.exact_rect.x1, x1),
+				y1 = min(cs.exact_rect.y1, y1),
+			}
+			if new_r.x1 <= new_r.x0 || new_r.y1 <= new_r.y0 {
+				band_clip_materialize_top_snapshot(cs)
+				cs.kind = .Empty
+				cs.has_exact_rect = false
+				cs.generation += 1
+				return
+			}
+			if new_r == cs.exact_rect {
+				return
+			}
+		}
+		band_clip_materialize_top_snapshot(cs)
+		cs.kind = .Masked
+		cs.has_exact_rect = true
+		cs.exact_rect = new_r
+		cs.generation += 1
 		return
 	}
 
@@ -364,6 +431,11 @@ band_clip_apply_rect :: proc(cs: ^Band_Clip_State, rx0, ry0, rx1, ry1: f64) {
 		return
 	}
 	band_clip_materialize_top_snapshot(cs)
+	band_clip_apply_rect_spans(cs, x0, y0, x1, y1)
+}
+
+@(private)
+band_clip_apply_rect_spans :: proc(cs: ^Band_Clip_State, x0, y0, x1, y1: f64) {
 	if cs.kind == .Unclipped {
 		band_clip_init_full_row(cs)
 		cs.kind = .Masked
@@ -516,12 +588,22 @@ band_clip_apply_edges :: proc(
 		if !ok_bb || emin_x >= bx1 || emax_y <= by0 || emin_y >= by1 {
 			band_clip_materialize_top_snapshot(cs)
 			cs.kind = .Empty
+			cs.has_exact_rect = false
 			cs.generation += 1
 			return
 		}
 	}
 
 	band_clip_materialize_top_snapshot(cs)
+	if cs.has_exact_rect {
+		saved_gen := cs.generation
+		band_clip_rasterize_exact_rect_to_spans(cs)
+		cs.generation = saved_gen
+		if cs.kind == .Empty {
+			cs.generation += 1
+			return
+		}
+	}
 	if cs.kind == .Unclipped {
 		band_clip_init_full_row(cs)
 		cs.kind = .Masked
@@ -673,6 +755,11 @@ band_clip_row_coverage :: proc(cs: ^Band_Clip_State, row, x: int) -> f32 {
 	if cs.kind == .Unclipped {
 		return 1.0
 	}
+	if cs.has_exact_rect {
+		xc := gfx.clamp01(min(cs.exact_rect.x1, f64(x + 1)) - max(cs.exact_rect.x0, f64(x)))
+		yc := gfx.clamp01(min(cs.exact_rect.y1, f64(row + 1)) - max(cs.exact_rect.y0, f64(row)))
+		return f32(xc * yc)
+	}
 	spans := band_clip_active_row(cs, row)
 	ix := i32(x)
 	for sp in spans {
@@ -688,33 +775,143 @@ band_clip_row_coverage :: proc(cs: ^Band_Clip_State, row, x: int) -> f32 {
 
 // band_clip_mask_row multiplies coverage[0..<band_w] in-place by row's clip spans.
 band_clip_mask_row :: proc(cs: ^Band_Clip_State, row: int, cov: []f32) {
-	if cs == nil || len(cov) < cs.band_w {
+	if cs == nil {
+		return
+	}
+	band_clip_mask_row_window(cs, row, 0, cs.band_w, cov)
+}
+
+@(private)
+band_clip_mask_row_window :: proc(cs: ^Band_Clip_State, row, x0, x1: int, cov: []f32) {
+	w := x1 - x0
+	if cs == nil || w <= 0 || len(cov) < w {
 		return
 	}
 	if cs.kind == .Unclipped {
 		return
 	}
 	if cs.kind == .Empty || row < 0 || row >= cs.band_h {
-		mem.zero_slice(cov[:cs.band_w])
+		mem.zero_slice(cov[:w])
+		return
+	}
+	if cs.has_exact_rect {
+		yc := gfx.clamp01(min(cs.exact_rect.y1, f64(row + 1)) - max(cs.exact_rect.y0, f64(row)))
+		if yc <= 0.0 {
+			mem.zero_slice(cov[:w])
+			return
+		}
+		rx0 := max(int(math.floor(cs.exact_rect.x0)), x0)
+		rx1 := min(int(math.ceil(cs.exact_rect.x1)), x1)
+		if rx1 <= rx0 {
+			mem.zero_slice(cov[:w])
+			return
+		}
+		for x in x0..<rx0 {
+			cov[x - x0] = 0.0
+		}
+		for x in rx0..<rx1 {
+			xc := gfx.clamp01(min(cs.exact_rect.x1, f64(x + 1)) - max(cs.exact_rect.x0, f64(x)))
+			cov[x - x0] *= f32(xc * yc)
+		}
+		for x in rx1..<x1 {
+			cov[x - x0] = 0.0
+		}
 		return
 	}
 	spans := band_clip_active_row(cs, row)
-	cur_x := 0
+	cur_x := x0
 	for sp in spans {
-		s0 := clamp(int(sp.x0), 0, cs.band_w)
-		s1 := clamp(int(sp.x1), 0, cs.band_w)
+		s0 := max(int(sp.x0), x0)
+		s1 := min(int(sp.x1), x1)
+		if s1 <= cur_x {
+			continue
+		}
+		if s0 >= x1 {
+			break
+		}
 		for x in cur_x..<s0 {
-			cov[x] = 0.0
+			cov[x - x0] = 0.0
 		}
 		if sp.mask != CLIP_MASK_FULL {
 			c := clip_mask_coverage(sp.mask)
 			for x in s0..<s1 {
-				cov[x] *= c
+				cov[x - x0] *= c
 			}
 		}
 		cur_x = s1
 	}
-	for x in cur_x..<cs.band_w {
-		cov[x] = 0.0
+	for x in cur_x..<x1 {
+		cov[x - x0] = 0.0
 	}
+}
+
+@(private)
+band_clip_rect_is_full :: proc(cs: ^Band_Clip_State, x0, y0, x1, y1: int) -> bool {
+	if cs == nil || cs.kind == .Empty || x1 <= x0 || y1 <= y0 {
+		return false
+	}
+	if cs.kind == .Unclipped {
+		return x0 >= 0 && y0 >= 0 && x1 <= cs.band_w && y1 <= cs.band_h
+	}
+	if cs.has_exact_rect {
+		return f64(x0) >= cs.exact_rect.x0 && f64(x1) <= cs.exact_rect.x1 &&
+		       f64(y0) >= cs.exact_rect.y0 && f64(y1) <= cs.exact_rect.y1
+	}
+	if y0 < 0 || y1 > cs.band_h || x0 < 0 || x1 > cs.band_w {
+		return false
+	}
+	for r in y0..<y1 {
+		spans := band_clip_active_row(cs, r)
+		cover_x := x0
+		for sp in spans {
+			if int(sp.x1) <= cover_x {
+				continue
+			}
+			if int(sp.x0) > cover_x {
+				return false
+			}
+			if sp.mask != CLIP_MASK_FULL {
+				return false
+			}
+			cover_x = int(sp.x1)
+			if cover_x >= x1 {
+				break
+			}
+		}
+		if cover_x < x1 {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+band_clip_rect_is_empty :: proc(cs: ^Band_Clip_State, x0, y0, x1, y1: int) -> bool {
+	if cs == nil || cs.kind == .Empty || x1 <= x0 || y1 <= y0 {
+		return true
+	}
+	if cs.kind == .Unclipped {
+		return x1 <= 0 || y1 <= 0 || x0 >= cs.band_w || y0 >= cs.band_h
+	}
+	if cs.has_exact_rect {
+		return f64(x1) <= cs.exact_rect.x0 || f64(x0) >= cs.exact_rect.x1 ||
+		       f64(y1) <= cs.exact_rect.y0 || f64(y0) >= cs.exact_rect.y1
+	}
+	ry0 := max(y0, 0)
+	ry1 := min(y1, cs.band_h)
+	for r in ry0..<ry1 {
+		spans := band_clip_active_row(cs, r)
+		for sp in spans {
+			if int(sp.x1) <= x0 {
+				continue
+			}
+			if int(sp.x0) >= x1 {
+				break
+			}
+			if sp.mask != 0 {
+				return false
+			}
+		}
+	}
+	return true
 }

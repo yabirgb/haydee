@@ -8,6 +8,7 @@ import gfx "../gfx"
 
 MAX_PATTERN_DEPTH            :: 128
 MAX_PATTERN_TILES_PER_AXIS   :: 16384
+MAX_PATTERN_TILES_PER_BAND   :: 4096
 MAX_PATTERN_CALLS_PER_BAND   :: 4096
 MAX_BAND_PATTERN_CACHE_BYTES :: 16 * 1024 * 1024
 SUBPIXEL_PATTERN_THRESHOLD   :: 0.25
@@ -74,6 +75,9 @@ pattern_cache_store :: proc(c: ^Pattern_Measure_Cache, id: u64, level: u32, rgba
 Band_Pattern_Key :: struct {
 	eff_id:       u64,
 	mat_bits:     [6]u64,
+	band_y0:      int,
+	band_w:       int,
+	band_h:       int,
 	is_uncolored: bool,
 	uncol_bits:   [3]u64,
 }
@@ -124,6 +128,7 @@ band_pattern_memo_destroy :: proc(m: ^Band_Pattern_Memo) {
 make_band_pattern_key :: proc "contextless" (
 	eff_id: u64,
 	pat_to_dev: gfx.Matrix_2D,
+	band_y0_i, band_w, band_h: int,
 	is_uncolored: bool,
 	uncol_rgb: [3]f64,
 ) -> Band_Pattern_Key {
@@ -137,6 +142,9 @@ make_band_pattern_key :: proc "contextless" (
 			transmute(u64)pat_to_dev.e,
 			transmute(u64)pat_to_dev.f,
 		},
+		band_y0      = band_y0_i,
+		band_w       = band_w,
+		band_h       = band_h,
 		is_uncolored = is_uncolored,
 	}
 	if is_uncolored {
@@ -186,9 +194,7 @@ pattern_is_subpixel :: proc "contextless" (pat: ^Tiling_Pattern_Desc, pat_to_dev
 	vy := gfx.matrix_transform_vector(pat_to_dev, gfx.Vec2{0.0, sy})
 	w_px := math.hypot(vx.x, vx.y)
 	h_px := math.hypot(vy.x, vy.y)
-	area_px := abs(vx.x * vy.y - vx.y * vx.x)
-	return w_px < SUBPIXEL_PATTERN_THRESHOLD || h_px < SUBPIXEL_PATTERN_THRESHOLD ||
-	       area_px < (SUBPIXEL_PATTERN_THRESHOLD * SUBPIXEL_PATTERN_THRESHOLD)
+	return w_px < SUBPIXEL_PATTERN_THRESHOLD && h_px < SUBPIXEL_PATTERN_THRESHOLD
 }
 
 // pattern_converged_measure evaluates the area-weighted average premultiplied color + alpha
@@ -298,20 +304,35 @@ pattern_converged_measure :: proc(
 @(private)
 composite_pat_pixels_onto_dst :: proc(
 	dst_surf: ^Band_Surface,
+	dst_win: Surf_Window,
+	vis_win: Surf_Window,
 	pat_pixels: []gfx.RGBA_F32,
 	pat_ga: []f32,
 	shape_cov: []f32,
 	band_w, band_h: int,
 	clip: ^Band_Clip_State,
 	smask_cov: []f32,
+	smask_ref: ^SMask_Ref,
 	alpha: f64,
 	blend_mode: gfx.Blend_Mode,
 ) {
 	n_pixels := band_w * band_h
-	has_smask := len(smask_cov) >= n_pixels
-	for row in 0..<band_h {
-		for px in 0..<band_w {
+	dst_w := dst_win.x1 - dst_win.x0
+	dst_h := dst_win.y1 - dst_win.y0
+	if dst_w <= 0 || dst_h <= 0 || len(dst_surf.pixels) < dst_w * dst_h {
+		return
+	}
+	has_legacy_smask := smask_ref == nil && len(smask_cov) >= n_pixels
+	r_win := surf_window_intersect(dst_win, vis_win)
+	if surf_window_empty(r_win) {
+		return
+	}
+
+	for row in r_win.y0..<r_win.y1 {
+		d_base := (row - dst_win.y0) * dst_w - dst_win.x0
+		for px in r_win.x0..<r_win.x1 {
 			idx := row * band_w + px
+			d_idx := d_base + px
 			pg := pat_pixels[idx]
 			ag := gfx.clamp01(f64(pat_ga[idx]))
 			if ag <= 1e-7 {
@@ -327,11 +348,14 @@ composite_pat_pixels_onto_dst :: proc(
 					continue
 				}
 			}
-			if has_smask {
-				cov *= f64(smask_cov[idx])
-				if cov <= 0.0 {
-					continue
-				}
+			sm_val := 1.0
+			if smask_ref != nil {
+				sm_val = f64(smask_ref_sample(smask_ref, px, row))
+			} else if has_legacy_smask {
+				sm_val = f64(smask_cov[idx])
+			}
+			if sm_val <= 0.0 && !dst_surf.knockout {
+				continue
 			}
 
 			inv_ag := 1.0 / ag
@@ -340,40 +364,40 @@ composite_pat_pixels_onto_dst :: proc(
 				gfx.clamp01(f64(pg.g) * inv_ag),
 				gfx.clamp01(f64(pg.b) * inv_ag),
 			}
-			eff_alpha := gfx.clamp01(ag * cov * alpha)
-			if eff_alpha <= 0.0 {
-				continue
-			}
 
 			if !dst_surf.knockout {
+				eff_alpha := gfx.clamp01(ag * cov * alpha * sm_val)
+				if eff_alpha <= 0.0 {
+					continue
+				}
 				pb := gfx.RGBA_F64{
-					r = f64(dst_surf.pixels[idx].r),
-					g = f64(dst_surf.pixels[idx].g),
-					b = f64(dst_surf.pixels[idx].b),
-					a = f64(dst_surf.pixels[idx].a),
+					r = f64(dst_surf.pixels[d_idx].r),
+					g = f64(dst_surf.pixels[d_idx].g),
+					b = f64(dst_surf.pixels[d_idx].b),
+					a = f64(dst_surf.pixels[d_idx].a),
 				}
 				res := gfx.composite_premul_pixel(blend_mode, pb, c_pat, eff_alpha)
-				dst_surf.pixels[idx] = gfx.RGBA_F32{f32(res.r), f32(res.g), f32(res.b), f32(res.a)}
-				pag := f64(dst_surf.group_alpha[idx])
-				dst_surf.group_alpha[idx] = f32(pag + eff_alpha - pag * eff_alpha)
+				dst_surf.pixels[d_idx] = gfx.RGBA_F32{f32(res.r), f32(res.g), f32(res.b), f32(res.a)}
+				pag := f64(dst_surf.group_alpha[d_idx])
+				dst_surf.group_alpha[d_idx] = f32(pag + eff_alpha - pag * eff_alpha)
 			} else {
 				p0 := gfx.RGBA_F64{
-					r = f64(dst_surf.initial_backdrop[idx].r),
-					g = f64(dst_surf.initial_backdrop[idx].g),
-					b = f64(dst_surf.initial_backdrop[idx].b),
-					a = f64(dst_surf.initial_backdrop[idx].a),
+					r = f64(dst_surf.initial_backdrop[d_idx].r),
+					g = f64(dst_surf.initial_backdrop[d_idx].g),
+					b = f64(dst_surf.initial_backdrop[d_idx].b),
+					a = f64(dst_surf.initial_backdrop[d_idx].a),
 				}
-				op_pat := gfx.clamp01(ag * alpha)
+				op_pat := gfx.clamp01(ag * alpha * sm_val)
 				p_over_0 := gfx.composite_premul_pixel(blend_mode, p0, c_pat, op_pat)
 				one_minus_shape := 1.0 - cov
-				prev := dst_surf.pixels[idx]
-				dst_surf.pixels[idx] = gfx.RGBA_F32{
+				prev := dst_surf.pixels[d_idx]
+				dst_surf.pixels[d_idx] = gfx.RGBA_F32{
 					r = f32(one_minus_shape * f64(prev.r) + cov * p_over_0.r),
 					g = f32(one_minus_shape * f64(prev.g) + cov * p_over_0.g),
 					b = f32(one_minus_shape * f64(prev.b) + cov * p_over_0.b),
 					a = f32(one_minus_shape * f64(prev.a) + cov * p_over_0.a),
 				}
-				dst_surf.group_alpha[idx] = f32(one_minus_shape * f64(dst_surf.group_alpha[idx]) + cov * op_pat)
+				dst_surf.group_alpha[d_idx] = f32(one_minus_shape * f64(dst_surf.group_alpha[d_idx]) + cov * op_pat)
 			}
 		}
 	}
@@ -394,6 +418,8 @@ render_pattern_fill_onto_surface :: proc(
 	ctx: ^Pattern_Exec_Ctx,
 	arena: ^virtual.Arena,
 	scratch_arena: ^virtual.Arena,
+	surf_win := Surf_Window{},
+	smask_ref: ^SMask_Ref = nil,
 ) {
 	if dst_surf == nil || pat == nil || band_w <= 0 || band_h <= 0 {
 		return
@@ -421,14 +447,55 @@ render_pattern_fill_onto_surface :: proc(
 		return
 	}
 
+	dst_win := surf_win if !surf_window_empty(surf_win) else Surf_Window{0, 0, band_w, band_h}
+	dst_w := dst_win.x1 - dst_win.x0
+	dst_h := dst_win.y1 - dst_win.y0
+	if dst_w <= 0 || dst_h <= 0 || len(dst_surf.pixels) < dst_w * dst_h {
+		return
+	}
+
 	n_pixels := band_w * band_h
-	has_smask := len(smask_cov) >= n_pixels
+	has_legacy_smask := smask_ref == nil && len(smask_cov) >= n_pixels
 	alpha := gfx.clamp01(uncolored_color.a)
+
+	emit_converged_pattern :: proc(
+		dst_surf: ^Band_Surface,
+		dst_win: Surf_Window,
+		dst_w: int,
+		shape_cov: []f32,
+		band_w, band_h: int,
+		clip: ^Band_Clip_State,
+		smask_cov: []f32,
+		smask_ref: ^SMask_Ref,
+		has_legacy_smask: bool,
+		final_col: gfx.RGBA_F64,
+		blend_mode: gfx.Blend_Mode,
+	) {
+		row_cov_tmp := make([]f32, dst_w, context.temp_allocator)
+		sm_tmp := make([]f32, dst_w, context.temp_allocator)
+		defer delete(row_cov_tmp, context.temp_allocator)
+		defer delete(sm_tmp, context.temp_allocator)
+		for row in dst_win.y0..<dst_win.y1 {
+			src_row := shape_cov[row * band_w + dst_win.x0 : row * band_w + dst_win.x1]
+			copy(row_cov_tmp, src_row)
+			if clip != nil {
+				band_clip_mask_row_window(clip, row, dst_win.x0, dst_win.x1, row_cov_tmp)
+			}
+			sm_row: []f32 = nil
+			if smask_ref != nil {
+				smask_ref_fill_row(smask_ref, row, dst_win.x0, dst_win.x1, sm_tmp)
+				sm_row = sm_tmp
+			} else if has_legacy_smask {
+				sm_row = smask_cov[row * band_w + dst_win.x0 : row * band_w + dst_win.x1]
+			}
+			composite_coverage_row_win(dst_surf, dst_win.x0, dst_win.y0, dst_w, row, dst_win.x0, dst_win.x1, row_cov_tmp, sm_row, final_col, false, blend_mode)
+		}
+	}
 
 	// Subpixel measure convergence fast path
 	if pattern_is_subpixel(pat, pat_to_dev) {
 		conv := pattern_converged_measure(pat, u32(ctx.depth), ctx, arena, scratch_arena)
-		if conv.a <= 0.0 {
+		if conv.a <= 0.0 && !dst_surf.knockout {
 			return
 		}
 		final_col := gfx.RGBA_F64{
@@ -437,21 +504,23 @@ render_pattern_fill_onto_surface :: proc(
 			b = gfx.clamp01(uncolored_color.b) if pat.paint_type == .Uncolored else conv.b,
 			a = gfx.clamp01(conv.a * alpha),
 		}
-		for row in 0..<band_h {
-			row_cov := shape_cov[row * band_w : (row + 1) * band_w]
-			if clip != nil {
-				band_clip_mask_row(clip, row, row_cov)
-			}
-			sm_row := smask_cov[row * band_w : (row + 1) * band_w] if has_smask else nil
-			composite_coverage_row(dst_surf, row, band_w, row_cov, sm_row, final_col, false, blend_mode)
-		}
+		emit_converged_pattern(dst_surf, dst_win, dst_w, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, has_legacy_smask, final_col, blend_mode)
 		return
 	}
 
-	// Band-local visible rect intersection with shape's device bbox -> culling in pattern space
-	band_rect := gfx.Rect_F64{0.0, f64(band_y0_i), f64(band_w), f64(band_y0_i + band_h)}
+	// Band-local visible rect intersection with shape's device bbox & dst_win -> culling in pattern space
+	band_rect := gfx.Rect_F64{f64(dst_win.x0), f64(band_y0_i + dst_win.y0), f64(dst_win.x1), f64(band_y0_i + dst_win.y1)}
 	vis_dev := gfx.rect_intersect(band_rect, shape_bbox_dev)
 	if gfx.rect_is_empty(vis_dev) {
+		return
+	}
+	vis_win := Surf_Window{
+		x0 = max(int(math.floor(vis_dev.x0)), dst_win.x0),
+		y0 = max(int(math.floor(vis_dev.y0)) - band_y0_i, dst_win.y0),
+		x1 = min(int(math.ceil(vis_dev.x1)), dst_win.x1),
+		y1 = min(int(math.ceil(vis_dev.y1)) - band_y0_i, dst_win.y1),
+	}
+	if surf_window_empty(vis_win) {
 		return
 	}
 
@@ -461,17 +530,20 @@ render_pattern_fill_onto_surface :: proc(
 		gfx.clamp01(uncolored_color.b),
 	}
 	is_uncol := pat.paint_type == .Uncolored
-	memo_key := make_band_pattern_key(eff_id, pat_to_dev, is_uncol, uncol_rgb)
+	memo_key := make_band_pattern_key(eff_id, pat_to_dev, band_y0_i, band_w, band_h, is_uncol, uncol_rgb)
 
 	// Per-band memoization lookup (eliminates 2^N DAG blowup like patrones_dobles)
 	if ctx.band_memo != nil {
 		if entry, found := ctx.band_memo.entries[memo_key]; found {
-			if vis_dev.x0 >= entry.covered_rect.x0 - 1e-9 &&
+			if len(entry.pixels) == band_w * band_h &&
+			   vis_dev.x0 >= entry.covered_rect.x0 - 1e-9 &&
 			   vis_dev.y0 >= entry.covered_rect.y0 - 1e-9 &&
 			   vis_dev.x1 <= entry.covered_rect.x1 + 1e-9 &&
 			   vis_dev.y1 <= entry.covered_rect.y1 + 1e-9 {
 				composite_pat_pixels_onto_dst(
 					dst_surf,
+					dst_win,
+					vis_win,
 					entry.pixels,
 					entry.group_alpha,
 					shape_cov,
@@ -479,6 +551,7 @@ render_pattern_fill_onto_surface :: proc(
 					band_h,
 					clip,
 					smask_cov,
+					smask_ref,
 					alpha,
 					blend_mode,
 				)
@@ -510,14 +583,32 @@ render_pattern_fill_onto_surface :: proc(
 		return
 	}
 
-	excessive_tiles := abs(ix_min_f) > 1e15 || abs(ix_max_f) > 1e15 ||
+	nx_f := ix_max_f - ix_min_f + 1.0
+	ny_f := iy_max_f - iy_min_f + 1.0
+	vx := gfx.matrix_transform_vector(pat_to_dev, gfx.Vec2{sx, 0.0})
+	vy := gfx.matrix_transform_vector(pat_to_dev, gfx.Vec2{0.0, sy})
+	w_px := math.hypot(vx.x, vx.y)
+	h_px := math.hypot(vy.x, vy.y)
+
+	// 1D strip-collapsed periodic pattern rendering (only for strongly anisotropic 1D strips, e.g. mosaico_estrecho)
+	axis_aligned_pat := abs(pat_to_dev.b) <= 1e-9 && abs(pat_to_dev.c) <= 1e-9
+	collapse_x := axis_aligned_pat && w_px < 0.25 && h_px >= 1.0 && nx_f > 64.0 && ny_f <= f64(MAX_PATTERN_TILES_PER_BAND) &&
+	              ((bbox.x1 - bbox.x0) * abs(pat_to_dev.a)) <= w_px + 1e-6 && abs(pat_to_dev.a) > 1e-18
+	collapse_y := axis_aligned_pat && h_px < 0.25 && w_px >= 1.0 && ny_f > 64.0 && nx_f <= f64(MAX_PATTERN_TILES_PER_BAND) &&
+	              ((bbox.y1 - bbox.y0) * abs(pat_to_dev.d)) <= h_px + 1e-6 && abs(pat_to_dev.d) > 1e-18
+
+	both_subpixel_dense := (w_px < 1.0 && h_px < 1.0 && nx_f * ny_f > 256.0)
+	excessive_tiles := !collapse_x && !collapse_y && (
+	                   abs(ix_min_f) > 1e15 || abs(ix_max_f) > 1e15 ||
 	                   abs(iy_min_f) > 1e15 || abs(iy_max_f) > 1e15 ||
-	                   (ix_max_f - ix_min_f + 1.0) > f64(MAX_PATTERN_TILES_PER_AXIS) ||
-	                   (iy_max_f - iy_min_f + 1.0) > f64(MAX_PATTERN_TILES_PER_AXIS)
+	                   nx_f > f64(MAX_PATTERN_TILES_PER_AXIS) ||
+	                   ny_f > f64(MAX_PATTERN_TILES_PER_AXIS) ||
+	                   (nx_f * ny_f > f64(MAX_PATTERN_TILES_PER_BAND)) ||
+	                   both_subpixel_dense)
 
 	if excessive_tiles {
 		conv := pattern_converged_measure(pat, u32(ctx.depth), ctx, arena, scratch_arena)
-		if conv.a <= 0.0 {
+		if conv.a <= 0.0 && !dst_surf.knockout {
 			return
 		}
 		final_col := gfx.RGBA_F64{
@@ -526,14 +617,7 @@ render_pattern_fill_onto_surface :: proc(
 			b = uncol_rgb[2] if is_uncol else conv.b,
 			a = gfx.clamp01(conv.a * alpha),
 		}
-		for row in 0..<band_h {
-			row_cov := shape_cov[row * band_w : (row + 1) * band_w]
-			if clip != nil {
-				band_clip_mask_row(clip, row, row_cov)
-			}
-			sm_row := smask_cov[row * band_w : (row + 1) * band_w] if has_smask else nil
-			composite_coverage_row(dst_surf, row, band_w, row_cov, sm_row, final_col, false, blend_mode)
-		}
+		emit_converged_pattern(dst_surf, dst_win, dst_w, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, has_legacy_smask, final_col, blend_mode)
 		return
 	}
 
@@ -570,38 +654,247 @@ render_pattern_fill_onto_surface :: proc(
 		{bbox.x0, bbox.y1},
 	}
 	bbox_path := Path{verbs = bbox_path_verbs[:], points = bbox_path_pts[:]}
+	tile_clip_cmd := Render_Cmd{
+		kind = .Clip_Path,
+		path = bbox_path,
+		rule = .Non_Zero,
+		ctm  = gfx.MATRIX_IDENTITY,
+	}
 
-	for iy in iy_min..=iy_max {
-		ty := f64(iy) * sy
-		for ix in ix_min..=ix_max {
-			tx := f64(ix) * sx
-			tile_shift := gfx.Matrix_2D{1, 0, 0, 1, tx, ty}
-			tile_mat := gfx.matrix_multiply(tile_shift, pat_to_dev)
-			tile_dev_bbox := gfx.matrix_transform_rect(tile_mat, bbox)
-			if gfx.rect_is_empty(gfx.rect_intersect(tile_dev_bbox, vis_dev)) {
-				continue
+	if collapse_x {
+		RES_X :: 16
+		vh := vis_win.y1 - vis_win.y0
+		strip_surf, ok_sx := band_surface_alloc(RES_X, vh, true, false, 1.0, .Normal, alloc)
+		if ok_sx {
+			band_surface_clear_rgba(&strip_surf, gfx.RGBA_F64{0, 0, 0, 0})
+			x_scale := f64(RES_X) / sx
+			strip_ctx := sub_ctx
+			strip_ctx.band_memo = nil
+			for iy in iy_min..=iy_max {
+				ty := f64(iy) * sy
+				tile_mat := gfx.Matrix_2D{
+					a = x_scale,
+					b = 0,
+					c = 0,
+					d = pat_to_dev.d,
+					e = -bbox.x0 * x_scale,
+					f = ty * pat_to_dev.d + pat_to_dev.f,
+				}
+				exec_tile_cmds_with_clip(&strip_surf, tile_clip_cmd, pat.cmds, tile_mat, band_y0_i + vis_win.y0, RES_X, vh, &strip_ctx, arena, scratch_arena)
 			}
+			inv_rx := 1.0 / f32(RES_X)
+			for row in vis_win.y0..<vis_win.y1 {
+				sr_off := (row - vis_win.y0) * RES_X
+				sr, sg, sb_c, sa, sga: f32
+				for k in 0..<RES_X {
+					p := strip_surf.pixels[sr_off + k]
+					sr += p.r
+					sg += p.g
+					sb_c += p.b
+					sa += p.a
+					sga += strip_surf.group_alpha[sr_off + k]
+				}
+				avg_px := gfx.RGBA_F32{sr * inv_rx, sg * inv_rx, sb_c * inv_rx, sa * inv_rx}
+				avg_ga := sga * inv_rx
+				d_off := row * band_w
+				for px in vis_win.x0..<vis_win.x1 {
+					pat_surf.pixels[d_off + px] = avg_px
+					pat_surf.group_alpha[d_off + px] = avg_ga
+				}
+			}
+			composite_pat_pixels_onto_dst(dst_surf, dst_win, vis_win, pat_surf.pixels, pat_surf.group_alpha, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, alpha, blend_mode)
+			return
+		}
+	}
 
-			tile_clip_cmds := [1]Render_Cmd{
-				{
-					kind = .Clip_Path,
-					path = bbox_path,
-					rule = .Non_Zero,
-					ctm  = gfx.MATRIX_IDENTITY,
-				},
+	if collapse_y {
+		RES_Y :: 16
+		vw := vis_win.x1 - vis_win.x0
+		strip_surf, ok_sy := band_surface_alloc(vw, RES_Y, true, false, 1.0, .Normal, alloc)
+		if ok_sy {
+			band_surface_clear_rgba(&strip_surf, gfx.RGBA_F64{0, 0, 0, 0})
+			y_scale := f64(RES_Y) / sy
+			strip_ctx := sub_ctx
+			strip_ctx.band_memo = nil
+			for ix in ix_min..=ix_max {
+				tx := f64(ix) * sx
+				tile_mat := gfx.Matrix_2D{
+					a = pat_to_dev.a,
+					b = 0,
+					c = 0,
+					d = y_scale,
+					e = tx * pat_to_dev.a + pat_to_dev.e - f64(vis_win.x0),
+					f = -bbox.y0 * y_scale,
+				}
+				exec_tile_cmds_with_clip(&strip_surf, tile_clip_cmd, pat.cmds, tile_mat, 0, vw, RES_Y, &strip_ctx, arena, scratch_arena)
 			}
-			exec_tile_cmds_with_clip(
-				&pat_surf,
-				tile_clip_cmds[0],
-				pat.cmds,
-				tile_mat,
-				band_y0_i,
-				band_w,
-				band_h,
-				&sub_ctx,
-				arena,
-				scratch_arena,
-			)
+			inv_ry := 1.0 / f32(RES_Y)
+			for px in vis_win.x0..<vis_win.x1 {
+				lx := px - vis_win.x0
+				sr, sg, sb_c, sa, sga: f32
+				for k in 0..<RES_Y {
+					p := strip_surf.pixels[k * vw + lx]
+					sr += p.r
+					sg += p.g
+					sb_c += p.b
+					sa += p.a
+					sga += strip_surf.group_alpha[k * vw + lx]
+				}
+				avg_px := gfx.RGBA_F32{sr * inv_ry, sg * inv_ry, sb_c * inv_ry, sa * inv_ry}
+				avg_ga := sga * inv_ry
+				for row in vis_win.y0..<vis_win.y1 {
+					idx := row * band_w + px
+					pat_surf.pixels[idx] = avg_px
+					pat_surf.group_alpha[idx] = avg_ga
+				}
+			}
+			composite_pat_pixels_onto_dst(dst_surf, dst_win, vis_win, pat_surf.pixels, pat_surf.group_alpha, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, alpha, blend_mode)
+			return
+		}
+	}
+
+	// Fast canonical tile blit for non-overlapping, integer-step, non-nested tiling patterns
+	has_nested_pat := false
+	for pc in pat.cmds {
+		if pc.kind == .Fill_Pattern {
+			has_nested_pat = true
+			break
+		}
+	}
+	can_canonical_blit := false
+	cell0_dev := gfx.matrix_transform_rect(pat_to_dev, bbox)
+	step_x_dev := sx * pat_to_dev.a
+	step_y_dev := sy * pat_to_dev.d
+	int_sx := int(math.round(abs(step_x_dev)))
+	int_sy := int(math.round(abs(step_y_dev)))
+	if pat.tiling_type == 1 && !has_nested_pat && !gfx.rect_is_empty(cell0_dev) &&
+	   abs(pat_to_dev.b) <= 1e-9 && abs(pat_to_dev.c) <= 1e-9 &&
+	   int_sx >= 1 && int_sy >= 1 && int_sx <= 256 && int_sy <= 256 &&
+	   abs(abs(step_x_dev) - f64(int_sx)) <= 1e-5 && abs(abs(step_y_dev) - f64(int_sy)) <= 1e-5 &&
+	   (cell0_dev.x1 - cell0_dev.x0) <= abs(step_x_dev) + 1e-5 &&
+	   (cell0_dev.y1 - cell0_dev.y0) <= abs(step_y_dev) + 1e-5 &&
+	   (ix_max - ix_min + 1) * (iy_max - iy_min + 1) > 4 {
+		cx0 := int(math.floor(cell0_dev.x0))
+		cy0 := int(math.floor(cell0_dev.y0))
+		cx1 := int(math.ceil(cell0_dev.x1))
+		cy1 := int(math.ceil(cell0_dev.y1))
+		cw := cx1 - cx0
+		ch := cy1 - cy0
+		if cw > 0 && ch > 0 && cw <= int_sx && ch <= int_sy {
+			can_canonical_blit = true
+			cell_surf, ok_cs := band_surface_alloc(cw, ch, true, false, 1.0, .Normal, alloc)
+			if ok_cs {
+				band_surface_clear_rgba(&cell_surf, gfx.RGBA_F64{0, 0, 0, 0})
+				cell_mat := pat_to_dev
+				cell_mat.e -= f64(cx0)
+				exec_tile_cmds_with_clip(&cell_surf, tile_clip_cmd, pat.cmds, cell_mat, cy0, cw, ch, &sub_ctx, arena, scratch_arena)
+
+				sign_x := int(math.round(step_x_dev))
+				sign_y := int(math.round(step_y_dev))
+				for iy in iy_min..=iy_max {
+					dy_px := iy * sign_y
+					ty0 := cy0 + dy_px - band_y0_i
+					ty1 := cy1 + dy_px - band_y0_i
+					oy0 := max(ty0, vis_win.y0)
+					oy1 := min(ty1, vis_win.y1)
+					if oy1 <= oy0 {
+						continue
+					}
+					for ix in ix_min..=ix_max {
+						dx_px := ix * sign_x
+						tx0 := cx0 + dx_px
+						tx1 := cx1 + dx_px
+						ox0 := max(tx0, vis_win.x0)
+						ox1 := min(tx1, vis_win.x1)
+						if ox1 <= ox0 {
+							continue
+						}
+						span := ox1 - ox0
+						for row in oy0..<oy1 {
+							src_off := (row - ty0) * cw + (ox0 - tx0)
+							dst_off := row * band_w + ox0
+							copy(pat_surf.pixels[dst_off : dst_off + span], cell_surf.pixels[src_off : src_off + span])
+							copy(pat_surf.group_alpha[dst_off : dst_off + span], cell_surf.group_alpha[src_off : src_off + span])
+						}
+					}
+				}
+			} else {
+				can_canonical_blit = false
+			}
+		}
+	}
+
+	if !can_canonical_blit {
+		for iy in iy_min..=iy_max {
+			ty := f64(iy) * sy
+			for ix in ix_min..=ix_max {
+				tx := f64(ix) * sx
+				tile_shift := gfx.Matrix_2D{1, 0, 0, 1, tx, ty}
+				tile_mat := gfx.matrix_multiply(tile_shift, pat_to_dev)
+				tile_dev_bbox := gfx.matrix_transform_rect(tile_mat, bbox)
+				tile_vis := gfx.rect_intersect(tile_dev_bbox, vis_dev)
+				if gfx.rect_is_empty(tile_vis) {
+					continue
+				}
+				tx0 := max(int(math.floor(tile_vis.x0)), vis_win.x0)
+				ty0 := max(int(math.floor(tile_vis.y0)) - band_y0_i, vis_win.y0)
+				tx1 := min(int(math.ceil(tile_vis.x1)), vis_win.x1)
+				ty1 := min(int(math.ceil(tile_vis.y1)) - band_y0_i, vis_win.y1)
+				tw := tx1 - tx0
+				th := ty1 - ty0
+				if tw <= 0 || th <= 0 {
+					continue
+				}
+
+				if tw == band_w && th == band_h && tx0 == 0 && ty0 == 0 {
+					exec_tile_cmds_with_clip(
+						&pat_surf,
+						tile_clip_cmd,
+						pat.cmds,
+						tile_mat,
+						band_y0_i,
+						band_w,
+						band_h,
+						&sub_ctx,
+						arena,
+						scratch_arena,
+					)
+				} else {
+					t_mark := virtual.arena_temp_begin(arena)
+					t_alloc := virtual.arena_allocator(arena)
+					tile_surf, ok_ts := band_surface_alloc(tw, th, true, false, 1.0, .Normal, t_alloc)
+					if ok_ts {
+						// Copy current pat_surf content inside [tx0..tx1) x [ty0..ty1) so overlapping tiles blend identically
+						for r in ty0..<ty1 {
+							s_off := r * band_w + tx0
+							d_off := (r - ty0) * tw
+							copy(tile_surf.pixels[d_off : d_off + tw], pat_surf.pixels[s_off : s_off + tw])
+							copy(tile_surf.group_alpha[d_off : d_off + tw], pat_surf.group_alpha[s_off : s_off + tw])
+						}
+						shifted_mat := tile_mat
+						shifted_mat.e -= f64(tx0)
+						exec_tile_cmds_with_clip(
+							&tile_surf,
+							tile_clip_cmd,
+							pat.cmds,
+							shifted_mat,
+							band_y0_i + ty0,
+							tw,
+							th,
+							&sub_ctx,
+							arena,
+							scratch_arena,
+						)
+						for r in ty0..<ty1 {
+							s_off := (r - ty0) * tw
+							d_off := r * band_w + tx0
+							copy(pat_surf.pixels[d_off : d_off + tw], tile_surf.pixels[s_off : s_off + tw])
+							copy(pat_surf.group_alpha[d_off : d_off + tw], tile_surf.group_alpha[s_off : s_off + tw])
+						}
+					}
+					virtual.arena_temp_end(t_mark)
+				}
+			}
 		}
 	}
 
@@ -634,6 +927,8 @@ render_pattern_fill_onto_surface :: proc(
 
 	composite_pat_pixels_onto_dst(
 		dst_surf,
+		dst_win,
+		vis_win,
 		pat_surf.pixels,
 		pat_surf.group_alpha,
 		shape_cov,
@@ -641,6 +936,7 @@ render_pattern_fill_onto_surface :: proc(
 		band_h,
 		clip,
 		smask_cov,
+		smask_ref,
 		alpha,
 		blend_mode,
 	)

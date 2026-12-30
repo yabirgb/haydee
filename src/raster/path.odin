@@ -411,22 +411,28 @@ analyze_dash_pattern :: proc(style: Stroke_Style, ctm_scale: f64) -> Dash_Metric
 	}
 
 	n := len(style.dash_pattern)
+	step_cnt := n if (n & 1) == 0 else (n * 2)
+	cap_pad := max(style.line_width, 0.0) if (style.line_cap == .Square || style.line_cap == .Round) else 0.0
+
 	on_sum := 0.0
 	off_sum := 0.0
+	eff_on_sum := 0.0
+	eff_off_sum := 0.0
 
-	if (n & 1) == 0 {
-		for i := 0; i < n; i += 2 {
-			on_sum += max(gfx.sanitize_f64(style.dash_pattern[i], 0.0), 0.0)
-			off_sum += max(gfx.sanitize_f64(style.dash_pattern[i + 1], 0.0), 0.0)
+	for i := 0; i < step_cnt; i += 2 {
+		d_on := max(gfx.sanitize_f64(style.dash_pattern[i % n], 0.0), 0.0)
+		d_off := max(gfx.sanitize_f64(style.dash_pattern[(i + 1) % n], 0.0), 0.0)
+		on_sum += d_on
+		off_sum += d_off
+
+		if cap_pad > 0.0 && (d_on > 0.0 || style.line_cap == .Round) {
+			rem_off := max(d_off - cap_pad, 0.0)
+			eff_on_sum += d_on + (d_off - rem_off)
+			eff_off_sum += rem_off
+		} else {
+			eff_on_sum += d_on
+			eff_off_sum += d_off
 		}
-	} else {
-		// ISO 32000-1 §8.4.3.6: odd-length dash array concatenates with itself
-		total := 0.0
-		for v in style.dash_pattern {
-			total += max(gfx.sanitize_f64(v, 0.0), 0.0)
-		}
-		on_sum = total
-		off_sum = total
 	}
 
 	period := on_sum + off_sum
@@ -434,8 +440,19 @@ analyze_dash_pattern :: proc(style: Stroke_Style, ctm_scale: f64) -> Dash_Metric
 		return Dash_Metrics{has_dash = false, fraction = 1.0}
 	}
 
-	fraction := clamp(on_sum / period, 0.0, 1.0)
+	fraction := clamp(eff_on_sum / period, 0.0, 1.0)
 	period_dev := period * max(ctm_scale, 0.0)
+	if eff_off_sum <= 1e-18 && (on_sum > 0.0 || style.line_cap == .Round) {
+		return Dash_Metrics{
+			has_dash    = true,
+			on_sum      = period,
+			off_sum     = 0.0,
+			period      = period,
+			fraction    = 1.0,
+			period_dev  = period_dev,
+			is_subpixel = true,
+		}
+	}
 
 	return Dash_Metrics{
 		has_dash    = true,

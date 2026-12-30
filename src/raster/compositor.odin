@@ -21,6 +21,9 @@ Band_Surface :: struct {
 	blend_mode:       gfx.Blend_Mode,
 	has_smask:        bool,
 	smask_cov:        []f32,
+	group_shape:      []f32,
+	track_shape:      bool,
+	alpha_is_shape:   bool,
 }
 
 band_surface_alloc :: proc(
@@ -106,11 +109,31 @@ composite_coverage_row :: proc(
 	alpha_is_shape: bool,
 	blend_mode: gfx.Blend_Mode,
 ) {
-	if surf == nil || row < 0 || band_w <= 0 {
+	composite_coverage_row_win(surf, 0, 0, band_w, row, 0, band_w, geom_cov, smask_row, src_rgba, alpha_is_shape, blend_mode)
+}
+
+@(private)
+composite_coverage_row_win :: proc(
+	surf: ^Band_Surface,
+	surf_ox, surf_oy, surf_w: int,
+	row_band_y, x0, x1: int,
+	geom_cov: []f32, // aligned to [x0..x1) (length >= x1 - x0)
+	smask_row: []f32, // nil or aligned to [x0..x1)
+	src_rgba: gfx.RGBA_F64,
+	alpha_is_shape: bool,
+	blend_mode: gfx.Blend_Mode,
+) {
+	if surf == nil || surf_w <= 0 || x1 <= x0 {
 		return
 	}
-	base := row * band_w
-	if base + band_w > len(surf.pixels) {
+	lrow := row_band_y - surf_oy
+	lx0 := x0 - surf_ox
+	lx1 := x1 - surf_ox
+	if lrow < 0 || lx0 < 0 || lx1 > surf_w {
+		return
+	}
+	base := lrow * surf_w
+	if base + surf_w > len(surf.pixels) {
 		return
 	}
 
@@ -120,96 +143,110 @@ composite_coverage_row :: proc(
 		gfx.clamp01(src_rgba.b),
 	}
 	obj_alpha := gfx.clamp01(src_rgba.a)
-	if obj_alpha <= 0.0 {
+	if obj_alpha <= 0.0 && (!surf.knockout || alpha_is_shape) {
 		return
 	}
 
-	has_smask := len(smask_row) >= band_w
-	dst_row := surf.pixels[base : base + band_w]
-	ga_row  := surf.group_alpha[base : base + band_w]
+	span_len := x1 - x0
+	has_smask := len(smask_row) >= span_len
+	dst_row := surf.pixels[base + lx0 : base + lx1]
+	ga_row  := surf.group_alpha[base + lx0 : base + lx1]
+	has_shape_buf := surf.track_shape && len(surf.group_shape) >= base + surf_w
+	gs_row := surf.group_shape[base + lx0 : base + lx1] if has_shape_buf else nil
 
 	if !surf.knockout {
 		if blend_mode == .Normal || blend_mode == .Compatible {
 			src_unit := simd.f32x4{f32(src_rgb[0]), f32(src_rgb[1]), f32(src_rgb[2]), 1.0}
 			obj_a32 := f32(obj_alpha)
-			for x in 0..<band_w {
-				gcov := geom_cov[x]
+			for i in 0..<span_len {
+				gcov := geom_cov[i]
 				if gcov <= 0.0 {
 					continue
 				}
-				m := smask_row[x] if has_smask else 1.0
+				m := smask_row[i] if has_smask else 1.0
 				a_eff := gcov * obj_a32 * m
+				if has_shape_buf {
+					sh := min(a_eff if alpha_is_shape else gcov, 1.0)
+					gs_row[i] = gs_row[i] + sh - gs_row[i] * sh
+				}
 				if a_eff <= 0.0 {
 					continue
 				}
-				if a_eff > 1.0 {
-					a_eff = 1.0
+				if a_eff >= 0.999999 {
+					dst_row[i] = gfx.RGBA_F32{f32(src_rgb[0]), f32(src_rgb[1]), f32(src_rgb[2]), 1.0}
+					ga_row[i] = 1.0
+					continue
 				}
 				a_vec := simd.f32x4{a_eff, a_eff, a_eff, a_eff}
-				dst_row[x] = simd_blend_normal_premul_pixel(dst_row[x], src_unit * a_vec, 1.0 - a_eff)
-				ag := ga_row[x]
-				ga_row[x] = ag + a_eff - ag * a_eff
+				dst_row[i] = simd_blend_normal_premul_pixel(dst_row[i], src_unit * a_vec, 1.0 - a_eff)
+				ag := ga_row[i]
+				ga_row[i] = ag + a_eff - ag * a_eff
 			}
 			return
 		}
 
-		// Non-Normal blend modes (all 16 ISO 32000-1 modes)
-		for x in 0..<band_w {
-			gcov := f64(geom_cov[x])
+		for i in 0..<span_len {
+			gcov := f64(geom_cov[i])
 			if gcov <= 0.0 {
 				continue
 			}
-			m := f64(smask_row[x]) if has_smask else 1.0
+			m := f64(smask_row[i]) if has_smask else 1.0
 			a_eff := gfx.clamp01(gcov * obj_alpha * m)
+			if has_shape_buf {
+				sh := f32(a_eff if alpha_is_shape else gfx.clamp01(gcov))
+				gs_row[i] = gs_row[i] + sh - gs_row[i] * sh
+			}
 			if a_eff <= 0.0 {
 				continue
 			}
 			pb := gfx.RGBA_F64{
-				r = f64(dst_row[x].r),
-				g = f64(dst_row[x].g),
-				b = f64(dst_row[x].b),
-				a = f64(dst_row[x].a),
+				r = f64(dst_row[i].r),
+				g = f64(dst_row[i].g),
+				b = f64(dst_row[i].b),
+				a = f64(dst_row[i].a),
 			}
 			res := gfx.composite_premul_pixel(blend_mode, pb, src_rgb, a_eff)
-			dst_row[x] = gfx.RGBA_F32{f32(res.r), f32(res.g), f32(res.b), f32(res.a)}
-			ag := f64(ga_row[x])
-			ga_row[x] = f32(ag + a_eff - ag * a_eff)
+			dst_row[i] = gfx.RGBA_F32{f32(res.r), f32(res.g), f32(res.b), f32(res.a)}
+			ag := f64(ga_row[i])
+			ga_row[i] = f32(ag + a_eff - ag * a_eff)
 		}
 		return
 	}
 
-	// Knockout group compositing (ISO 32000-1 §11.4.6):
-	// Composite against group's initial_backdrop, then interpolate by shape fraction.
-	init_row := surf.initial_backdrop[base : base + band_w]
-	for x in 0..<band_w {
-		gcov := gfx.clamp01(f64(geom_cov[x]))
+	init_row := surf.initial_backdrop[base + lx0 : base + lx1]
+	for i in 0..<span_len {
+		gcov := gfx.clamp01(f64(geom_cov[i]))
 		if gcov <= 0.0 {
 			continue
 		}
-		m := gfx.clamp01(f64(smask_row[x])) if has_smask else 1.0
+		m := gfx.clamp01(f64(smask_row[i])) if has_smask else 1.0
 		shape := gcov * obj_alpha * m if alpha_is_shape else gcov
 		opacity := 1.0 if alpha_is_shape else gfx.clamp01(obj_alpha * m)
 		if shape <= 0.0 {
 			continue
 		}
+		if has_shape_buf {
+			sh := f32(shape)
+			gs_row[i] = gs_row[i] + sh - gs_row[i] * sh
+		}
 
 		p0 := gfx.RGBA_F64{
-			r = f64(init_row[x].r),
-			g = f64(init_row[x].g),
-			b = f64(init_row[x].b),
-			a = f64(init_row[x].a),
+			r = f64(init_row[i].r),
+			g = f64(init_row[i].g),
+			b = f64(init_row[i].b),
+			a = f64(init_row[i].a),
 		}
 		p_over_0 := gfx.composite_premul_pixel(blend_mode, p0, src_rgb, opacity)
 		one_minus_shape := 1.0 - shape
 
-		prev := dst_row[x]
-		dst_row[x] = gfx.RGBA_F32{
+		prev := dst_row[i]
+		dst_row[i] = gfx.RGBA_F32{
 			r = f32(one_minus_shape * f64(prev.r) + shape * p_over_0.r),
 			g = f32(one_minus_shape * f64(prev.g) + shape * p_over_0.g),
 			b = f32(one_minus_shape * f64(prev.b) + shape * p_over_0.b),
 			a = f32(one_minus_shape * f64(prev.a) + shape * p_over_0.a),
 		}
-		ga_row[x] = f32(one_minus_shape * f64(ga_row[x]) + shape * opacity)
+		ga_row[i] = f32(one_minus_shape * f64(ga_row[i]) + shape * opacity)
 	}
 }
 
@@ -220,95 +257,176 @@ composite_group_onto_parent :: proc(
 	band_w, band_h: int,
 	clip: ^Band_Clip_State,
 ) {
-	if child == nil || parent == nil {
+	composite_group_onto_parent_win(child, 0, 0, band_w, band_h, parent, 0, 0, band_w, band_h, clip)
+}
+
+@(private)
+composite_group_onto_parent_win :: proc(
+	child: ^Band_Surface,
+	c_ox, c_oy, c_w, c_h: int,
+	parent: ^Band_Surface,
+	p_ox, p_oy, p_w, p_h: int,
+	clip: ^Band_Clip_State,
+	smask_ref: ^SMask_Ref = nil,
+) {
+	if child == nil || parent == nil || c_w <= 0 || c_h <= 0 || p_w <= 0 || p_h <= 0 {
 		return
 	}
-	n := band_w * band_h
-	if n <= 0 || len(child.pixels) < n || len(parent.pixels) < n {
+	cn := c_w * c_h
+	pn := p_w * p_h
+	if len(child.pixels) < cn || len(parent.pixels) < pn {
 		return
 	}
 
 	group_alpha := f64(child.alpha)
-	has_group_smask := child.has_smask && len(child.smask_cov) >= n
+	has_legacy_smask := child.has_smask && len(child.smask_cov) >= pn
 	use_clip := clip != nil && clip.kind != .Unclipped
+	if clip != nil && clip.kind == .Empty {
+		return
+	}
 
-	for row in 0..<band_h {
-		if clip != nil && clip.kind == .Empty {
-			return
-		}
-		for x in 0..<band_w {
-			idx := row * band_w + x
-			ag := gfx.clamp01(f64(child.group_alpha[idx]))
-			if ag <= 1e-7 {
+	x_start := max(c_ox, p_ox)
+	x_end   := min(c_ox + c_w, p_ox + p_w)
+	y_start := max(c_oy, p_oy)
+	y_end   := min(c_oy + c_h, p_oy + p_h)
+	if x_start >= x_end || y_start >= y_end {
+		return
+	}
+	child_has_shape := child.track_shape && !child.alpha_is_shape && len(child.group_shape) >= cn
+	parent_has_shape := parent.track_shape && len(parent.group_shape) >= pn
+
+	for row in y_start..<y_end {
+		c_row := row - c_oy
+		p_row := row - p_oy
+		for x in x_start..<x_end {
+			c_idx := c_row * c_w + (x - c_ox)
+			p_idx := p_row * p_w + (x - p_ox)
+			ag := gfx.clamp01(f64(child.group_alpha[c_idx]))
+			fg_raw := f64(child.group_shape[c_idx]) if child_has_shape else ag
+			if ag <= 1e-7 && (!parent.knockout || fg_raw <= 1e-7) {
 				continue
 			}
 
 			// Backdrop removal for Non-Isolated groups (ISO 32000-1 §11.4.5)
-			p_g: gfx.RGBA_F64
-			if child.isolated {
-				p_g = gfx.RGBA_F64{
-					r = f64(child.pixels[idx].r),
-					g = f64(child.pixels[idx].g),
-					b = f64(child.pixels[idx].b),
-					a = f64(child.pixels[idx].a),
+			c_g := [3]f64{0, 0, 0}
+			if ag > 1e-7 {
+				p_g: gfx.RGBA_F64
+				if child.isolated {
+					p_g = gfx.RGBA_F64{
+						r = f64(child.pixels[c_idx].r),
+						g = f64(child.pixels[c_idx].g),
+						b = f64(child.pixels[c_idx].b),
+						a = f64(child.pixels[c_idx].a),
+					}
+				} else {
+					p_n := child.pixels[c_idx]
+					p_0 := child.initial_backdrop[c_idx]
+					one_minus_ag := 1.0 - ag
+					p_g = gfx.RGBA_F64{
+						r = f64(p_n.r) - one_minus_ag * f64(p_0.r),
+						g = f64(p_n.g) - one_minus_ag * f64(p_0.g),
+						b = f64(p_n.b) - one_minus_ag * f64(p_0.b),
+						a = ag,
+					}
 				}
-			} else {
-				p_n := child.pixels[idx]
-				p_0 := child.initial_backdrop[idx]
-				one_minus_ag := 1.0 - ag
-				p_g = gfx.RGBA_F64{
-					r = f64(p_n.r) - one_minus_ag * f64(p_0.r),
-					g = f64(p_n.g) - one_minus_ag * f64(p_0.g),
-					b = f64(p_n.b) - one_minus_ag * f64(p_0.b),
-					a = ag,
-				}
-			}
 
-			inv_ag := 1.0 / ag
-			c_g := [3]f64{
-				gfx.clamp01(p_g.r * inv_ag),
-				gfx.clamp01(p_g.g * inv_ag),
-				gfx.clamp01(p_g.b * inv_ag),
+				inv_ag := 1.0 / ag
+				c_g = [3]f64{
+					gfx.clamp01(p_g.r * inv_ag),
+					gfx.clamp01(p_g.g * inv_ag),
+					gfx.clamp01(p_g.b * inv_ag),
+				}
 			}
 
 			clip_cov := f64(band_clip_row_coverage(clip, row, x)) if use_clip else 1.0
-			smask_val := f64(child.smask_cov[idx]) if has_group_smask else 1.0
-			shape_group := ag * clip_cov
-			opacity_group := gfx.clamp01(group_alpha * smask_val)
-			eff_alpha := gfx.clamp01(shape_group * opacity_group)
-			if eff_alpha <= 0.0 {
+			if clip_cov <= 0.0 {
 				continue
+			}
+			smask_val := 1.0
+			if smask_ref != nil {
+				smask_val = f64(smask_ref_sample(smask_ref, x, row))
+			} else if has_legacy_smask {
+				smask_val = f64(child.smask_cov[p_idx])
 			}
 
 			if !parent.knockout {
+				eff_alpha := gfx.clamp01(ag * clip_cov * group_alpha * smask_val)
+				if parent_has_shape {
+					sh := f32(gfx.clamp01(fg_raw * clip_cov))
+					parent.group_shape[p_idx] = parent.group_shape[p_idx] + sh - parent.group_shape[p_idx] * sh
+				}
+				if eff_alpha <= 0.0 {
+					continue
+				}
 				pb := gfx.RGBA_F64{
-					r = f64(parent.pixels[idx].r),
-					g = f64(parent.pixels[idx].g),
-					b = f64(parent.pixels[idx].b),
-					a = f64(parent.pixels[idx].a),
+					r = f64(parent.pixels[p_idx].r),
+					g = f64(parent.pixels[p_idx].g),
+					b = f64(parent.pixels[p_idx].b),
+					a = f64(parent.pixels[p_idx].a),
 				}
 				res := gfx.composite_premul_pixel(child.blend_mode, pb, c_g, eff_alpha)
-				parent.pixels[idx] = gfx.RGBA_F32{f32(res.r), f32(res.g), f32(res.b), f32(res.a)}
-				pag := f64(parent.group_alpha[idx])
-				parent.group_alpha[idx] = f32(pag + eff_alpha - pag * eff_alpha)
+				parent.pixels[p_idx] = gfx.RGBA_F32{f32(res.r), f32(res.g), f32(res.b), f32(res.a)}
+				pag := f64(parent.group_alpha[p_idx])
+				parent.group_alpha[p_idx] = f32(pag + eff_alpha - pag * eff_alpha)
 			} else {
+				shape_group := gfx.clamp01(fg_raw * clip_cov)
+				if shape_group <= 1e-7 {
+					continue
+				}
+				opacity_group := 0.0
+				if ag > 1e-7 && fg_raw > 1e-7 {
+					opacity_group = gfx.clamp01((ag / fg_raw) * group_alpha * smask_val)
+				}
+				if parent_has_shape {
+					sh := f32(shape_group)
+					parent.group_shape[p_idx] = parent.group_shape[p_idx] + sh - parent.group_shape[p_idx] * sh
+				}
 				p0 := gfx.RGBA_F64{
-					r = f64(parent.initial_backdrop[idx].r),
-					g = f64(parent.initial_backdrop[idx].g),
-					b = f64(parent.initial_backdrop[idx].b),
-					a = f64(parent.initial_backdrop[idx].a),
+					r = f64(parent.initial_backdrop[p_idx].r),
+					g = f64(parent.initial_backdrop[p_idx].g),
+					b = f64(parent.initial_backdrop[p_idx].b),
+					a = f64(parent.initial_backdrop[p_idx].a),
 				}
 				p_over_0 := gfx.composite_premul_pixel(child.blend_mode, p0, c_g, opacity_group)
 				one_minus_shape := 1.0 - shape_group
-				prev := parent.pixels[idx]
-				parent.pixels[idx] = gfx.RGBA_F32{
+				prev := parent.pixels[p_idx]
+				parent.pixels[p_idx] = gfx.RGBA_F32{
 					r = f32(one_minus_shape * f64(prev.r) + shape_group * p_over_0.r),
 					g = f32(one_minus_shape * f64(prev.g) + shape_group * p_over_0.g),
 					b = f32(one_minus_shape * f64(prev.b) + shape_group * p_over_0.b),
 					a = f32(one_minus_shape * f64(prev.a) + shape_group * p_over_0.a),
 				}
-				parent.group_alpha[idx] = f32(one_minus_shape * f64(parent.group_alpha[idx]) + shape_group * opacity_group)
+				parent.group_alpha[p_idx] = f32(one_minus_shape * f64(parent.group_alpha[p_idx]) + shape_group * opacity_group)
 			}
+		}
+	}
+}
+
+@(private)
+band_surface_copy_backdrop_win :: proc "contextless" (
+	dst: ^Band_Surface,
+	d_ox, d_oy, d_w, d_h: int,
+	src: ^Band_Surface,
+	s_ox, s_oy, s_w, s_h: int,
+	from_src_initial := false,
+) {
+	x_start := max(d_ox, s_ox)
+	x_end   := min(d_ox + d_w, s_ox + s_w)
+	y_start := max(d_oy, s_oy)
+	y_end   := min(d_oy + d_h, s_oy + s_h)
+	if x_start >= x_end || y_start >= y_end {
+		return
+	}
+	src_buf := src.initial_backdrop if (from_src_initial && len(src.initial_backdrop) >= s_w * s_h) else src.pixels
+	span := x_end - x_start
+	for row in y_start..<y_end {
+		d_off := (row - d_oy) * d_w + (x_start - d_ox)
+		s_off := (row - s_oy) * s_w + (x_start - s_ox)
+		if !dst.isolated {
+			copy(dst.pixels[d_off : d_off + span], src_buf[s_off : s_off + span])
+		}
+		if len(dst.initial_backdrop) >= d_off + span {
+			copy(dst.initial_backdrop[d_off : d_off + span], src_buf[s_off : s_off + span])
 		}
 	}
 }
@@ -330,6 +448,61 @@ evaluate_smask_band :: proc(
 		p := smask_surf.pixels[i]
 		p64 := gfx.RGBA_F64{f64(p.r), f64(p.g), f64(p.b), f64(p.a)}
 		out_mask[i] = f32(gfx.smask_eval_luminosity(&sm_copy, p64))
+	}
+}
+
+// pack_band_over_paper_rgba8 composites the isolated page group onto paper_rgba (clear_color)
+// and packs to 8-bit RGBA using SIMD (preserving ISO §11.4.7 Page Group blend semantics).
+@(private)
+pack_band_over_paper_rgba8 :: proc(
+	pixels: []gfx.RGBA_F32,
+	paper_rgba: gfx.RGBA_F64,
+	out_rgba: []u8,
+	alpha_mode: Output_Alpha_Mode,
+) {
+	n := len(pixels)
+	if n == 0 || len(out_rgba) < n * 4 {
+		return
+	}
+	pa := f32(gfx.clamp01(paper_rgba.a))
+	paper_pm := simd.f32x4{
+		f32(gfx.clamp01(paper_rgba.r)) * pa,
+		f32(gfx.clamp01(paper_rgba.g)) * pa,
+		f32(gfx.clamp01(paper_rgba.b)) * pa,
+		pa,
+	}
+
+	zero  := simd.f32x4{0.0, 0.0, 0.0, 0.0}
+	one   := simd.f32x4{1.0, 1.0, 1.0, 1.0}
+	scale := simd.f32x4{255.0, 255.0, 255.0, 255.0}
+	half  := simd.f32x4{0.5, 0.5, 0.5, 0.5}
+
+	for i in 0..<n {
+		p := pixels[i]
+		vec: simd.f32x4
+		if p.a >= 0.999999 {
+			vec = transmute(simd.f32x4)p
+		} else if p.a <= 1e-6 {
+			vec = paper_pm
+		} else {
+			inv_a := 1.0 - p.a
+			vec = simd.fma(paper_pm, simd.f32x4{inv_a, inv_a, inv_a, inv_a}, transmute(simd.f32x4)p)
+		}
+		out_a := simd.extract(vec, 3)
+		if alpha_mode == .Straight_RGBA8 && out_a > 1e-6 && out_a < 0.999999 {
+			inv_oa := 1.0 / out_a
+			vec = simd.f32x4{simd.extract(vec, 0) * inv_oa, simd.extract(vec, 1) * inv_oa, simd.extract(vec, 2) * inv_oa, out_a}
+		} else if alpha_mode == .Straight_RGBA8 && out_a <= 1e-6 {
+			vec = zero
+		}
+		clamped := simd.clamp(vec, zero, one)
+		quant := simd.fma(clamped, scale, half)
+		arr := simd.to_array(quant)
+		base := i * 4
+		out_rgba[base + 0] = u8(arr[0])
+		out_rgba[base + 1] = u8(arr[1])
+		out_rgba[base + 2] = u8(arr[2])
+		out_rgba[base + 3] = u8(arr[3])
 	}
 }
 

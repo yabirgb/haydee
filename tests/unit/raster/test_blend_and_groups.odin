@@ -247,6 +247,15 @@ test_knockout_group_and_smask_alpha_luminosity :: proc(t: ^testing.T) {
 	defer raster.framebuffer_destroy(&fb3)
 
 	alpha_sm_cmds := []raster.Render_Cmd{
+		// Paint explicit page backdrop so Group Difference blends against (0.8, 0.4, 0.2) rather than paper
+		{
+			kind       = .Fill_Path,
+			path       = raster.path_builder_as_path(&pb_full),
+			rule       = .Non_Zero,
+			ctm        = gfx.MATRIX_IDENTITY,
+			color      = gfx.RGBA_F64{0.8, 0.4, 0.2, 1.0},
+			blend_mode = .Normal,
+		},
 		{
 			kind  = .Begin_SMask,
 			smask = gfx.Soft_Mask{kind = .Alpha},

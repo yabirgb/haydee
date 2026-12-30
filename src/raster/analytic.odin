@@ -55,20 +55,21 @@ even_odd_triangle_cov :: #force_inline proc "contextless" (w: f64) -> f64 {
 @(private)
 accumulate_pixel_slice :: #force_inline proc "contextless" (
 	scratch: ^Scanline_Scratch,
-	px: int,
+	local_px: int,
+	px_world_f64: f64,
 	ax0, ay0, ax1, ay1: f64,
 	dir: i8,
-	band_w: int,
+	vw: int,
 ) {
-	if px < 0 || px >= band_w {
+	if local_px < 0 || local_px >= vw {
 		return
 	}
 	dy_signed := (ay1 - ay0) * f64(dir)
-	xm := clamp(0.5 * (ax0 + ax1) - f64(px), 0.0, 1.0)
-	scratch.area[px] += dy_signed * (1.0 - xm)
-	scratch.cover[px] += dy_signed
-	if scratch.crossings[px] < max(u16) {
-		scratch.crossings[px] += 1
+	xm := clamp(0.5 * (ax0 + ax1) - px_world_f64, 0.0, 1.0)
+	scratch.area[local_px] += dy_signed * (1.0 - xm)
+	scratch.cover[local_px] += dy_signed
+	if scratch.crossings[local_px] < max(u16) {
+		scratch.crossings[local_px] += 1
 	}
 }
 
@@ -78,54 +79,56 @@ accumulate_row_segment :: proc(
 	start_winding: ^f64,
 	sx0, sy0, sx1, sy1: f64,
 	dir: i8,
-	band_w: int,
+	vx0: int,
+	vw: int,
 ) {
-	bw := f64(band_w)
+	x_lo := f64(vx0)
+	x_hi := f64(vx0 + vw)
 	ax0 := sx0
 	ay0 := sy0
 	ax1 := sx1
 	ay1 := sy1
 
-	// Fully left of band
-	if ax0 <= 0.0 && ax1 <= 0.0 {
+	// Fully left of window
+	if ax0 <= x_lo && ax1 <= x_lo {
 		start_winding^ += (ay1 - ay0) * f64(dir)
 		return
 	}
-	// Fully right of band
-	if ax0 >= bw && ax1 >= bw {
+	// Fully right of window
+	if ax0 >= x_hi && ax1 >= x_hi {
 		return
 	}
 
-	// Clip against x = 0.0 if crossing left boundary
-	if ax0 < 0.0 || ax1 < 0.0 {
+	// Clip against x = x_lo if crossing left boundary
+	if ax0 < x_lo || ax1 < x_lo {
 		dx := ax1 - ax0
 		if abs(dx) > 1e-18 {
-			t0 := (0.0 - ax0) / dx
+			t0 := (x_lo - ax0) / dx
 			y_at_0 := ay0 + (ay1 - ay0) * t0
-			if ax0 < 0.0 {
+			if ax0 < x_lo {
 				start_winding^ += (y_at_0 - ay0) * f64(dir)
-				ax0 = 0.0
+				ax0 = x_lo
 				ay0 = y_at_0
 			} else {
 				start_winding^ += (ay1 - y_at_0) * f64(dir)
-				ax1 = 0.0
+				ax1 = x_lo
 				ay1 = y_at_0
 			}
 		}
 	}
 
-	// Clip against x = bw if crossing right boundary
-	if ax0 > bw || ax1 > bw {
+	// Clip against x = x_hi if crossing right boundary
+	if ax0 > x_hi || ax1 > x_hi {
 		dx := ax1 - ax0
 		if abs(dx) > 1e-18 {
-			t1 := (bw - ax0) / dx
-			y_at_bw := ay0 + (ay1 - ay0) * t1
-			if ax0 > bw {
-				ax0 = bw
-				ay0 = y_at_bw
+			t1 := (x_hi - ax0) / dx
+			y_at_hi := ay0 + (ay1 - ay0) * t1
+			if ax0 > x_hi {
+				ax0 = x_hi
+				ay0 = y_at_hi
 			} else {
-				ax1 = bw
-				ay1 = y_at_bw
+				ax1 = x_hi
+				ay1 = y_at_hi
 			}
 		}
 	}
@@ -134,10 +137,9 @@ accumulate_row_segment :: proc(
 		return
 	}
 
-	// Handle horizontal traversal column-by-column
 	if abs(ax1 - ax0) <= 1e-12 {
-		px := clamp(int(math.floor(0.5 * (ax0 + ax1))), 0, band_w - 1)
-		accumulate_pixel_slice(scratch, px, ax0, ay0, ax1, ay1, dir, band_w)
+		lpx := clamp(int(math.floor(0.5 * (ax0 + ax1) - x_lo)), 0, vw - 1)
+		accumulate_pixel_slice(scratch, lpx, f64(vx0 + lpx), ax0, ay0, ax1, ay1, dir, vw)
 		return
 	}
 
@@ -149,33 +151,35 @@ accumulate_row_segment :: proc(
 	cur_y := ay0
 
 	if dx_tot > 0.0 {
-		px := clamp(int(math.floor(cur_x)), 0, band_w - 1)
-		for px < band_w {
-			next_x := min(f64(px + 1), ax1)
+		lpx := clamp(int(math.floor(cur_x - x_lo)), 0, vw - 1)
+		for lpx < vw {
+			wpx := f64(vx0 + lpx)
+			next_x := min(wpx + 1.0, ax1)
 			next_y := ay1 if next_x >= ax1 else (ay0 + (next_x - ax0) * slope_yx)
-			accumulate_pixel_slice(scratch, px, cur_x, cur_y, next_x, next_y, dir, band_w)
+			accumulate_pixel_slice(scratch, lpx, wpx, cur_x, cur_y, next_x, next_y, dir, vw)
 			cur_x = next_x
 			cur_y = next_y
 			if next_x >= ax1 - 1e-15 {
 				break
 			}
-			px += 1
+			lpx += 1
 		}
 	} else {
-		px := clamp(int(math.floor(cur_x)), 0, band_w - 1)
-		if cur_x == f64(px) && px > 0 {
-			px -= 1
+		lpx := clamp(int(math.floor(cur_x - x_lo)), 0, vw - 1)
+		if cur_x == f64(vx0 + lpx) && lpx > 0 {
+			lpx -= 1
 		}
-		for px >= 0 {
-			next_x := max(f64(px), ax1)
+		for lpx >= 0 {
+			wpx := f64(vx0 + lpx)
+			next_x := max(wpx, ax1)
 			next_y := ay1 if next_x <= ax1 else (ay0 + (next_x - ax0) * slope_yx)
-			accumulate_pixel_slice(scratch, px, cur_x, cur_y, next_x, next_y, dir, band_w)
+			accumulate_pixel_slice(scratch, lpx, wpx, cur_x, cur_y, next_x, next_y, dir, vw)
 			cur_x = next_x
 			cur_y = next_y
 			if next_x <= ax1 + 1e-15 {
 				break
 			}
-			px -= 1
+			lpx -= 1
 		}
 	}
 }
@@ -298,26 +302,28 @@ eval_subscanline_1d_fast :: proc(
 	y_sub: f64,
 	weight: f64,
 	rule: Fill_Rule,
-	band_w: int,
+	vx0: int,
+	vw: int,
 	out_cov: []f64,
 	crossings: ^[dynamic]Dense_Crossing,
 	sorted: ^[dynamic]Dense_Crossing,
 	radix_tmp: ^[dynamic]Dense_Crossing,
-	px_meta: []int, // length 5 * band_w + 1: offsets[bw+1], cursors[bw], pos[bw], neg[bw], net[bw]
+	px_meta: []int, // length 5 * vw + 1: offsets[vw+1], cursors[vw], pos[vw], neg[vw], net[vw]
 ) {
 	resize(crossings, len(dense_edges))
 	cross_buf := crossings[:]
 	n_cross := 0
 
-	bw := f64(band_w)
+	x_lo := f64(vx0)
+	x_hi := f64(vx0 + vw)
 	w_left := 0
-	offsets := px_meta[:band_w + 1]
-	cursors := px_meta[band_w + 1 : 2 * band_w + 1]
-	pos_cnt := px_meta[2 * band_w + 1 : 3 * band_w + 1]
-	neg_cnt := px_meta[3 * band_w + 1 : 4 * band_w + 1]
-	net_dir := px_meta[4 * band_w + 1 : 5 * band_w + 1]
+	offsets := px_meta[:vw + 1]
+	cursors := px_meta[vw + 1 : 2 * vw + 1]
+	pos_cnt := px_meta[2 * vw + 1 : 3 * vw + 1]
+	neg_cnt := px_meta[3 * vw + 1 : 4 * vw + 1]
+	net_dir := px_meta[4 * vw + 1 : 5 * vw + 1]
 
-	counts := offsets[:band_w]
+	counts := offsets[:vw]
 	mem.zero_slice(counts)
 	mem.zero_slice(pos_cnt)
 	mem.zero_slice(neg_cnt)
@@ -326,17 +332,17 @@ eval_subscanline_1d_fast :: proc(
 	for de in dense_edges {
 		if de.y0 <= y_sub && y_sub < de.y1 {
 			xc := de.x0 + (y_sub - de.y0) * de.slope
-			if xc <= 0.0 {
+			if xc <= x_lo {
 				w_left += int(de.dir)
-			} else if xc < bw {
-				px := clamp(int(xc), 0, band_w - 1)
-				counts[px] += 1
+			} else if xc < x_hi {
+				lpx := clamp(int(xc - x_lo), 0, vw - 1)
+				counts[lpx] += 1
 				d := int(de.dir)
-				net_dir[px] += d
+				net_dir[lpx] += d
 				if d > 0 {
-					pos_cnt[px] += d
+					pos_cnt[lpx] += d
 				} else {
-					neg_cnt[px] -= d
+					neg_cnt[lpx] -= d
 				}
 				cross_buf[n_cross] = Dense_Crossing{xc, de.dir}
 				n_cross += 1
@@ -347,57 +353,55 @@ eval_subscanline_1d_fast :: proc(
 	if n_cross == 0 {
 		filled := (w_left != 0) if rule == .Non_Zero else ((abs(w_left) & 1) != 0)
 		if filled {
-			for px in 0..<band_w {
-				out_cov[px] += weight
+			for lpx in 0..<vw {
+				out_cov[lpx] += weight
 			}
 		}
 		return
 	}
 
-	// Prefix sum & scatter only for pixels that cannot bypass sorting
 	acc_off := 0
-	for px in 0..<band_w {
-		cnt := counts[px]
-		offsets[px] = acc_off
+	for lpx in 0..<vw {
+		cnt := counts[lpx]
+		offsets[lpx] = acc_off
 		acc_off += cnt
 	}
-	offsets[band_w] = acc_off
-	copy(cursors, offsets[:band_w])
+	offsets[vw] = acc_off
+	copy(cursors, offsets[:vw])
 
 	resize(sorted, n_cross)
 	sorted_buf := sorted[:]
 	for i in 0..<n_cross {
 		c := cross_buf[i]
-		px := clamp(int(c.x), 0, band_w - 1)
-		idx := cursors[px]
-		cursors[px] = idx + 1
+		lpx := clamp(int(c.x - x_lo), 0, vw - 1)
+		idx := cursors[lpx]
+		cursors[lpx] = idx + 1
 		sorted_buf[idx] = c
 	}
 
 	w := w_left
-	for px in 0..<band_w {
-		start := offsets[px]
-		end := offsets[px + 1]
+	for lpx in 0..<vw {
+		start := offsets[lpx]
+		end := offsets[lpx + 1]
 		cnt := end - start
 		if cnt == 0 {
 			filled := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
 			if filled {
-				out_cov[px] += weight
+				out_cov[lpx] += weight
 			}
 			continue
 		}
 		if rule == .Non_Zero {
-			// Exact O(1) solid pixel bypass: winding inside [px, px+1) cannot reach 0
-			if (w > 0 && w - neg_cnt[px] > 0) || (w < 0 && w + pos_cnt[px] < 0) {
-				out_cov[px] += weight
-				w += net_dir[px]
+			if (w > 0 && w - neg_cnt[lpx] > 0) || (w < 0 && w + pos_cnt[lpx] < 0) {
+				out_cov[lpx] += weight
+				w += net_dir[lpx]
 				continue
 			}
 		}
+		fpx0 := f64(vx0 + lpx)
 		if cnt == 1 {
 			c := sorted_buf[start]
 			cov_px := 0.0
-			fpx0 := f64(px)
 			if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
 				cov_px += c.x - fpx0
 			}
@@ -405,7 +409,7 @@ eval_subscanline_1d_fast :: proc(
 			if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
 				cov_px += (fpx0 + 1.0) - c.x
 			}
-			out_cov[px] += cov_px * weight
+			out_cov[lpx] += cov_px * weight
 			continue
 		}
 
@@ -419,7 +423,7 @@ eval_subscanline_1d_fast :: proc(
 		}
 
 		cov_px := 0.0
-		prev_x := f64(px)
+		prev_x := fpx0
 		for c in bucket {
 			if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
 				cov_px += c.x - prev_x
@@ -428,9 +432,9 @@ eval_subscanline_1d_fast :: proc(
 			prev_x = c.x
 		}
 		if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
-			cov_px += (f64(px) + 1.0) - prev_x
+			cov_px += (fpx0 + 1.0) - prev_x
 		}
-		out_cov[px] += cov_px * weight
+		out_cov[lpx] += cov_px * weight
 	}
 }
 
@@ -439,7 +443,8 @@ rasterize_dense_row_fallback :: proc(
 	row_edges: []Band_Edge,
 	row_y0, row_y1: f64,
 	rule: Fill_Rule,
-	band_w: int,
+	vx0: int,
+	vw: int,
 	scratch: ^Scanline_Scratch,
 	out_cov: []f32,
 	dense_edges: ^[dynamic]Dense_Edge,
@@ -449,7 +454,7 @@ rasterize_dense_row_fallback :: proc(
 	offsets: []int,
 	ys: ^[dynamic]f64,
 ) {
-	acc := scratch.dense_acc[:band_w]
+	acc := scratch.dense_acc[:vw]
 	mem.zero_slice(acc)
 
 	clear(dense_edges)
@@ -467,7 +472,6 @@ rasterize_dense_row_fallback :: proc(
 	}
 
 	if len(row_edges) <= DENSE_EXACT_EDGE_THRESHOLD {
-		// Exact slab integration using edge y-breakpoints merged with uniform 1/16 sub-slabs
 		clear(ys)
 		append(ys, row_y0, row_y1)
 		for s in 1..<DENSE_SUBSCANLINES {
@@ -488,45 +492,47 @@ rasterize_dense_row_fallback :: proc(
 			cur_y := ys[i]
 			slab_h := cur_y - prev_y
 			if slab_h > 1e-13 {
-				eval_subscanline_1d_fast(dense_edges[:], 0.5 * (prev_y + cur_y), slab_h, rule, band_w, acc, crossings, sorted, radix_tmp, offsets)
+				eval_subscanline_1d_fast(dense_edges[:], 0.5 * (prev_y + cur_y), slab_h, rule, vx0, vw, acc, crossings, sorted, radix_tmp, offsets)
 				prev_y = cur_y
 			}
 		}
 	} else {
-		// Deterministic 16-subscanline exact 1D sweep for massive crossing counts
 		w := 1.0 / f64(DENSE_SUBSCANLINES)
 		for s in 0..<DENSE_SUBSCANLINES {
 			y_sub := row_y0 + (f64(s) + 0.5) * w
-			eval_subscanline_1d_fast(dense_edges[:], y_sub, w, rule, band_w, acc, crossings, sorted, radix_tmp, offsets)
+			eval_subscanline_1d_fast(dense_edges[:], y_sub, w, rule, vx0, vw, acc, crossings, sorted, radix_tmp, offsets)
 		}
 	}
 
-	for px in 0..<band_w {
-		out_cov[px] = f32(gfx.clamp01(acc[px]))
+	for lpx in 0..<vw {
+		out_cov[lpx] = f32(gfx.clamp01(acc[lpx]))
 	}
 }
 
-// rasterize_band_edges computes analytic pixel coverage [0, 1] for all rows [0..<band_h]
-// in the band, automatically switching any row with dense multi-edge pixel crossings to
-// deterministic exact super-sampling fallback.
-rasterize_band_edges :: proc(
+// rasterize_band_edges_window computes analytic pixel coverage [0, 1] for a tight window
+// [vx0..vx1) x [vy0..vy1) inside [0..band_w) x [0..band_h), writing vw * vh elements to out_cov.
+@(private)
+rasterize_band_edges_window :: proc(
 	edges: []Band_Edge,
 	rule: Fill_Rule,
 	band_w, band_h: int,
+	vx0, vy0, vx1, vy1: int,
 	scratch: ^Scanline_Scratch,
 	out_cov: []f32,
 	cov_scale := 1.0,
 ) {
-	if band_w <= 0 || band_h <= 0 || len(out_cov) < band_w * band_h {
+	vw := vx1 - vx0
+	vh := vy1 - vy0
+	if band_w <= 0 || band_h <= 0 || vw <= 0 || vh <= 0 || len(out_cov) < vw * vh {
 		return
 	}
 	if len(edges) == 0 || cov_scale <= 0.0 {
-		mem.zero_slice(out_cov[:band_w * band_h])
+		mem.zero_slice(out_cov[:vw * vh])
 		return
 	}
 
 	scale_f32 := f32(gfx.clamp01(cov_scale))
-	use_aet := len(edges) > 64 && band_h > 1
+	use_aet := len(edges) > 64 && vh > 1
 
 	row_edges := make([dynamic]Band_Edge, 0, min(len(edges), 256), context.temp_allocator)
 	defer delete(row_edges)
@@ -539,7 +545,7 @@ rasterize_band_edges :: proc(
 	defer delete(dense_sorted)
 	radix_tmp := make([dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
 	defer delete(radix_tmp)
-	dense_offsets := make([]int, 5 * band_w + 1, context.temp_allocator)
+	dense_offsets := make([]int, 5 * vw + 1, context.temp_allocator)
 	defer delete(dense_offsets, context.temp_allocator)
 	dense_ys := make([dynamic]f64, 0, 96, context.temp_allocator)
 	defer delete(dense_ys)
@@ -547,17 +553,18 @@ rasterize_band_edges :: proc(
 	bucket_head: []int
 	edge_next: []int
 	if use_aet {
-		bucket_head = make([]int, band_h, context.temp_allocator)
+		bucket_head = make([]int, vh, context.temp_allocator)
 		edge_next = make([]int, len(edges), context.temp_allocator)
 		for &bh in bucket_head {
 			bh = -1
 		}
-		bh_f := f64(band_h)
+		vy0_f := f64(vy0)
+		vy1_f := f64(vy1)
 		for e, ei in edges {
-			if e.y1 <= 0.0 || e.y0 >= bh_f {
+			if e.y1 <= vy0_f || e.y0 >= vy1_f {
 				continue
 			}
-			r0 := clamp(int(math.floor(e.y0)), 0, band_h - 1)
+			r0 := clamp(int(math.floor(e.y0)), vy0, vy1 - 1) - vy0
 			edge_next[ei] = bucket_head[r0]
 			bucket_head[r0] = ei
 		}
@@ -567,10 +574,11 @@ rasterize_band_edges :: proc(
 		delete(edge_next, context.temp_allocator)
 	}
 
-	for row in 0..<band_h {
+	for row in vy0..<vy1 {
 		row_y0 := f64(row)
 		row_y1 := row_y0 + 1.0
-		row_out := out_cov[row * band_w : (row + 1) * band_w]
+		lrow := row - vy0
+		row_out := out_cov[lrow * vw : (lrow + 1) * vw]
 
 		if use_aet {
 			idx := 0
@@ -581,7 +589,7 @@ rasterize_band_edges :: proc(
 					idx += 1
 				}
 			}
-			cur := bucket_head[row]
+			cur := bucket_head[lrow]
 			for cur != -1 {
 				append(&row_edges, edges[cur])
 				cur = edge_next[cur]
@@ -600,9 +608,9 @@ rasterize_band_edges :: proc(
 			continue
 		}
 
-		mem.zero_slice(scratch.area[:band_w])
-		mem.zero_slice(scratch.cover[:band_w + 1])
-		mem.zero_slice(scratch.crossings[:band_w])
+		mem.zero_slice(scratch.area[:vw])
+		mem.zero_slice(scratch.cover[:vw + 1])
+		mem.zero_slice(scratch.crossings[:vw])
 		start_winding := 0.0
 
 		for e in row_edges {
@@ -614,36 +622,50 @@ rasterize_band_edges :: proc(
 			inv_dy := 1.0 / (e.y1 - e.y0)
 			sx0 := e.x0 if sy0 == e.y0 else (e.x0 + (sy0 - e.y0) * (e.x1 - e.x0) * inv_dy)
 			sx1 := e.x1 if sy1 == e.y1 else (e.x0 + (sy1 - e.y0) * (e.x1 - e.x0) * inv_dy)
-			accumulate_row_segment(scratch, &start_winding, sx0, sy0, sx1, sy1, e.dir, band_w)
+			accumulate_row_segment(scratch, &start_winding, sx0, sy0, sx1, sy1, e.dir, vx0, vw)
 		}
 
 		has_dense := false
-		for px in 0..<band_w {
-			if scratch.crossings[px] >= 2 {
+		for lpx in 0..<vw {
+			if scratch.crossings[lpx] >= 2 {
 				has_dense = true
 				break
 			}
 		}
 
 		if has_dense {
-			rasterize_dense_row_fallback(row_edges[:], row_y0, row_y1, rule, band_w, scratch, row_out, &dense_edges, &dense_crossings, &dense_sorted, &radix_tmp, dense_offsets, &dense_ys)
+			rasterize_dense_row_fallback(row_edges[:], row_y0, row_y1, rule, vx0, vw, scratch, row_out, &dense_edges, &dense_crossings, &dense_sorted, &radix_tmp, dense_offsets, &dense_ys)
 		} else {
 			w := start_winding
-			for px in 0..<band_w {
-				cov_val := w + scratch.area[px]
-				w += scratch.cover[px]
+			for lpx in 0..<vw {
+				cov_val := w + scratch.area[lpx]
+				w += scratch.cover[lpx]
 				if rule == .Non_Zero {
-					row_out[px] = f32(gfx.clamp01(abs(cov_val)))
+					row_out[lpx] = f32(gfx.clamp01(abs(cov_val)))
 				} else {
-					row_out[px] = f32(even_odd_triangle_cov(cov_val))
+					row_out[lpx] = f32(even_odd_triangle_cov(cov_val))
 				}
 			}
 		}
 
 		if scale_f32 < 1.0 {
-			for px in 0..<band_w {
-				row_out[px] *= scale_f32
+			for lpx in 0..<vw {
+				row_out[lpx] *= scale_f32
 			}
 		}
 	}
+}
+
+// rasterize_band_edges computes analytic pixel coverage [0, 1] for all rows [0..<band_h]
+// in the band, automatically switching any row with dense multi-edge pixel crossings to
+// deterministic exact super-sampling fallback.
+rasterize_band_edges :: proc(
+	edges: []Band_Edge,
+	rule: Fill_Rule,
+	band_w, band_h: int,
+	scratch: ^Scanline_Scratch,
+	out_cov: []f32,
+	cov_scale := 1.0,
+) {
+	rasterize_band_edges_window(edges, rule, band_w, band_h, 0, 0, band_w, band_h, scratch, out_cov, cov_scale)
 }

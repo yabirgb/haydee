@@ -741,14 +741,23 @@ composite_shading_pixel :: #force_inline proc "contextless" (
 	idx: int,
 	col: gfx.RGBA_F64,
 	cov: f64,
+	smask_val: f64,
 	blend_mode: gfx.Blend_Mode,
+	alpha_is_shape := false,
 ) {
-	eff_alpha := gfx.clamp01(cov * col.a)
-	if eff_alpha <= 0.0 {
+	elem_cov := gfx.clamp01(cov)
+	if elem_cov <= 0.0 {
 		return
 	}
-	cs := [3]f64{gfx.clamp01(col.r), gfx.clamp01(col.g), gfx.clamp01(col.b)}
+	sm := gfx.clamp01(smask_val)
+	elem_alpha := gfx.clamp01(col.a)
+	has_track_shape := surf.track_shape && len(surf.group_shape) > idx
 	if !surf.knockout {
+		eff_alpha := gfx.clamp01(elem_cov * elem_alpha * sm)
+		if eff_alpha <= 0.0 {
+			return
+		}
+		cs := [3]f64{gfx.clamp01(col.r), gfx.clamp01(col.g), gfx.clamp01(col.b)}
 		pb := gfx.RGBA_F64{
 			r = f64(surf.pixels[idx].r),
 			g = f64(surf.pixels[idx].g),
@@ -759,24 +768,73 @@ composite_shading_pixel :: #force_inline proc "contextless" (
 		surf.pixels[idx] = gfx.RGBA_F32{f32(res.r), f32(res.g), f32(res.b), f32(res.a)}
 		ag := f64(surf.group_alpha[idx])
 		surf.group_alpha[idx] = f32(ag + eff_alpha - ag * eff_alpha)
+		if has_track_shape {
+			sg := f64(surf.group_shape[idx])
+			sh := gfx.clamp01(eff_alpha if alpha_is_shape else elem_cov)
+			surf.group_shape[idx] = f32(sg + sh - sg * sh)
+		}
 	} else {
+		shape := gfx.clamp01(elem_cov * elem_alpha * sm) if alpha_is_shape else elem_cov
+		if shape <= 0.0 {
+			return
+		}
+		opacity := 1.0 if alpha_is_shape else gfx.clamp01(elem_alpha * sm)
+		cs := [3]f64{gfx.clamp01(col.r), gfx.clamp01(col.g), gfx.clamp01(col.b)}
 		p0 := gfx.RGBA_F64{
 			r = f64(surf.initial_backdrop[idx].r),
 			g = f64(surf.initial_backdrop[idx].g),
 			b = f64(surf.initial_backdrop[idx].b),
 			a = f64(surf.initial_backdrop[idx].a),
 		}
-		p_over_0 := gfx.composite_premul_pixel(blend_mode, p0, cs, gfx.clamp01(col.a))
-		one_minus_shape := 1.0 - cov
+		p_over_0 := gfx.composite_premul_pixel(blend_mode, p0, cs, opacity)
+		one_minus_shape := 1.0 - shape
 		prev := surf.pixels[idx]
 		surf.pixels[idx] = gfx.RGBA_F32{
-			r = f32(one_minus_shape * f64(prev.r) + cov * p_over_0.r),
-			g = f32(one_minus_shape * f64(prev.g) + cov * p_over_0.g),
-			b = f32(one_minus_shape * f64(prev.b) + cov * p_over_0.b),
-			a = f32(one_minus_shape * f64(prev.a) + cov * p_over_0.a),
+			r = f32(one_minus_shape * f64(prev.r) + shape * p_over_0.r),
+			g = f32(one_minus_shape * f64(prev.g) + shape * p_over_0.g),
+			b = f32(one_minus_shape * f64(prev.b) + shape * p_over_0.b),
+			a = f32(one_minus_shape * f64(prev.a) + shape * p_over_0.a),
 		}
-		surf.group_alpha[idx] = f32(one_minus_shape * f64(surf.group_alpha[idx]) + cov * gfx.clamp01(col.a))
+		surf.group_alpha[idx] = f32(one_minus_shape * f64(surf.group_alpha[idx]) + shape * opacity)
+		if has_track_shape {
+			surf.group_shape[idx] = f32(one_minus_shape * f64(surf.group_shape[idx]) + shape)
+		}
 	}
+}
+
+@(private)
+emit_shading_pixel :: #force_inline proc "contextless" (
+	surf: ^Band_Surface,
+	conflate: ^Subpixel_Conflation_Buf,
+	s_idx, px, row: int,
+	col: gfx.RGBA_F64,
+	cov: f64,
+	smask_val: f64,
+	blend_mode: gfx.Blend_Mode,
+	alpha_is_shape: bool,
+) {
+	if conflate != nil {
+		eff_alpha := gfx.clamp01(cov * col.a * smask_val)
+		if eff_alpha <= 0.0 {
+			return
+		}
+		c_idx := row * conflate.band_w + px
+		cur := &conflate.pixels[c_idx]
+		cur.r += f32(gfx.clamp01(col.r) * eff_alpha)
+		cur.g += f32(gfx.clamp01(col.g) * eff_alpha)
+		cur.b += f32(gfx.clamp01(col.b) * eff_alpha)
+		cur.a += f32(eff_alpha)
+		add_w := Surf_Window{px, row, px + 1, row + 1}
+		conflate.active_win = add_w if !conflate.has_data else Surf_Window{
+			x0 = min(conflate.active_win.x0, add_w.x0),
+			y0 = min(conflate.active_win.y0, add_w.y0),
+			x1 = max(conflate.active_win.x1, add_w.x1),
+			y1 = max(conflate.active_win.y1, add_w.y1),
+		}
+		conflate.has_data = true
+		return
+	}
+	composite_shading_pixel(surf, s_idx, col, cov, smask_val, blend_mode, alpha_is_shape)
 }
 
 // rasterize_shading_band renders Shading Types 1-7 onto `surf` across band rows
@@ -793,10 +851,52 @@ rasterize_shading_band :: proc(
 	blend_mode: gfx.Blend_Mode,
 	scratch_alloc := context.temp_allocator,
 ) {
-	if surf == nil || desc == nil || band_w <= 0 || band_h <= 0 || alpha <= 0.0 {
+	rasterize_shading_band_win(
+		surf,
+		Surf_Window{0, 0, band_w, band_h},
+		desc,
+		ctm,
+		band_y0_i,
+		band_w,
+		band_h,
+		clip,
+		smask_cov,
+		nil,
+		shape_cov,
+		alpha,
+		blend_mode,
+		scratch_alloc,
+	)
+}
+
+@(private)
+rasterize_shading_band_win :: proc(
+	surf: ^Band_Surface,
+	surf_win: Surf_Window,
+	desc: ^Shading_Desc,
+	ctm: gfx.Matrix_2D,
+	band_y0_i, band_w, band_h: int,
+	clip: ^Band_Clip_State,
+	smask_cov: []f32,
+	smask_ref: ^SMask_Ref,
+	shape_cov: []f32,
+	alpha: f64,
+	blend_mode: gfx.Blend_Mode,
+	scratch_alloc := context.temp_allocator,
+	shape_win := Surf_Window{},
+	conflate: ^Subpixel_Conflation_Buf = nil,
+	alpha_is_shape := false,
+) {
+	if surf == nil || desc == nil || band_w <= 0 || band_h <= 0 || surf_window_empty(surf_win) {
+		return
+	}
+	if alpha <= 0.0 && (!surf.knockout || alpha_is_shape) {
 		return
 	}
 	if clip != nil && clip.kind == .Empty {
+		return
+	}
+	if smask_ref != nil && smask_ref.const_only && smask_ref.outside_val <= 0.0 && (!surf.knockout || alpha_is_shape) {
 		return
 	}
 
@@ -826,9 +926,37 @@ rasterize_shading_band :: proc(
 		inv_ctm_only = inv_c
 	}
 
+	r_win := surf_window_intersect(surf_win, Surf_Window{0, 0, band_w, band_h})
+	if clip != nil && clip.kind == .Masked {
+		cx0, cy0, cx1, cy1, ok_c := band_clip_active_bbox(clip)
+		if !ok_c {
+			return
+		}
+		r_win = surf_window_intersect(r_win, Surf_Window{
+			int(math.floor(cx0)),
+			int(math.floor(cy0)),
+			int(math.ceil(cx1)),
+			int(math.ceil(cy1)),
+		})
+	}
+	sh_w := shape_win.x1 - shape_win.x0
+	sh_h := shape_win.y1 - shape_win.y0
+	use_shape_win := sh_w > 0 && sh_h > 0 && len(shape_cov) >= sh_w * sh_h
+	if use_shape_win {
+		r_win = surf_window_intersect(r_win, shape_win)
+	}
+	if surf_window_empty(r_win) {
+		return
+	}
+
 	n_pixels := band_w * band_h
-	has_smask := len(smask_cov) >= n_pixels
-	has_shape := len(shape_cov) >= n_pixels
+	surf_w := surf_win.x1 - surf_win.x0
+	surf_h := surf_win.y1 - surf_win.y0
+	if len(surf.pixels) < surf_w * surf_h {
+		return
+	}
+	has_legacy_smask := smask_ref == nil && len(smask_cov) >= n_pixels
+	has_full_shape := !use_shape_win && len(shape_cov) >= n_pixels
 
 	bg_rgba := gfx.RGBA_F64{0, 0, 0, 0}
 	if desc.has_background {
@@ -847,6 +975,8 @@ rasterize_shading_band :: proc(
 		}
 	}
 
+	rw := r_win.x1 - r_win.x0
+	rh := r_win.y1 - r_win.y0
 	if is_mesh {
 		tris := make([dynamic]Mesh_Triangle, 0, 64, context.temp_allocator)
 		defer delete(tris)
@@ -856,8 +986,8 @@ rasterize_shading_band :: proc(
 			return
 		}
 
-		var_mesh_rgb = make([]gfx.RGBA_F64, n_pixels, context.temp_allocator)
-		var_mesh_hit = make([]bool, n_pixels, context.temp_allocator)
+		var_mesh_rgb = make([]gfx.RGBA_F64, rw * rh, context.temp_allocator)
+		var_mesh_hit = make([]bool, rw * rh, context.temp_allocator)
 		n_stream_comps := 1 if (desc.fn != nil || desc.batch_fn != nil) else gfx.color_space_num_components(desc.color_space)
 		band_y0 := f64(band_y0_i)
 
@@ -873,7 +1003,6 @@ rasterize_shading_band :: proc(
 			if abs(area) <= 1e-12 {
 				continue
 			}
-			// Ensure positive CCW orientation in band space for uniform top-left rule
 			c0, c1, c2 := tri.c[0], tri.c[1], tri.c[2]
 			if area < 0.0 {
 				dp1, dp2 = dp2, dp1
@@ -882,10 +1011,10 @@ rasterize_shading_band :: proc(
 			}
 			inv_area := 1.0 / area
 
-			min_x := max(int(math.floor(min(dp0.x, min(dp1.x, dp2.x)))), 0)
-			max_x := min(int(math.ceil(max(dp0.x, max(dp1.x, dp2.x)))), band_w)
-			min_y := max(int(math.floor(min(dp0.y, min(dp1.y, dp2.y)))), 0)
-			max_y := min(int(math.ceil(max(dp0.y, max(dp1.y, dp2.y)))), band_h)
+			min_x := max(int(math.floor(min(dp0.x, min(dp1.x, dp2.x)))), r_win.x0)
+			max_x := min(int(math.ceil(max(dp0.x, max(dp1.x, dp2.x)))), r_win.x1)
+			min_y := max(int(math.floor(min(dp0.y, min(dp1.y, dp2.y)))), r_win.y0)
+			max_y := min(int(math.ceil(max(dp0.y, max(dp1.y, dp2.y)))), r_win.y1)
 			if min_x >= max_x || min_y >= max_y {
 				continue
 			}
@@ -916,9 +1045,9 @@ rasterize_shading_band :: proc(
 					for k in 0..<n_stream_comps {
 						interp[k] = l0 * c0[k] + l1 * c1[k] + l2 * c2[k]
 					}
-					idx := row * band_w + px
-					var_mesh_rgb[idx] = eval_shading_components(desc, interp[:], n_stream_comps, alpha, &batch_scratch, scratch_alloc)
-					var_mesh_hit[idx] = true
+					m_idx := (row - r_win.y0) * rw + (px - r_win.x0)
+					var_mesh_rgb[m_idx] = eval_shading_components(desc, interp[:], n_stream_comps, alpha, &batch_scratch, scratch_alloc)
+					var_mesh_hit[m_idx] = true
 				}
 			}
 		}
@@ -930,31 +1059,51 @@ rasterize_shading_band :: proc(
 
 	row_px:  []int
 	row_cov: []f64
+	row_sm:  []f64
 	row_in:  []f64
 	row_out: []f64
 	if use_batch {
-		row_px  = make([]int, band_w, scratch_alloc)
-		row_cov = make([]f64, band_w, scratch_alloc)
-		row_in  = make([]f64, band_w * n_in, scratch_alloc)
-		row_out = make([]f64, band_w * n_cs, scratch_alloc)
+		row_px  = make([]int, rw, scratch_alloc)
+		row_cov = make([]f64, rw, scratch_alloc)
+		row_sm  = make([]f64, rw, scratch_alloc)
+		row_in  = make([]f64, rw * n_in, scratch_alloc)
+		row_out = make([]f64, rw * n_cs, scratch_alloc)
 	}
 	defer if use_batch {
 		delete(row_px, scratch_alloc)
 		delete(row_cov, scratch_alloc)
+		delete(row_sm, scratch_alloc)
 		delete(row_in, scratch_alloc)
 		delete(row_out, scratch_alloc)
 	}
 
 	nbbox := gfx.rect_normalize(desc.bbox) if desc.has_bbox else gfx.Rect_F64{}
+	if desc.has_bbox {
+		b_dev := gfx.matrix_transform_rect(ctm, nbbox)
+		if !gfx.rect_is_empty(b_dev) {
+			r_win = surf_window_intersect(r_win, Surf_Window{
+				int(math.floor(b_dev.x0)),
+				int(math.floor(b_dev.y0)) - band_y0_i,
+				int(math.ceil(b_dev.x1)),
+				int(math.ceil(b_dev.y1)) - band_y0_i,
+			})
+			if surf_window_empty(r_win) {
+				return
+			}
+		}
+	}
 
-	// Evaluate per-pixel across band rows and composite onto surf
-	for row in 0..<band_h {
+	// Evaluate per-pixel across active window rows and composite onto surf
+	for row in r_win.y0..<r_win.y1 {
 		py_page := f64(band_y0_i + row) + 0.5
 		batch_cnt := 0
+		s_row_base := (row - surf_win.y0) * surf_w - surf_win.x0
+		sh_row_base := (row - shape_win.y0) * sh_w - shape_win.x0 if use_shape_win else row * band_w
 
-		for px in 0..<band_w {
-			idx := row * band_w + px
-			cov := f64(shape_cov[idx]) if has_shape else 1.0
+		for px in r_win.x0..<r_win.x1 {
+			band_idx := row * band_w + px
+			s_idx := s_row_base + px
+			cov := f64(shape_cov[sh_row_base + px]) if (use_shape_win || has_full_shape) else 1.0
 			if cov <= 0.0 {
 				continue
 			}
@@ -964,11 +1113,14 @@ rasterize_shading_band :: proc(
 					continue
 				}
 			}
-			if has_smask {
-				cov *= f64(smask_cov[idx])
-				if cov <= 0.0 {
-					continue
-				}
+			sm_val := 1.0
+			if smask_ref != nil {
+				sm_val = f64(smask_ref_sample(smask_ref, px, row))
+			} else if has_legacy_smask {
+				sm_val = f64(smask_cov[band_idx])
+			}
+			if sm_val <= 0.0 && (!surf.knockout || alpha_is_shape) {
+				continue
 			}
 
 			dev_pt := gfx.Vec2{f64(px) + 0.5, py_page}
@@ -983,10 +1135,11 @@ rasterize_shading_band :: proc(
 			}
 
 			if is_mesh {
-				if var_mesh_hit[idx] {
-					composite_shading_pixel(surf, idx, var_mesh_rgb[idx], cov, blend_mode)
+				m_idx := (row - r_win.y0) * rw + (px - r_win.x0)
+				if var_mesh_hit[m_idx] {
+					emit_shading_pixel(surf, conflate, s_idx, px, row, var_mesh_rgb[m_idx], cov, sm_val, blend_mode, alpha_is_shape)
 				} else if desc.has_background {
-					composite_shading_pixel(surf, idx, bg_rgba, cov, blend_mode)
+					emit_shading_pixel(surf, conflate, s_idx, px, row, bg_rgba, cov, sm_val, blend_mode, alpha_is_shape)
 				}
 				continue
 			}
@@ -996,12 +1149,13 @@ rasterize_shading_band :: proc(
 				_, ok_dom := eval_shading_domain_sample(desc, inv_dev_to_sh, dev_pt, in_slot)
 				if !ok_dom {
 					if desc.has_background {
-						composite_shading_pixel(surf, idx, bg_rgba, cov, blend_mode)
+						emit_shading_pixel(surf, conflate, s_idx, px, row, bg_rgba, cov, sm_val, blend_mode, alpha_is_shape)
 					}
 					continue
 				}
 				row_px[batch_cnt] = px
 				row_cov[batch_cnt] = cov
+				row_sm[batch_cnt] = sm_val
 				batch_cnt += 1
 				continue
 			}
@@ -1010,7 +1164,7 @@ rasterize_shading_band :: proc(
 			s_ramp, ok_dom := eval_shading_domain_sample(desc, inv_dev_to_sh, dev_pt, in_buf[:n_in])
 			if !ok_dom {
 				if desc.has_background {
-					composite_shading_pixel(surf, idx, bg_rgba, cov, blend_mode)
+					emit_shading_pixel(surf, conflate, s_idx, px, row, bg_rgba, cov, sm_val, blend_mode, alpha_is_shape)
 				}
 				continue
 			}
@@ -1029,38 +1183,40 @@ rasterize_shading_band :: proc(
 			}
 
 			if covered {
-				composite_shading_pixel(surf, idx, col, cov, blend_mode)
+				emit_shading_pixel(surf, conflate, s_idx, px, row, col, cov, sm_val, blend_mode, alpha_is_shape)
 			} else if desc.has_background {
-				composite_shading_pixel(surf, idx, bg_rgba, cov, blend_mode)
+				emit_shading_pixel(surf, conflate, s_idx, px, row, bg_rgba, cov, sm_val, blend_mode, alpha_is_shape)
 			}
 		}
 
 		if use_batch && batch_cnt > 0 {
 			ok_batch := desc.batch_fn(row_in[:batch_cnt * n_in], row_out[:batch_cnt * n_cs], batch_cnt, desc.fn_ctx, &batch_scratch, scratch_alloc)
-			row_base := row * band_w
 			if ok_batch {
 				for bi in 0..<batch_cnt {
-					idx := row_base + row_px[bi]
+					px := row_px[bi]
+					s_idx := s_row_base + px
 					out_slice := row_out[bi * n_cs : (bi + 1) * n_cs]
 					col := gfx.color_to_srgb_rgba(desc.color_space, gfx.color_value_slice(out_slice), alpha)
-					composite_shading_pixel(surf, idx, col, row_cov[bi], blend_mode)
+					emit_shading_pixel(surf, conflate, s_idx, px, row, col, row_cov[bi], row_sm[bi], blend_mode, alpha_is_shape)
 				}
 			} else if desc.fn != nil {
 				out_buf: [gfx.MAX_COLOR_COMPONENTS]f64
 				for bi in 0..<batch_cnt {
-					idx := row_base + row_px[bi]
+					px := row_px[bi]
+					s_idx := s_row_base + px
 					in_slice := row_in[bi * n_in : (bi + 1) * n_in]
 					if desc.fn(in_slice, out_buf[:n_cs], desc.fn_ctx) {
 						col := gfx.color_to_srgb_rgba(desc.color_space, gfx.color_value_slice(out_buf[:n_cs]), alpha)
-						composite_shading_pixel(surf, idx, col, row_cov[bi], blend_mode)
+						emit_shading_pixel(surf, conflate, s_idx, px, row, col, row_cov[bi], row_sm[bi], blend_mode, alpha_is_shape)
 					} else if desc.has_background {
-						composite_shading_pixel(surf, idx, bg_rgba, row_cov[bi], blend_mode)
+						emit_shading_pixel(surf, conflate, s_idx, px, row, bg_rgba, row_cov[bi], row_sm[bi], blend_mode, alpha_is_shape)
 					}
 				}
 			} else if desc.has_background {
 				for bi in 0..<batch_cnt {
-					idx := row_base + row_px[bi]
-					composite_shading_pixel(surf, idx, bg_rgba, row_cov[bi], blend_mode)
+					px := row_px[bi]
+					s_idx := s_row_base + px
+					emit_shading_pixel(surf, conflate, s_idx, px, row, bg_rgba, row_cov[bi], row_sm[bi], blend_mode, alpha_is_shape)
 				}
 			}
 		}
