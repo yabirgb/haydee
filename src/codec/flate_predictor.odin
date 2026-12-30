@@ -8,6 +8,7 @@ import "core:compress"
 import "core:compress/deflate"
 import "core:io"
 import "core:mem"
+import "core:os"
 import "core:simd"
 
 // ============================================================================
@@ -222,6 +223,13 @@ decode_flate :: proc(
 	}
 	pred_p := _normalized_predictor(params.predictor)
 	_validate_predictor_params(pred_p) or_return
+
+	if len(src) >= DEFAULT_PARALLEL_FLATE_MIN_BYTES && os.get_processor_core_count() > 1 {
+		pp := DEFAULT_PARALLEL_FLATE_PARAMS
+		pp.format = params.format
+		pp.predictor = pred_p
+		return decode_flate_parallel(src, max_output_bytes, pp, allocator)
+	}
 
 	br: bytes.Reader
 	reader := bytes.reader_init(&br, src)
