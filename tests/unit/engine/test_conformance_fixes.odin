@@ -1555,3 +1555,101 @@ test_polish_hostile_smask_ramas_forms_dag :: proc(t: ^testing.T) {
 	testing.expectf(t, time.since(t3) < 12 * time.Second, "15-level 10^14 forms_curva DAG completed fast: %v", time.since(t3))
 }
 
+@(test)
+test_polish_babel_substep_pattern_e_recambio_and_premul_form_bilerp :: proc(t: ^testing.T) {
+	// 1. Sub-1e-12 XStep/YStep pattern compiles cleanly (`babel` 1e-42 nested pattern support)
+	b1: Test_Pdf_Builder
+	builder_init(&b1)
+	defer builder_destroy(&b1)
+
+	pat_tiny := builder_add_stream(
+		&b1,
+		"/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1e-20 1e-20] /XStep 1e-20 /YStep 1e-20",
+		transmute([]u8)string("0 0 1 rg 0 0 1e-20 1e-20 re f"),
+	)
+	cs1 := "1 1 1 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f"
+	cs1_id := builder_add_stream(&b1, "", transmute([]u8)cs1)
+	data1 := build_single_page_pdf(&b1, "[0 0 100 100]", fmt.tprintf("/Pattern << /P %d 0 R >>", pat_tiny), fmt.tprintf("%d 0 R", cs1_id))
+	defer delete(data1)
+
+	doc1, derr1 := pdf.open_bytes(data1)
+	testing.expect_value(t, derr1, pdf.Error.None)
+	defer pdf.close(&doc1)
+
+	fb1: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 32
+	opts.height_px = 32
+	_, rerr1 := engine.render_page_index(&doc1, 0, &fb1, opts)
+	testing.expect_value(t, rerr1, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb1)
+
+	// 2. `e_recambio` (corrientes p353/p377): /M0 gs, W n clip, 50x `q /M1 gs Q`, then `re f` must honor /M0!
+	b2: Test_Pdf_Builder
+	builder_init(&b2)
+	defer builder_destroy(&b2)
+
+	sm0 := builder_add_stream(&b2, "/Subtype /Form /BBox [0 0 100 100]", transmute([]u8)string("1 g 0 0 50 100 re f"))
+	sm1 := builder_add_stream(&b2, "/Subtype /Form /BBox [0 0 100 100]", transmute([]u8)string("1 g 50 0 50 100 re f"))
+	gs0 := builder_add_obj(&b2, fmt.tprintf("<< /Type /ExtGState /SMask << /S /Luminosity /G %d 0 R >> >>", sm0))
+	gs1 := builder_add_obj(&b2, fmt.tprintf("<< /Type /ExtGState /SMask << /S /Luminosity /G %d 0 R >> >>", sm1))
+
+	sb2: strings.Builder
+	strings.builder_init(&sb2)
+	defer strings.builder_destroy(&sb2)
+	strings.write_string(&sb2, "1 0 0 rg 0 0 100 100 re f q /M0 gs 5 5 90 90 re W n ")
+	for _ in 0..<50 {
+		strings.write_string(&sb2, "q /M1 gs Q ")
+	}
+	strings.write_string(&sb2, "0 0 1 rg 0 0 100 100 re f Q")
+	cs2_id := builder_add_stream(&b2, "", transmute([]u8)strings.to_string(sb2))
+	data2 := build_single_page_pdf(&b2, "[0 0 100 100]", fmt.tprintf("/ExtGState << /M0 %d 0 R /M1 %d 0 R >>", gs0, gs1), fmt.tprintf("%d 0 R", cs2_id))
+	defer delete(data2)
+
+	doc2, derr2 := pdf.open_bytes(data2)
+	testing.expect_value(t, derr2, pdf.Error.None)
+	defer pdf.close(&doc2)
+
+	fb2: raster.Framebuffer
+	opts2 := engine.DEFAULT_RENDER_OPTIONS
+	opts2.width_px = 64
+	opts2.height_px = 64
+	_, rerr2 := engine.render_page_index(&doc2, 0, &fb2, opts2)
+	testing.expect_value(t, rerr2, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb2)
+
+	// Left half inside SM0 [0..50] -> blue; right half outside SM0 [50..100] -> red!
+	l2 := px_rgba(&fb2, 16, 32)
+	r2 := px_rgba(&fb2, 48, 32)
+	testing.expectf(t, l2[2] >= 250 && l2[0] <= 5, "e_recambio left half masked by /M0 shows blue, got %v", l2)
+	testing.expectf(t, r2[0] >= 250 && r2[2] <= 5, "e_recambio right half masked out by /M0 stays red, got %v", r2)
+
+	// 3. Premultiplied-alpha bilinear interpolation on cached Form quadtree (`p372` / `p396`):
+	//    2-level repeated isolated Form drawing bright green [0, 255, 0] on left half + transparent right half
+	//    over white background must NOT darken green edge toward black!
+	b3: Test_Pdf_Builder
+	builder_init(&b3)
+	defer builder_destroy(&b3)
+
+	leaf_f := builder_add_stream(&b3, "/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >>", transmute([]u8)string("0 1 0 rg 0 0 50 100 re f"))
+	mid_f := builder_add_stream(&b3, fmt.tprintf("/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /XObject << /L %d 0 R >> >>", leaf_f), transmute([]u8)string("/L Do"))
+	cs3 := "1 1 1 rg 0 0 100 100 re f q 0.4 0 0 0.4 10 10 cm /M Do Q q 0.4 0 0 0.4 50 10 cm /M Do Q"
+	cs3_id := builder_add_stream(&b3, "", transmute([]u8)cs3)
+	data3 := build_single_page_pdf(&b3, "[0 0 100 100]", fmt.tprintf("/XObject << /M %d 0 R >>", mid_f), fmt.tprintf("%d 0 R", cs3_id))
+	defer delete(data3)
+
+	doc3, derr3 := pdf.open_bytes(data3)
+	testing.expect_value(t, derr3, pdf.Error.None)
+	defer pdf.close(&doc3)
+
+	fb3: raster.Framebuffer
+	_, rerr3 := engine.render_page_index(&doc3, 0, &fb3, opts2)
+	testing.expect_value(t, rerr3, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb3)
+
+	// Sample green boundary of second cached instance (x=50..70, scale 0.4 -> x~35, y~45): R and B must be equal (white blend) with NO black darkening (G + R >= 250)!
+	mid_px := px_rgba(&fb3, 38, 45)
+	testing.expectf(t, int(mid_px[1]) >= 245 && abs(int(mid_px[0]) - int(mid_px[2])) <= 5,
+		"Premultiplied bilinear Form cache blends cleanly over white without black fringe, got %v", mid_px)
+}
+

@@ -27,13 +27,13 @@ MAX_EXECUTED_FORM_CALLS    :: 512
 MAX_GROUPS_PER_PAGE        :: 512
 MAX_GROUP_PRIMS            :: 2_048
 MAX_NESTED_SMASK_CALLS     :: 64
-MAX_RENDER_CMDS            :: 2_000_000
+MAX_RENDER_CMDS            :: 8_000_000
 MAX_CACHED_FORM_TOKENS     :: 131_072
 MAX_TOTAL_CACHED_FORM_TOKS :: 2_000_000
 DECIMATE_PATH_THRESHOLD    :: 250_000
 MAX_PATH_VERBS             :: 4_000_000
 MAX_CLIP_VERBS             :: 250_000
-MAX_ENGINE_ARENA_BYTES     :: 256 * 1024 * 1024
+MAX_ENGINE_ARENA_BYTES     :: 1024 * 1024 * 1024
 SUBPIXEL_FORM_THRESHOLD    :: 0.5
 SMALL_FORM_CACHE_MAX_DIM   :: 64.0
 SUBPIXEL_FORM_SAMPLE_RES   :: 32
@@ -3092,7 +3092,7 @@ compile_tiling_pattern :: proc(
 	x_step, ok_xs := pdf.dict_get_number(stm.dict, "XStep")
 	y_step, ok_ys := pdf.dict_get_number(stm.dict, "YStep")
 	bbox, ok_bb := read_rect_f64(eng, stm.dict, "BBox")
-	if !ok_xs || !ok_ys || !ok_bb || abs(x_step) <= 1e-12 || abs(y_step) <= 1e-12 {
+	if !ok_xs || !ok_ys || !ok_bb || abs(x_step) <= 1e-300 || abs(y_step) <= 1e-300 {
 		return nil, false
 	}
 
@@ -3246,6 +3246,23 @@ image_sampler_fn :: proc(in_vals: []f64, out_vals: []f64, raw_ctx: rawptr) -> bo
 		bot := c + tx * (d - c)
 		return top + ty * (bot - top)
 	}
+	if ctx.has_alpha {
+		a_i := bilerp(p00.a, p10.a, p01.a, p11.a, tx, ty)
+		if a_i <= 1e-6 {
+			out_vals[0] = 0
+			out_vals[1] = 0
+			out_vals[2] = 0
+			return true
+		}
+		pr := bilerp(p00.r * p00.a, p10.r * p10.a, p01.r * p01.a, p11.r * p11.a, tx, ty)
+		pg := bilerp(p00.g * p00.a, p10.g * p10.a, p01.g * p01.a, p11.g * p11.a, tx, ty)
+		pb := bilerp(p00.b * p00.a, p10.b * p10.a, p01.b * p01.a, p11.b * p11.a, tx, ty)
+		inv_a := 1.0 / a_i
+		out_vals[0] = gfx.clamp01(pr * inv_a)
+		out_vals[1] = gfx.clamp01(pg * inv_a)
+		out_vals[2] = gfx.clamp01(pb * inv_a)
+		return true
+	}
 	out_vals[0] = bilerp(p00.r, p10.r, p01.r, p11.r, tx, ty)
 	out_vals[1] = bilerp(p00.g, p10.g, p01.g, p11.g, tx, ty)
 	out_vals[2] = bilerp(p00.b, p10.b, p01.b, p11.b, tx, ty)
@@ -3260,9 +3277,30 @@ image_alpha_sampler_fn :: proc(in_vals: []f64, out_vals: []f64, raw_ctx: rawptr)
 	}
 	u := gfx.clamp01(in_vals[0])
 	v := gfx.clamp01(in_vals[1])
-	ix := clamp(int(math.floor(u * f64(ctx.width))), 0, ctx.width - 1)
-	iy := clamp(int(math.floor((1.0 - v) * f64(ctx.height))), 0, ctx.height - 1)
-	a := ctx.rgba_pixels[iy * ctx.width + ix].a
+	if !ctx.interpolate || ctx.width == 1 || ctx.height == 1 {
+		ix := clamp(int(math.floor(u * f64(ctx.width))), 0, ctx.width - 1)
+		iy := clamp(int(math.floor((1.0 - v) * f64(ctx.height))), 0, ctx.height - 1)
+		a := ctx.rgba_pixels[iy * ctx.width + ix].a
+		out_vals[0] = a
+		out_vals[1] = a
+		out_vals[2] = a
+		return true
+	}
+	fx := u * f64(ctx.width) - 0.5
+	fy := (1.0 - v) * f64(ctx.height) - 0.5
+	x0 := clamp(int(math.floor(fx)), 0, ctx.width - 1)
+	y0 := clamp(int(math.floor(fy)), 0, ctx.height - 1)
+	x1 := min(x0 + 1, ctx.width - 1)
+	y1 := min(y0 + 1, ctx.height - 1)
+	tx := clamp(fx - f64(x0), 0.0, 1.0)
+	ty := clamp(fy - f64(y0), 0.0, 1.0)
+	a00 := ctx.rgba_pixels[y0 * ctx.width + x0].a
+	a10 := ctx.rgba_pixels[y0 * ctx.width + x1].a
+	a01 := ctx.rgba_pixels[y1 * ctx.width + x0].a
+	a11 := ctx.rgba_pixels[y1 * ctx.width + x1].a
+	top := a00 + tx * (a10 - a00)
+	bot := a01 + tx * (a11 - a01)
+	a := gfx.clamp01(top + ty * (bot - top))
 	out_vals[0] = a
 	out_vals[1] = a
 	out_vals[2] = a
@@ -4158,11 +4196,21 @@ pop_graphics_state :: proc(eng: ^Engine_Context) {
 	}
 }
 
+@(private="file")
+STATIC_LINE_VERBS := [2]raster.Path_Verb{.Move_To, .Line_To}
+
 @(private)
 snapshot_current_path :: proc(eng: ^Engine_Context) -> raster.Path {
 	src := raster.path_builder_as_path(&eng.path_builder)
 	if len(src.verbs) == 0 {
 		return {}
+	}
+	if len(src.verbs) == 2 && len(src.points) == 2 &&
+	   src.verbs[0] == .Move_To && src.verbs[1] == .Line_To {
+		pts := make([]gfx.Vec2, 2, eng.arena_alloc)
+		pts[0] = src.points[0]
+		pts[1] = src.points[1]
+		return raster.Path{verbs = STATIC_LINE_VERBS[:], points = pts}
 	}
 	verbs := make([]raster.Path_Verb, len(src.verbs), eng.arena_alloc)
 	pts := make([]gfx.Vec2, len(src.points), eng.arena_alloc)
