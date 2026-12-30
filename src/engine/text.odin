@@ -21,9 +21,10 @@ MAX_TYPE3_CALLS       :: 65_536
 MAX_TEXT_CLIP_POINTS  :: 1_000_000
 
 Glyph_Cache_Key :: struct {
-	rf:       ^font.Resolved_Font,
-	cid:      u32,
-	byte_len: u8,
+	rf:          ^font.Resolved_Font,
+	cid:         u32,
+	byte_len:    u8,
+	ppem_bucket: u8,
 	b0, b1, b2, b3: u8,
 }
 
@@ -827,14 +828,19 @@ _get_or_extract_glyph_path :: proc(
 	code: font.Font_Code,
 	ppem: f64,
 ) -> (entry: Cached_Glyph_Path, ok: bool) {
+	ppem_bucket := u8(0)
+	if (rf.embedded_kind == .CFF || rf.embedded_kind == .OpenType_CFF || rf.embedded_kind == .None) && ppem > 0.0 && ppem < 24.0 {
+		ppem_bucket = u8(clamp(int(ppem + 0.5), 1, 23))
+	}
 	key := Glyph_Cache_Key{
-		rf       = rf,
-		cid      = code.cid,
-		byte_len = code.byte_len,
-		b0       = code.bytes[0],
-		b1       = code.bytes[1],
-		b2       = code.bytes[2],
-		b3       = code.bytes[3],
+		rf          = rf,
+		cid         = code.cid,
+		byte_len    = code.byte_len,
+		ppem_bucket = ppem_bucket,
+		b0          = code.bytes[0],
+		b1          = code.bytes[1],
+		b2          = code.bytes[2],
+		b3          = code.bytes[3],
 	}
 	if hit, found := eng.glyph_path_cache[key]; found {
 		return hit, true

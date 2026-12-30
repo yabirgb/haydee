@@ -1048,3 +1048,58 @@ test_cmap_iterative_and_hostile_vectors :: proc(t: ^testing.T) {
 	id_cid, id_con, id_ok := font.cmap_next_cid(&cm_id, []u8{0x01, 0x02})
 	testing.expect(t, id_ok && id_con == 2 && id_cid == 0x0102)
 }
+
+@(test)
+test_multilingual_fallback_cjk_tables_and_stem_darkening :: proc(t: ^testing.T) {
+	// 1. Script-specific fallback roles for non-Latin / non-CJK scripts
+	testing.expect(t, font.fallback_role_for_rune('ع') == .Script_Arabic)
+	testing.expect(t, font.fallback_role_for_rune('א') == .Script_Hebrew)
+	testing.expect(t, font.fallback_role_for_rune('ह') == .Script_Devanagari)
+	testing.expect(t, font.fallback_role_for_rune('ก') == .Script_Thai)
+	testing.expect(t, font.fallback_role_for_rune('ப') == .Script_Tamil)
+	testing.expect(t, font.fallback_role_for_rune('ក') == .Script_Khmer)
+	testing.expect(t, font.fallback_role_for_rune('አ') == .Script_Ethiopic)
+	testing.expect(t, font.fallback_role_for_rune('ქ') == .Script_Georgian)
+	testing.expect(t, font.fallback_role_for_rune('Գ') == .Script_Armenian)
+	testing.expect(t, font.fallback_role_for_rune('한') == .CJK_Korea)
+
+	// 2. CJK Serif vs Sans differentiation
+	testing.expect(t, font.fallback_role_for_pdf_font("PMingLiU", 0, .CNS1, true) == .CJK_CNS_Serif)
+	testing.expect(t, font.fallback_role_for_pdf_font("MS-Gothic", 0, .Japan1, true) == .CJK_Japan)
+	testing.expect(t, font.fallback_role_for_pdf_font("SimSun", 0, .GB1, true) == .CJK_GB_Serif)
+	testing.expect(t, font.fallback_role_for_pdf_font("Batang", 0, .Korea1, true) == .CJK_Korea_Serif)
+
+	// 3. Full legacy CJK encoding -> Unicode ideograph lookup
+	r_sjis, ok_sjis := font.cjk_code_to_rune(.RKSJ_90ms, []u8{0x88, 0x9F})
+	testing.expect(t, ok_sjis && r_sjis == '亜')
+
+	r_gbk, ok_gbk := font.cjk_code_to_rune(.GBK_EUC, []u8{0xD6, 0xD0})
+	testing.expect(t, ok_gbk && r_gbk == '中')
+
+	r_b5, ok_b5 := font.cjk_code_to_rune(.B5pc, []u8{0xBA, 0x7E})
+	testing.expect(t, ok_b5 && r_b5 == '漢')
+
+	r_uhc, ok_uhc := font.cjk_code_to_rune(.KSCms_UHC, []u8{0xC7, 0xD1})
+	testing.expect(t, ok_uhc && r_uhc == '한')
+
+	r_euc, ok_euc := font.cjk_code_to_rune(.EUC_JP, []u8{0xB0, 0xA1})
+	testing.expect(t, ok_euc && r_euc == '亜')
+
+	// 4. Stem darkening expands small ppem outlines and is a no-op at large ppem
+	o: font.Outline
+	font.outline_init(&o)
+	defer font.outline_destroy(&o)
+	// CCW square [0.1, 0.1] -> [0.5, 0.5] in 1-pt space
+	_ = font.outline_move_to(&o, {0.1, 0.1})
+	_ = font.outline_line_to(&o, {0.5, 0.1})
+	_ = font.outline_line_to(&o, {0.5, 0.5})
+	_ = font.outline_line_to(&o, {0.1, 0.5})
+	_ = font.outline_close(&o)
+
+	font.outline_stem_darken(&o, 32.0)
+	testing.expect(t, o.bbox.x0 == 0.1 && o.bbox.x1 == 0.5)
+
+	font.outline_stem_darken(&o, 8.0)
+	testing.expect(t, o.bbox.x0 < 0.1 && o.bbox.x1 > 0.5)
+	testing.expect(t, o.bbox.y0 < 0.1 && o.bbox.y1 > 0.5)
+}

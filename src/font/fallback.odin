@@ -2,6 +2,7 @@ package haydee_font
 
 import "base:runtime"
 import "core:mem/virtual"
+import "core:os"
 import "core:strings"
 import common "../common"
 
@@ -72,9 +73,22 @@ Fallback_Role :: enum u8 {
 	Generic_Serif_BoldItalic,
 	Generic_Mono,
 	CJK_Japan,
+	CJK_Japan_Serif,
 	CJK_GB,
+	CJK_GB_Serif,
 	CJK_CNS,
+	CJK_CNS_Serif,
 	CJK_Korea,
+	CJK_Korea_Serif,
+	Script_Arabic,
+	Script_Hebrew,
+	Script_Devanagari,
+	Script_Thai,
+	Script_Tamil,
+	Script_Khmer,
+	Script_Ethiopic,
+	Script_Georgian,
+	Script_Armenian,
 	Unicode_Fallback,
 }
 
@@ -89,10 +103,12 @@ Fallback_Face :: struct {
 }
 
 Fallback_Registry :: struct {
-	allocator:    runtime.Allocator,
-	mapped_files: map[string][]u8,
-	slots:        [len(Fallback_Role)]Fallback_Face,
-	tried:        [len(Fallback_Role)]bool,
+	allocator:       runtime.Allocator,
+	mapped_files:    map[string][]u8,
+	slots:           [len(Fallback_Role)]Fallback_Face,
+	tried:           [len(Fallback_Role)]bool,
+	host_scanned:    bool,
+	host_font_paths: [dynamic]string,
 }
 
 @(private="file")
@@ -107,8 +123,9 @@ fallback_registry_init :: proc(reg: ^Fallback_Registry, allocator := context.all
 		return
 	}
 	reg^ = Fallback_Registry{
-		allocator    = allocator,
-		mapped_files = make(map[string][]u8, 16, allocator),
+		allocator       = allocator,
+		mapped_files    = make(map[string][]u8, 16, allocator),
+		host_font_paths = make([dynamic]string, allocator),
 	}
 }
 
@@ -130,6 +147,10 @@ fallback_registry_destroy :: proc(reg: ^Fallback_Registry) {
 			virtual.unmap_file(data)
 		}
 	}
+	for p in reg.host_font_paths {
+		delete(p, reg.allocator)
+	}
+	delete(reg.host_font_paths)
 	delete(reg.mapped_files)
 	reg^ = {}
 }
@@ -309,21 +330,30 @@ fallback_role_for_pdf_font :: proc(
 	}
 
 	if is_cid {
+		clean := _strip_subset_prefix(base_font)
+		is_cjk_serif := (flags & 0x02) != 0 ||
+			strings.contains(clean, "Ming") || strings.contains(clean, "Song") ||
+			strings.contains(clean, "SimSun") || strings.contains(clean, "Mincho") ||
+			strings.contains(clean, "Batang") || strings.contains(clean, "Myungjo") ||
+			strings.contains(clean, "Serif") || strings.contains(clean, "Kai") ||
+			strings.contains(clean, "FangSong")
 		switch cjk_coll {
-		case .Japan1:   return .CJK_Japan
-		case .GB1:      return .CJK_GB
-		case .CNS1:     return .CJK_CNS
-		case .Korea1:   return .CJK_Korea
+		case .Japan1:   return .CJK_Japan_Serif if is_cjk_serif else .CJK_Japan
+		case .GB1:      return .CJK_GB_Serif    if is_cjk_serif else .CJK_GB
+		case .CNS1:     return .CJK_CNS_Serif   if is_cjk_serif else .CJK_CNS
+		case .Korea1:   return .CJK_Korea_Serif if is_cjk_serif else .CJK_Korea
 		case .Identity:
-			clean := _strip_subset_prefix(base_font)
 			if strings.contains(clean, "Gothic") || strings.contains(clean, "Mincho") || strings.contains(clean, "Hiragino") || strings.contains(clean, "Meiryo") {
-				return .CJK_Japan
+				return .CJK_Japan_Serif if is_cjk_serif else .CJK_Japan
 			}
 			if strings.contains(clean, "Song") || strings.contains(clean, "SimSun") || strings.contains(clean, "Heiti") || strings.contains(clean, "PingFang") {
-				return .CJK_GB
+				return .CJK_GB_Serif if is_cjk_serif else .CJK_GB
 			}
-			if strings.contains(clean, "Batang") || strings.contains(clean, "Gulim") || strings.contains(clean, "Malgun") || strings.contains(clean, "AppleGothic") {
-				return .CJK_Korea
+			if strings.contains(clean, "Ming") || strings.contains(clean, "MSung") {
+				return .CJK_CNS_Serif if is_cjk_serif else .CJK_CNS
+			}
+			if strings.contains(clean, "Batang") || strings.contains(clean, "Myungjo") || strings.contains(clean, "Gulim") || strings.contains(clean, "Malgun") || strings.contains(clean, "AppleGothic") {
+				return .CJK_Korea_Serif if is_cjk_serif else .CJK_Korea
 			}
 			return .Unicode_Fallback
 		}
@@ -350,6 +380,41 @@ fallback_role_for_pdf_font :: proc(
 	return .Generic_Sans
 }
 
+// Maps a Unicode codepoint to a script-specific Fallback_Role when primary/Unicode fallbacks lack a glyph.
+@(require_results)
+fallback_role_for_rune :: proc "contextless" (cp: rune) -> Fallback_Role {
+	u := u32(cp)
+	switch {
+	case (u >= 0x0590 && u <= 0x05FF) || (u >= 0xFB1D && u <= 0xFB4F):
+		return .Script_Hebrew
+	case (u >= 0x0600 && u <= 0x06FF) || (u >= 0x0750 && u <= 0x077F) ||
+	     (u >= 0x08A0 && u <= 0x08FF) || (u >= 0xFB50 && u <= 0xFDFF) ||
+	     (u >= 0xFE70 && u <= 0xFEFF):
+		return .Script_Arabic
+	case (u >= 0x0900 && u <= 0x097F) || (u >= 0xA8E0 && u <= 0xA8FF):
+		return .Script_Devanagari
+	case u >= 0x0B80 && u <= 0x0BFF:
+		return .Script_Tamil
+	case u >= 0x0E00 && u <= 0x0E7F:
+		return .Script_Thai
+	case (u >= 0x10A0 && u <= 0x10FF) || (u >= 0x2D00 && u <= 0x2D2F):
+		return .Script_Georgian
+	case (u >= 0x1200 && u <= 0x139F) || (u >= 0x2D80 && u <= 0x2DDF):
+		return .Script_Ethiopic
+	case (u >= 0x1780 && u <= 0x17FF) || (u >= 0x19E0 && u <= 0x19FF):
+		return .Script_Khmer
+	case (u >= 0x0530 && u <= 0x058F) || (u >= 0xFB13 && u <= 0xFB17):
+		return .Script_Armenian
+	case (u >= 0x1100 && u <= 0x11FF) || (u >= 0x3130 && u <= 0x318F) || (u >= 0xAC00 && u <= 0xD7AF):
+		return .CJK_Korea
+	case (u >= 0x3040 && u <= 0x30FF) || (u >= 0x31F0 && u <= 0x31FF):
+		return .CJK_Japan
+	case (u >= 0x4E00 && u <= 0x9FFF) || (u >= 0x3400 && u <= 0x4DBF) || (u >= 0x20000 && u <= 0x2A6DF):
+		return .CJK_GB
+	}
+	return .None
+}
+
 // Resolves and caches a read-only open/system SFNT/CFF face for `role`, or nil if none exists on the host.
 fallback_resolve_role :: proc(reg: ^Fallback_Registry, role: Fallback_Role) -> ^Fallback_Face {
 	if reg == nil || role == .None || int(role) >= len(reg.slots) {
@@ -363,35 +428,49 @@ fallback_resolve_role :: proc(reg: ^Fallback_Registry, role: Fallback_Role) -> ^
 
 	cands := _candidates_for_role(role)
 	for cand in cands {
-		data := _get_or_map_file(reg, cand.path)
-		if len(data) == 0 {
-			continue
+		if _try_load_fallback_face(reg, role, idx, cand.path, cand.face_index) {
+			return &reg.slots[idx]
 		}
-		sfnt, serr := sfnt_parse_face(data, cand.face_index, init_vm = false, allocator = reg.allocator)
-		if serr != .None {
-			continue
+	}
+
+	// Lazy directory scan fallback for Linux/custom font layouts (only runs on static miss).
+	if dyn_path, dyn_idx, ok := _scan_host_font_for_role(reg, role); ok {
+		if _try_load_fallback_face(reg, role, idx, dyn_path, dyn_idx) {
+			return &reg.slots[idx]
 		}
-		face := Fallback_Face{
-			role       = role,
-			path       = cand.path,
-			face_index = cand.face_index,
-			sfnt       = sfnt,
-			valid      = true,
-		}
-		if sfnt.is_cff_opentype && len(sfnt.cff_data) > 0 {
-			if cff, cerr := cff_parse(sfnt.cff_data, reg.allocator); cerr == .None {
-				face.cff = cff
-				face.has_cff = true
-			} else {
-				sfnt_destroy(&face.sfnt)
-				continue
-			}
-		}
-		reg.slots[idx] = face
-		return &reg.slots[idx]
 	}
 
 	return nil
+}
+
+@(private="file")
+_try_load_fallback_face :: proc(reg: ^Fallback_Registry, role: Fallback_Role, idx: int, path: string, face_index: u32) -> bool {
+	data := _get_or_map_file(reg, path)
+	if len(data) == 0 {
+		return false
+	}
+	sfnt, serr := sfnt_parse_face(data, face_index, init_vm = false, allocator = reg.allocator)
+	if serr != .None {
+		return false
+	}
+	face := Fallback_Face{
+		role       = role,
+		path       = path,
+		face_index = face_index,
+		sfnt       = sfnt,
+		valid      = true,
+	}
+	if sfnt.is_cff_opentype && len(sfnt.cff_data) > 0 {
+		if cff, cerr := cff_parse(sfnt.cff_data, reg.allocator); cerr == .None {
+			face.cff = cff
+			face.has_cff = true
+		} else {
+			sfnt_destroy(&face.sfnt)
+			return false
+		}
+	}
+	reg.slots[idx] = face
+	return true
 }
 
 // Looks up a glyph GID on a Fallback_Face by Unicode rune or PostScript glyph name.
@@ -689,13 +768,37 @@ _CAND_CJK_JAPAN := [?]_Fallback_Candidate{
 }
 
 @(private="file")
+_CAND_CJK_JAPAN_SERIF := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/ヒラギノ明朝 ProN.ttc", 0},
+	{"/System/Library/Fonts/Supplemental/Songti.ttc", 0},
+	{"/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc", 0},
+	{"/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc", 0},
+	{"/usr/share/fonts/opentype/noto/NotoSerifJP-Regular.otf", 0},
+	{"/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", 0},
+	{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0},
+}
+
+@(private="file")
 _CAND_CJK_GB := [?]_Fallback_Candidate{
 	{"/System/Library/Fonts/STHeiti Light.ttc", 0},
 	{"/System/Library/Fonts/Hiragino Sans GB.ttc", 0},
 	{"/Library/Fonts/Arial Unicode.ttf", 0},
 	{"/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0},
 	{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2},
+	{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2},
 	{"/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf", 0},
+	{"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0},
+}
+
+@(private="file")
+_CAND_CJK_GB_SERIF := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Supplemental/Songti.ttc", 0},
+	{"/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc", 2},
+	{"/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc", 2},
+	{"/usr/share/fonts/opentype/noto/NotoSerifSC-Regular.otf", 0},
+	{"/usr/share/fonts/truetype/arphic/uming.ttc", 0},
+	{"/System/Library/Fonts/STHeiti Light.ttc", 0},
+	{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2},
 }
 
 @(private="file")
@@ -705,7 +808,21 @@ _CAND_CJK_CNS := [?]_Fallback_Candidate{
 	{"/Library/Fonts/Arial Unicode.ttf", 0},
 	{"/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0},
 	{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 3},
+	{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 3},
 	{"/usr/share/fonts/opentype/noto/NotoSansTC-Regular.otf", 0},
+	{"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0},
+}
+
+@(private="file")
+_CAND_CJK_CNS_SERIF := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Supplemental/Songti.ttc", 1},
+	{"/System/Library/Fonts/Supplemental/Songti.ttc", 0},
+	{"/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc", 3},
+	{"/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc", 3},
+	{"/usr/share/fonts/opentype/noto/NotoSerifTC-Regular.otf", 0},
+	{"/usr/share/fonts/truetype/arphic/uming.ttc", 0},
+	{"/System/Library/Fonts/STHeiti Light.ttc", 0},
+	{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 3},
 }
 
 @(private="file")
@@ -715,7 +832,93 @@ _CAND_CJK_KOREA := [?]_Fallback_Candidate{
 	{"/Library/Fonts/Arial Unicode.ttf", 0},
 	{"/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0},
 	{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1},
+	{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 1},
 	{"/usr/share/fonts/opentype/noto/NotoSansKR-Regular.otf", 0},
+}
+
+@(private="file")
+_CAND_CJK_KOREA_SERIF := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Supplemental/AppleMyungjo.ttf", 0},
+	{"/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc", 1},
+	{"/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc", 1},
+	{"/usr/share/fonts/opentype/noto/NotoSerifKR-Regular.otf", 0},
+	{"/System/Library/Fonts/AppleSDGothicNeo.ttc", 0},
+	{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1},
+}
+
+@(private="file")
+_CAND_SCRIPT_ARABIC := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Supplemental/Al Nile.ttc", 0},
+	{"/System/Library/Fonts/Supplemental/Baghdad.ttc", 0},
+	{"/System/Library/Fonts/GeezaPro.ttc", 0},
+	{"/Library/Fonts/Arial Unicode.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0},
+}
+
+@(private="file")
+_CAND_SCRIPT_HEBREW := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Supplemental/ArialHB.ttc", 0},
+	{"/System/Library/Fonts/Supplemental/NewPeninimMT.ttc", 0},
+	{"/Library/Fonts/Arial Unicode.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0},
+}
+
+@(private="file")
+_CAND_SCRIPT_DEVANAGARI := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Kohinoor.ttc", 0},
+	{"/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc", 0},
+	{"/Library/Fonts/Arial Unicode.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf", 0},
+}
+
+@(private="file")
+_CAND_SCRIPT_THAI := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Thonburi.ttc", 0},
+	{"/System/Library/Fonts/Supplemental/Ayuthaya.ttf", 0},
+	{"/Library/Fonts/Arial Unicode.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/tlwg/Garuda.ttf", 0},
+}
+
+@(private="file")
+_CAND_SCRIPT_TAMIL := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Supplemental/Tamil Sangam MN.ttc", 0},
+	{"/Library/Fonts/Arial Unicode.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/lohit-tamil/Lohit-Tamil.ttf", 0},
+}
+
+@(private="file")
+_CAND_SCRIPT_KHMER := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Supplemental/Khmer Sangam MN.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/khmeros/KhmerOS.ttf", 0},
+}
+
+@(private="file")
+_CAND_SCRIPT_ETHIOPIC := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Supplemental/Kefa.ttc", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansEthiopic-Regular.ttf", 0},
+}
+
+@(private="file")
+_CAND_SCRIPT_GEORGIAN := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Menlo.ttc", 0},
+	{"/Library/Fonts/Arial Unicode.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansGeorgian-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0},
+}
+
+@(private="file")
+_CAND_SCRIPT_ARMENIAN := [?]_Fallback_Candidate{
+	{"/System/Library/Fonts/Supplemental/Mshtakan.ttc", 0},
+	{"/Library/Fonts/Arial Unicode.ttf", 0},
+	{"/usr/share/fonts/truetype/noto/NotoSansArmenian-Regular.ttf", 0},
+	{"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0},
 }
 
 @(private="file")
@@ -762,16 +965,143 @@ _candidates_for_role :: proc "contextless" (role: Fallback_Role) -> []_Fallback_
 		return _CAND_ZAPF[:]
 	case .CJK_Japan:
 		return _CAND_CJK_JAPAN[:]
+	case .CJK_Japan_Serif:
+		return _CAND_CJK_JAPAN_SERIF[:]
 	case .CJK_GB:
 		return _CAND_CJK_GB[:]
+	case .CJK_GB_Serif:
+		return _CAND_CJK_GB_SERIF[:]
 	case .CJK_CNS:
 		return _CAND_CJK_CNS[:]
+	case .CJK_CNS_Serif:
+		return _CAND_CJK_CNS_SERIF[:]
 	case .CJK_Korea:
 		return _CAND_CJK_KOREA[:]
+	case .CJK_Korea_Serif:
+		return _CAND_CJK_KOREA_SERIF[:]
+	case .Script_Arabic:
+		return _CAND_SCRIPT_ARABIC[:]
+	case .Script_Hebrew:
+		return _CAND_SCRIPT_HEBREW[:]
+	case .Script_Devanagari:
+		return _CAND_SCRIPT_DEVANAGARI[:]
+	case .Script_Thai:
+		return _CAND_SCRIPT_THAI[:]
+	case .Script_Tamil:
+		return _CAND_SCRIPT_TAMIL[:]
+	case .Script_Khmer:
+		return _CAND_SCRIPT_KHMER[:]
+	case .Script_Ethiopic:
+		return _CAND_SCRIPT_ETHIOPIC[:]
+	case .Script_Georgian:
+		return _CAND_SCRIPT_GEORGIAN[:]
+	case .Script_Armenian:
+		return _CAND_SCRIPT_ARMENIAN[:]
 	case .Unicode_Fallback:
 		return _CAND_UNICODE[:]
 	}
 	return nil
+}
+
+@(private="file")
+_ensure_host_fonts_scanned :: proc(reg: ^Fallback_Registry) {
+	if reg.host_scanned {
+		return
+	}
+	reg.host_scanned = true
+	roots := [?]string{
+		"/usr/share/fonts",
+		"/usr/local/share/fonts",
+		"/System/Library/Fonts",
+		"/Library/Fonts",
+	}
+	MAX_SCAN_FILES :: 4096
+	for root in roots {
+		_scan_font_dir(reg, root, 0, MAX_SCAN_FILES)
+		if len(reg.host_font_paths) >= MAX_SCAN_FILES {
+			break
+		}
+	}
+}
+
+@(private="file")
+_scan_font_dir :: proc(reg: ^Fallback_Registry, dir: string, depth: int, max_files: int) {
+	if depth > 4 || len(reg.host_font_paths) >= max_files {
+		return
+	}
+	entries, rerr := os.read_all_directory_by_path(dir, context.temp_allocator)
+	if rerr != nil {
+		return
+	}
+	defer os.file_info_slice_delete(entries, context.temp_allocator)
+
+	for fi in entries {
+		if len(reg.host_font_paths) >= max_files {
+			break
+		}
+		if fi.type == .Directory {
+			_scan_font_dir(reg, fi.fullpath, depth + 1, max_files)
+			continue
+		}
+		if fi.type != .Regular {
+			continue
+		}
+		name := fi.name
+		if strings.has_suffix(name, ".ttf") || strings.has_suffix(name, ".otf") || strings.has_suffix(name, ".ttc") ||
+		   strings.has_suffix(name, ".TTF") || strings.has_suffix(name, ".OTF") || strings.has_suffix(name, ".TTC") {
+			if cloned, cerr := strings.clone(fi.fullpath, reg.allocator); cerr == nil {
+				append(&reg.host_font_paths, cloned)
+			}
+		}
+	}
+}
+
+@(private="file")
+_scan_host_font_for_role :: proc(reg: ^Fallback_Registry, role: Fallback_Role) -> (path: string, face_index: u32, ok: bool) {
+	_ensure_host_fonts_scanned(reg)
+	if len(reg.host_font_paths) == 0 {
+		return "", 0, false
+	}
+	patterns: []string
+	idx := u32(0)
+	switch role {
+	case .CJK_Japan:        patterns = {"NotoSansCJK", "NotoSansJP", "Hiragino", "DroidSansFallback"}
+	case .CJK_Japan_Serif:  patterns = {"NotoSerifCJK", "NotoSerifJP", "Mincho", "Songti"}
+	case .CJK_GB:           patterns = {"NotoSansCJK", "NotoSansSC", "wqy-zenhei", "DroidSansFallback"}; idx = 2
+	case .CJK_GB_Serif:     patterns = {"NotoSerifCJK", "NotoSerifSC", "uming", "Songti"}; idx = 2
+	case .CJK_CNS:          patterns = {"NotoSansCJK", "NotoSansTC", "wqy-zenhei", "DroidSansFallback"}; idx = 3
+	case .CJK_CNS_Serif:    patterns = {"NotoSerifCJK", "NotoSerifTC", "uming", "Songti"}; idx = 3
+	case .CJK_Korea:        patterns = {"NotoSansCJK", "NotoSansKR", "UnDotum", "NanumGothic"}; idx = 1
+	case .CJK_Korea_Serif:  patterns = {"NotoSerifCJK", "NotoSerifKR", "NanumMyeongjo", "AppleMyungjo"}; idx = 1
+	case .Script_Arabic:    patterns = {"NotoSansArabic", "NotoNaskhArabic", "Amiri", "DejaVuSans"}
+	case .Script_Hebrew:    patterns = {"NotoSansHebrew", "NotoSerifHebrew", "DejaVuSans"}
+	case .Script_Devanagari:patterns = {"NotoSansDevanagari", "Lohit-Devanagari", "Kohinoor"}
+	case .Script_Thai:      patterns = {"NotoSansThai", "Garuda", "Loma", "Thonburi"}
+	case .Script_Tamil:     patterns = {"NotoSansTamil", "Lohit-Tamil"}
+	case .Script_Khmer:     patterns = {"NotoSansKhmer", "KhmerOS"}
+	case .Script_Ethiopic:  patterns = {"NotoSansEthiopic", "AbyssinicaSIL"}
+	case .Script_Georgian:  patterns = {"NotoSansGeorgian", "DejaVuSans"}
+	case .Script_Armenian:  patterns = {"NotoSansArmenian", "DejaVuSans"}
+	case .Unicode_Fallback: patterns = {"Arial Unicode", "NotoSans-Regular", "DejaVuSans", "LiberationSans-Regular"}
+	case .None, .Times_Roman, .Times_Bold, .Times_Italic, .Times_BoldItalic,
+	     .Helvetica, .Helvetica_Bold, .Helvetica_Oblique, .Helvetica_BoldOblique,
+	     .Courier, .Courier_Bold, .Courier_Oblique, .Courier_BoldOblique,
+	     .Symbol, .ZapfDingbats, .Generic_Sans, .Generic_Sans_Bold,
+	     .Generic_Sans_Oblique, .Generic_Sans_BoldOblique, .Generic_Serif,
+	     .Generic_Serif_Bold, .Generic_Serif_Italic, .Generic_Serif_BoldItalic,
+	     .Generic_Mono:
+		return "", 0, false
+	}
+
+	for pat in patterns {
+		for p in reg.host_font_paths {
+			if strings.contains(p, pat) {
+				face_idx := idx if strings.contains(p, "CJK-Regular.ttc") else u32(0)
+				return p, face_idx, true
+			}
+		}
+	}
+	return "", 0, false
 }
 
 // -----------------------------------------------------------------------------

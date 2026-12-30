@@ -387,7 +387,10 @@ cjk_code_to_rune :: proc "contextless" (kind: CJK_CMap_Kind, code: []u8, is_utf1
 			} else {
 				return 0, false
 			}
-			return _jis_ku_ten_to_rune(ku, ten)
+			if jr, jok := _jis_ku_ten_to_rune(ku, ten); jok {
+				return jr, true
+			}
+			return _lookup_cjk_unicode_table(CJK_U_CP932[:], (u16(b0) << 8) | u16(b1))
 		}
 		return 0, false
 
@@ -405,7 +408,10 @@ cjk_code_to_rune :: proc "contextless" (kind: CJK_CMap_Kind, code: []u8, is_utf1
 				return rune(0xFF61 + u32(b1 - 0xA1)), true
 			}
 			if b0 >= 0xA1 && b0 <= 0xFE && b1 >= 0xA1 && b1 <= 0xFE {
-				return _jis_ku_ten_to_rune(u32(b0 - 0xA0), u32(b1 - 0xA0))
+				if jr, jok := _jis_ku_ten_to_rune(u32(b0 - 0xA0), u32(b1 - 0xA0)); jok {
+					return jr, true
+				}
+				return _lookup_cjk_unicode_table(CJK_U_EUCJP[:], (u16(b0) << 8) | u16(b1))
 			}
 		}
 		return 0, false
@@ -435,6 +441,7 @@ cjk_code_to_rune :: proc "contextless" (kind: CJK_CMap_Kind, code: []u8, is_utf1
 			if b0 == 0xA3 && b1 >= 0xA1 && b1 <= 0xFE {
 				return rune(0xFF01 + u32(b1 - 0xA1)), true
 			}
+			return _lookup_cjk_unicode_table(CJK_U_GBK[:], (u16(b0) << 8) | u16(b1))
 		}
 		return 0, false
 
@@ -460,6 +467,7 @@ cjk_code_to_rune :: proc "contextless" (kind: CJK_CMap_Kind, code: []u8, is_utf1
 			if b0 == 0xA1 && b1 == 0x43 {
 				return '。', true
 			}
+			return _lookup_cjk_unicode_table(CJK_U_BIG5[:], (u16(b0) << 8) | u16(b1))
 		}
 		return 0, false
 
@@ -479,10 +487,29 @@ cjk_code_to_rune :: proc "contextless" (kind: CJK_CMap_Kind, code: []u8, is_utf1
 			if b0 == 0xA3 && b1 >= 0xA1 && b1 <= 0xFE {
 				return rune(0xFF01 + u32(b1 - 0xA1)), true
 			}
+			return _lookup_cjk_unicode_table(CJK_U_CP949[:], (u16(b0) << 8) | u16(b1))
 		}
 		return 0, false
 	}
 
+	return 0, false
+}
+
+@(private="file", require_results)
+_lookup_cjk_unicode_table :: proc "contextless" (tbl: []_CJK_Unicode_Range, code: u16) -> (r: rune, ok: bool) {
+	lo := 0
+	hi := len(tbl) - 1
+	for lo <= hi {
+		mid := lo + (hi - lo) / 2
+		e := tbl[mid]
+		if code < e.lo {
+			hi = mid - 1
+		} else if code > e.hi {
+			lo = mid + 1
+		} else {
+			return rune(u32(e.uni) + u32(code - e.lo)), true
+		}
+	}
 	return 0, false
 }
 

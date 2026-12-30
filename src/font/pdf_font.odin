@@ -2041,12 +2041,14 @@ _extract_simple_outline :: proc(
 		}
 		cff_extract_glyph_outline(&rf.cff, gid, out) or_return
 		outline_transform(out, rf.cff.font_matrix)
+		outline_stem_darken(out, ppem)
 		return .None
 
 	case .CFF:
 		gid := _simple_cff_gid(rf, code)
 		cff_extract_glyph_outline(&rf.cff, gid, out) or_return
 		outline_transform(out, rf.cff.font_matrix)
+		outline_stem_darken(out, ppem)
 		return .None
 
 	case .Type1:
@@ -2068,21 +2070,22 @@ _extract_simple_outline :: proc(
 			return .None
 		}
 		if fallbacks != nil {
+			cp := rune(0)
+			if r, ok := font_first_rune_simple(rf, code); ok {
+				cp = r
+			}
 			if face := fallback_resolve_role(fallbacks, rf.fallback_role); face != nil {
-				cp := rune(0)
-				if r, ok := font_first_rune_simple(rf, code); ok {
-					cp = r
-				}
 				if gid, ok := fallback_face_lookup_gid(face, gname, cp); ok {
-					if face.has_cff {
-						cff_extract_glyph_outline(&face.cff, gid, out) or_return
-						outline_transform(out, face.cff.font_matrix)
-						return .None
+					return _extract_fallback_face_outline(face, gid, out, ppem)
+				}
+			}
+			if cp > 0 {
+				if srole := fallback_role_for_rune(cp); srole != .None && srole != rf.fallback_role {
+					if sface := fallback_resolve_role(fallbacks, srole); sface != nil {
+						if gid, ok := fallback_face_lookup_gid(sface, gname, cp); ok {
+							return _extract_fallback_face_outline(sface, gid, out, ppem)
+						}
 					}
-					sfnt_extract_glyph_outline(&face.sfnt, gid, out, ppem, .None) or_return
-					scale := 1.0 / f64(face.sfnt.units_per_em)
-					outline_transform(out, common.mat_scale(scale, scale))
-					return .None
 				}
 			}
 		}
@@ -2124,6 +2127,7 @@ _extract_type0_outline :: proc(
 		}
 		cff_extract_glyph_outline(&rf.cff, gid, out) or_return
 		outline_transform(out, rf.cff.font_matrix)
+		outline_stem_darken(out, ppem)
 		return .None
 
 	case .CFF:
@@ -2137,6 +2141,7 @@ _extract_type0_outline :: proc(
 		}
 		cff_extract_glyph_outline(&rf.cff, gid, out) or_return
 		outline_transform(out, rf.cff.font_matrix)
+		outline_stem_darken(out, ppem)
 		return .None
 
 	case .Type1:
@@ -2151,25 +2156,22 @@ _extract_type0_outline :: proc(
 		if fallbacks != nil && rcnt > 0 {
 			if face := fallback_resolve_role(fallbacks, rf.fallback_role); face != nil {
 				if gid, ok := fallback_face_lookup_gid(face, "", runes[0]); ok {
-					if face.has_cff {
-						cff_extract_glyph_outline(&face.cff, gid, out) or_return
-						outline_transform(out, face.cff.font_matrix)
-						return .None
-					}
-					sfnt_extract_glyph_outline(&face.sfnt, gid, out, ppem, .None) or_return
-					scale := 1.0 / f64(face.sfnt.units_per_em)
-					outline_transform(out, common.mat_scale(scale, scale))
-					return .None
+					return _extract_fallback_face_outline(face, gid, out, ppem)
 				}
 			}
-			// Try universal Unicode fallback font if primary role lacked CJK glyph
+			// Try script-specific fallback for the Unicode rune (Arabic, Devanagari, Khmer, CJK, etc.)
+			if srole := fallback_role_for_rune(runes[0]); srole != .None && srole != rf.fallback_role {
+				if sface := fallback_resolve_role(fallbacks, srole); sface != nil {
+					if gid, ok := fallback_face_lookup_gid(sface, "", runes[0]); ok {
+						return _extract_fallback_face_outline(sface, gid, out, ppem)
+					}
+				}
+			}
+			// Try universal Unicode fallback font if primary and script-specific roles lacked glyph
 			if rf.fallback_role != .Unicode_Fallback {
 				if uface := fallback_resolve_role(fallbacks, .Unicode_Fallback); uface != nil {
 					if gid, ok := fallback_face_lookup_gid(uface, "", runes[0]); ok {
-						sfnt_extract_glyph_outline(&uface.sfnt, gid, out, ppem, .None) or_return
-						scale := 1.0 / f64(uface.sfnt.units_per_em)
-						outline_transform(out, common.mat_scale(scale, scale))
-						return .None
+						return _extract_fallback_face_outline(uface, gid, out, ppem)
 					}
 				}
 			}
@@ -2179,6 +2181,20 @@ _extract_type0_outline :: proc(
 		outline_transform(out, common.mat_scale(0.001, 0.001))
 		return .None
 	}
+	return .None
+}
+
+@(private="file")
+_extract_fallback_face_outline :: proc(face: ^Fallback_Face, gid: u16, out: ^Outline, ppem: f64) -> Font_Error {
+	if face.has_cff {
+		cff_extract_glyph_outline(&face.cff, gid, out) or_return
+		outline_transform(out, face.cff.font_matrix)
+		outline_stem_darken(out, ppem)
+		return .None
+	}
+	sfnt_extract_glyph_outline(&face.sfnt, gid, out, ppem, .None) or_return
+	scale := 1.0 / f64(face.sfnt.units_per_em)
+	outline_transform(out, common.mat_scale(scale, scale))
 	return .None
 }
 
