@@ -27,8 +27,8 @@ MAX_EXECUTED_FORM_CALLS    :: 512_000
 MAX_RENDER_CMDS            :: 2_000_000
 MAX_CACHED_FORM_TOKENS     :: 131_072
 MAX_TOTAL_CACHED_FORM_TOKS :: 2_000_000
-DECIMATE_PATH_THRESHOLD    :: 100_000
-MAX_PATH_VERBS             :: 250_000
+DECIMATE_PATH_THRESHOLD    :: 2_000_000
+MAX_PATH_VERBS             :: 4_000_000
 MAX_ENGINE_ARENA_BYTES     :: 256 * 1024 * 1024
 SUBPIXEL_FORM_THRESHOLD    :: 0.5
 SMALL_FORM_CACHE_MAX_DIM   :: 64.0
@@ -159,6 +159,7 @@ Engine_Context :: struct {
 	res_epoch:          u64,
 	base_ctm_stack:     [dynamic]gfx.Matrix_2D,
 	active_xobjects:    [dynamic]pdf.Obj_Ref,
+	active_smask_refs:  [dynamic]pdf.Obj_Ref,
 	active_patterns:    [dynamic]pdf.Obj_Ref,
 	active_type3:       [dynamic]Type3_Active_Key,
 	type3_depth:        int,
@@ -277,6 +278,7 @@ engine_context_init :: proc(
 	eng.base_ctm_stack = make([dynamic]gfx.Matrix_2D, 0, 16, allocator)
 	append(&eng.base_ctm_stack, base_ctm)
 	eng.active_xobjects = make([dynamic]pdf.Obj_Ref, 0, 16, allocator)
+	eng.active_smask_refs = make([dynamic]pdf.Obj_Ref, 0, 16, allocator)
 	eng.active_patterns = make([dynamic]pdf.Obj_Ref, 0, 16, allocator)
 	eng.active_type3 = make([dynamic]Type3_Active_Key, 0, 8, allocator)
 
@@ -413,6 +415,7 @@ engine_context_destroy :: proc(eng: ^Engine_Context) {
 	delete(eng.cmds)
 	raster.path_builder_destroy(&eng.path_builder)
 	delete(eng.active_patterns)
+	delete(eng.active_smask_refs)
 	delete(eng.active_xobjects)
 	delete(eng.base_ctm_stack)
 	delete(eng.res_stack)
@@ -2168,14 +2171,14 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 	}
 	g_ref, is_gref := g_obj.(pdf.Obj_Ref)
 	if is_gref {
-		for active in eng.active_xobjects {
+		for active in eng.active_smask_refs {
 			if active.num == g_ref.num && active.gen == g_ref.gen {
 				// Cycle guard (smask_propia)
 				return
 			}
 		}
 	}
-	if len(eng.active_xobjects) >= MAX_XOBJECT_DEPTH {
+	if len(eng.active_smask_refs) >= 16 {
 		return
 	}
 
@@ -2187,7 +2190,11 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 		if ok_bc {
 			defer delete(bc_vals, context.temp_allocator)
 			sm.has_bc = true
-			if len(bc_vals) >= 3 {
+			if len(bc_vals) >= 4 {
+				cv := gfx.color_value_slice(bc_vals[:4])
+				rgb_bc := gfx.color_to_srgb_rgba(&gfx.DEVICE_CMYK_CS, cv, 1.0)
+				sm.bc = {rgb_bc.r, rgb_bc.g, rgb_bc.b}
+			} else if len(bc_vals) >= 3 {
 				sm.bc = {bc_vals[0], bc_vals[1], bc_vals[2]}
 			} else if len(bc_vals) == 1 {
 				sm.bc = {bc_vals[0], bc_vals[0], bc_vals[0]}
@@ -2219,16 +2226,21 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 	append(&eng.cmds, raster.Render_Cmd{kind = .Begin_SMask, smask = sm})
 	emit_ir_smask_cmd(eng, .Begin_SMask, sm)
 	if is_gref {
-		append(&eng.active_xobjects, g_ref)
+		append(&eng.active_smask_refs, g_ref)
 	}
+	// Isolate Form XObject cycle stack while evaluating SMask /G so SMask can invoke outer Form (mascara_misma)
+	saved_active_xo := eng.active_xobjects
+	eng.active_xobjects = make([dynamic]pdf.Obj_Ref, 0, 16, eng.allocator)
 	g_resolved, g_owner, ok_gr := resolve_to_arena(eng, g_obj)
 	if ok_gr {
 		if g_stm, is_stm := g_resolved.(pdf.Stream_Ref); is_stm {
 			exec_form_xobject(eng, g_stm, g_owner, force_no_group = true)
 		}
 	}
+	delete(eng.active_xobjects)
+	eng.active_xobjects = saved_active_xo
 	if is_gref {
-		pop(&eng.active_xobjects)
+		pop(&eng.active_smask_refs)
 	}
 	append(&eng.cmds, raster.Render_Cmd{kind = .End_SMask})
 	emit_ir_smask_cmd(eng, .End_SMask)

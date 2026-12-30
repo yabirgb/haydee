@@ -1341,3 +1341,108 @@ test_dod_unified_display_ledger_pipeline :: proc(t: ^testing.T) {
 	testing.expect(t, ir.ledger_prim_chunk_count(&ledger) >= 1, "Unified ledger chunk accessor non-empty")
 }
 
+@(test)
+test_cajitas_trazadas_300k_verbs_and_mascara_misma_cmyk_bc :: proc(t: ^testing.T) {
+	// 1. 60,000 rectangles = 300,000 path verbs (> old 250k MAX_PATH_VERBS cap) must not truncate final boxes
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "1 1 1 rg 0 0 100 100 re f 0 0.8 0 rg ")
+	for i in 0..<59_999 {
+		x := f64(i % 40)
+		y := f64((i / 40) % 40)
+		fmt.sbprintf(&sb, "%.1f %.1f 0.4 0.4 re ", x, y)
+	}
+	// Final rectangle past 250,000 verbs in right-top quadrant [60..90, 60..90]
+	strings.write_string(&sb, "60 60 30 30 re f")
+
+	cs_flate := zlib_store_compress(transmute([]u8)strings.to_string(sb))
+	defer delete(cs_flate)
+	cs_id := builder_add_stream(&b, "/Filter /FlateDecode", cs_flate)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", "", fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	// Right-top [60..90, 60..90] -> device y ~ 16, x ~ 48 must be green (not truncated!)
+	rt := px_rgba(&fb, 48, 16)
+	testing.expectf(t, rt[1] >= 180 && rt[0] <= 10, "Final rect past 250k verbs rendered green, got %v", rt)
+
+	// 2. mascara_misma: Form F calls /GS_SM gs (SMask G), and SMask G itself invokes /F Do!
+	b2: Test_Pdf_Builder
+	builder_init(&b2)
+	defer builder_destroy(&b2)
+
+	leaf_form := builder_add_stream(&b2, "/Subtype /Form /BBox [0 0 100 100]", transmute([]u8)string("0 0 100 100 re f"))
+	sm_g := builder_add_stream(&b2, fmt.tprintf("/Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /L %d 0 R >> >>", leaf_form), transmute([]u8)string("1 1 1 rg /L Do"))
+	gs_sm := builder_add_obj(&b2, fmt.tprintf("<< /Type /ExtGState /SMask << /S /Luminosity /G %d 0 R >> >>", sm_g))
+	// Outer form invokes GS_SM AND /L Do (if leaf_form wasn't isolated, SMask calling /L Do would false-cycle!)
+	outer_form := builder_add_stream(
+		&b2,
+		fmt.tprintf("/Subtype /Form /BBox [0 0 100 100] /Resources << /ExtGState << /GS1 %d 0 R >> /XObject << /L %d 0 R >> >>", gs_sm, leaf_form),
+		transmute([]u8)string("/GS1 gs 0 0 1 rg /L Do"),
+	)
+	cs2 := "1 0 0 rg 0 0 100 100 re f /Outer Do"
+	cs2_id := builder_add_stream(&b2, "", transmute([]u8)cs2)
+	data2 := build_single_page_pdf(&b2, "[0 0 100 100]", fmt.tprintf("/XObject << /Outer %d 0 R >>", outer_form), fmt.tprintf("%d 0 R", cs2_id))
+	defer delete(data2)
+
+	doc2, derr2 := pdf.open_bytes(data2)
+	testing.expect_value(t, derr2, pdf.Error.None)
+	defer pdf.close(&doc2)
+
+	fb2: raster.Framebuffer
+	_, rerr2 := engine.render_page_index(&doc2, 0, &fb2, opts)
+	testing.expect_value(t, rerr2, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb2)
+
+	// SMask G (white=1.0) allowed outer blue /L Do to composite over red backdrop -> blue!
+	p2 := px_rgba(&fb2, 32, 32)
+	testing.expectf(t, p2[2] >= 250 && p2[0] <= 5, "mascara_misma SMask calling outer Form rendered blue, got %v", p2)
+
+	// 3. mascara_cmyk: 4-component CMYK /BC [0 1 1 0] (pure red in CMYK -> RGB (1,0,0) -> Y=0.30, NOT RGB (0,1,1) -> Y=0.70)
+	b3: Test_Pdf_Builder
+	builder_init(&b3)
+	defer builder_destroy(&b3)
+
+	sm_cmyk_g := builder_add_stream(
+		&b3,
+		"/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceCMYK >>",
+		transmute([]u8)string("0 1 1 0 k 0 0 50 100 re f"),
+	)
+	gs_cmyk := builder_add_obj(&b3, fmt.tprintf("<< /Type /ExtGState /SMask << /S /Luminosity /BC [0 1 1 0] /G %d 0 R >> >>", sm_cmyk_g))
+	cs3 := "0 0 0 rg 0 0 100 100 re f /GS1 gs 1 1 1 rg 0 0 100 100 re f"
+	cs3_id := builder_add_stream(&b3, "", transmute([]u8)cs3)
+	data3 := build_single_page_pdf(&b3, "[0 0 100 100]", fmt.tprintf("/ExtGState << /GS1 %d 0 R >>", gs_cmyk), fmt.tprintf("%d 0 R", cs3_id))
+	defer delete(data3)
+
+	doc3, derr3 := pdf.open_bytes(data3)
+	testing.expect_value(t, derr3, pdf.Error.None)
+	defer pdf.close(&doc3)
+
+	fb3: raster.Framebuffer
+	_, rerr3 := engine.render_page_index(&doc3, 0, &fb3, opts)
+	testing.expect_value(t, rerr3, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb3)
+
+	// Left half (drawn CMYK red -> Y ~ 0.30 -> ~76) and right half (BC [0 1 1 0] -> Y ~ 0.30 -> ~76)
+	p3_l := px_rgba(&fb3, 16, 32)
+	p3_r := px_rgba(&fb3, 48, 32)
+	testing.expectf(t, p3_l[0] >= 65 && p3_l[0] <= 90, "CMYK SMask painted region luminosity ~0.30 (~76), got %v", p3_l)
+	testing.expectf(t, p3_r[0] >= 65 && p3_r[0] <= 90, "CMYK BC [0 1 1 0] backdrop luminosity ~0.30 (~76), got %v", p3_r)
+}
+
