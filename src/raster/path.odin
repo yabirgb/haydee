@@ -442,7 +442,7 @@ analyze_dash_pattern :: proc(style: Stroke_Style, ctm_scale: f64) -> Dash_Metric
 
 	fraction := clamp(eff_on_sum / period, 0.0, 1.0)
 	period_dev := period * max(ctm_scale, 0.0)
-	if eff_off_sum <= 1e-18 && (on_sum > 0.0 || style.line_cap == .Round) {
+	if eff_off_sum <= 1e-18 && period_dev < SUBPIXEL_DASH_THRESHOLD && (on_sum > 0.0 || style.line_cap == .Round) {
 		return Dash_Metrics{
 			has_dash    = true,
 			on_sum      = period,
@@ -929,13 +929,61 @@ emit_dashed_subpath :: proc(
 		dash_rem = pat_buf[dash_idx]
 	}
 
-	// Check segment count against safety cap so adversarial lines cannot hang
+	segment_band_t_range :: #force_inline proc "contextless" (ay, by, y_lo, y_hi: f64) -> (t0, t1: f64, visible: bool) {
+		if max(ay, by) < y_lo || min(ay, by) > y_hi {
+			return 0.0, 0.0, false
+		}
+		t0 = 0.0
+		t1 = 1.0
+		dy_dev := by - ay
+		if abs(dy_dev) > 1e-12 {
+			ta := (y_lo - ay) / dy_dev
+			tb := (y_hi - ay) / dy_dev
+			t0 = max(0.0, min(ta, tb))
+			t1 = min(1.0, max(ta, tb))
+		}
+		return t0, t1, t1 > t0 + 1e-12
+	}
+
+	advance_dash_state :: #force_inline proc "contextless" (
+		dist: f64,
+		period: f64,
+		pat_buf: []f64,
+		pat_len: int,
+		dash_idx: ^int,
+		dash_rem: ^f64,
+	) {
+		adv := math.mod(dist, period)
+		for adv > 0.0 {
+			if adv < dash_rem^ {
+				dash_rem^ -= adv
+				break
+			}
+			adv -= dash_rem^
+			dash_idx^ = (dash_idx^ + 1) % pat_len
+			dash_rem^ = pat_buf[dash_idx^]
+		}
+	}
+
+	// Check clipped-to-band segment piece count against safety cap so adversarial lines cannot hang
+	// while huge off-band dashed paths (e.g. abismo) still render exact dashes in visible bands.
 	total_len := 0.0
+	visible_len := 0.0
+	dev_margin := dev_radius * max(style.miter_limit, 1.0) + 2.0
+	y_lo := -dev_margin
+	y_hi := band_h + dev_margin
 	seg_count := len(pts) if closed else (len(pts) - 1)
 	for i in 0..<seg_count {
 		a := pts[i]
 		b := pts[(i + 1) % len(pts)]
-		total_len += math.hypot(b.x - a.x, b.y - a.y)
+		sl := math.hypot(b.x - a.x, b.y - a.y)
+		total_len += sl
+		ay := (a.y if in_device_space else (ctm.b * a.x + ctm.d * a.y + ctm.f)) - band_y0
+		by := (b.y if in_device_space else (ctm.b * b.x + ctm.d * b.y + ctm.f)) - band_y0
+		t0, t1, vis := segment_band_t_range(ay, by, y_lo, y_hi)
+		if vis {
+			visible_len += (t1 - t0) * sl
+		}
 	}
 	if total_len <= 1e-12 {
 		if (dash_idx & 1) == 0 && style.line_cap == .Round {
@@ -944,7 +992,7 @@ emit_dashed_subpath :: proc(
 		return false
 	}
 
-	est_pieces := total_len / dm.period
+	est_pieces := visible_len / dm.period
 	if est_pieces > f64(MAX_DASH_SEGMENTS) {
 		stroke_polyline_segments(edges, pts, closed, radius, dev_radius, style, ctm, band_x0, band_y0, band_w, band_h, in_device_space)
 		return true
@@ -957,8 +1005,6 @@ emit_dashed_subpath :: proc(
 		append(&cur_dash, pts[0])
 	}
 
-	dev_margin := dev_radius * max(style.miter_limit, 1.0) + 2.0
-
 	for i in 0..<seg_count {
 		a := pts[i]
 		b := pts[(i + 1) % len(pts)]
@@ -969,34 +1015,35 @@ emit_dashed_subpath :: proc(
 			continue
 		}
 
-		// O(1) dash state advance when the entire segment lies strictly outside this band
 		ay := (a.y if in_device_space else (ctm.b * a.x + ctm.d * a.y + ctm.f)) - band_y0
 		by := (b.y if in_device_space else (ctm.b * b.x + ctm.d * b.y + ctm.f)) - band_y0
-		if max(ay, by) < -dev_margin || min(ay, by) > band_h + dev_margin {
+		t0, t1, vis := segment_band_t_range(ay, by, y_lo, y_hi)
+		if !vis {
 			if len(cur_dash) >= 2 {
 				stroke_polyline_segments(edges, cur_dash[:], false, radius, dev_radius, style, ctm, band_x0, band_y0, band_w, band_h, in_device_space)
 			}
 			clear(&cur_dash)
-
-			adv := math.mod(seg_len, dm.period)
-			for adv > 0.0 {
-				if adv < dash_rem {
-					dash_rem -= adv
-					adv = 0.0
-					break
-				}
-				adv -= dash_rem
-				dash_idx = (dash_idx + 1) % pat_len
-				dash_rem = pat_buf[dash_idx]
-			}
+			advance_dash_state(seg_len, dm.period, pat_buf[:], pat_len, &dash_idx, &dash_rem)
 			if (dash_idx & 1) == 0 {
 				append(&cur_dash, b)
 			}
 			continue
 		}
 
-		pos := 0.0
-		for pos < seg_len - 1e-12 {
+		pos := t0 * seg_len
+		end_pos := t1 * seg_len
+		if t0 > 1e-12 {
+			if len(cur_dash) >= 2 {
+				stroke_polyline_segments(edges, cur_dash[:], false, radius, dev_radius, style, ctm, band_x0, band_y0, band_w, band_h, in_device_space)
+			}
+			clear(&cur_dash)
+			advance_dash_state(pos, dm.period, pat_buf[:], pat_len, &dash_idx, &dash_rem)
+			if (dash_idx & 1) == 0 {
+				append(&cur_dash, gfx.Vec2{a.x + seg_dx * t0, a.y + seg_dy * t0})
+			}
+		}
+
+		for pos < end_pos - 1e-12 {
 			for dash_rem <= 1e-12 {
 				if (dash_idx & 1) == 0 && len(cur_dash) >= 2 {
 					stroke_polyline_segments(edges, cur_dash[:], false, radius, dev_radius, style, ctm, band_x0, band_y0, band_w, band_h, in_device_space)
@@ -1015,7 +1062,7 @@ emit_dashed_subpath :: proc(
 				}
 			}
 
-			rem_seg := seg_len - pos
+			rem_seg := end_pos - pos
 			step := min(rem_seg, dash_rem)
 			pos += step
 			dash_rem -= step
@@ -1041,9 +1088,20 @@ emit_dashed_subpath :: proc(
 				}
 				dash_idx = (dash_idx + 1) % pat_len
 				dash_rem = pat_buf[dash_idx]
-				if (dash_idx & 1) == 0 && pos < seg_len - 1e-12 {
+				if (dash_idx & 1) == 0 && pos < end_pos - 1e-12 {
 					append(&cur_dash, pt)
 				}
+			}
+		}
+
+		if t1 < 1.0 - 1e-12 {
+			if len(cur_dash) >= 2 {
+				stroke_polyline_segments(edges, cur_dash[:], false, radius, dev_radius, style, ctm, band_x0, band_y0, band_w, band_h, in_device_space)
+			}
+			clear(&cur_dash)
+			advance_dash_state((1.0 - t1) * seg_len, dm.period, pat_buf[:], pat_len, &dash_idx, &dash_rem)
+			if (dash_idx & 1) == 0 {
+				append(&cur_dash, b)
 			}
 		}
 	}

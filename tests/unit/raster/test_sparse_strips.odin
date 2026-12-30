@@ -1752,3 +1752,127 @@ test_hostil_trazos_anchos_40k_wide_strokes :: proc(t: ^testing.T) {
 	c := (250 * W + 250) * 4
 	testing.expect(t, fb.pixels[c + 0] > 240 && fb.pixels[c + 1] < 5 && fb.pixels[c + 2] < 5)
 }
+
+@(test)
+test_babel_deep_42_level_nested_pattern :: proc(t: ^testing.T) {
+	W :: 32
+	H :: 32
+	pb: raster.Path_Builder
+	raster.path_builder_init(&pb); defer raster.path_builder_destroy(&pb)
+	raster.path_rect(&pb, 0, 0, 1, 1)
+	p_unit := raster.path_builder_as_path(&pb)
+
+	pb_full: raster.Path_Builder
+	raster.path_builder_init(&pb_full); defer raster.path_builder_destroy(&pb_full)
+	raster.path_rect(&pb_full, 0, 0, f64(W), f64(H))
+	p_full := raster.path_builder_as_path(&pb_full)
+
+	// 42-level nested subpixel pattern chain (scale 1e-42 at leaf)
+	LEVELS :: 42
+	pats := make([]raster.Tiling_Pattern_Desc, LEVELS)
+	defer delete(pats)
+	cmds_storage := make([][1]raster.Render_Cmd, LEVELS)
+	defer delete(cmds_storage)
+
+	// Leaf (level 0): solid green 1x1 cell scaled to 1e-42
+	leaf_s := 1e-42
+	pb_leaf: raster.Path_Builder
+	raster.path_builder_init(&pb_leaf); defer raster.path_builder_destroy(&pb_leaf)
+	raster.path_rect(&pb_leaf, 0, 0, leaf_s, leaf_s)
+	p_leaf := raster.path_builder_as_path(&pb_leaf)
+
+	cmds_storage[0][0] = raster.Render_Cmd{
+		kind  = .Fill_Path,
+		path  = p_leaf,
+		rule  = .Non_Zero,
+		ctm   = gfx.MATRIX_IDENTITY,
+		color = {0, 1, 0, 1},
+	}
+	pats[0] = raster.Tiling_Pattern_Desc{
+		id          = 1000,
+		paint_type  = .Colored,
+		tiling_type = 1,
+		bbox        = {0, 0, leaf_s, leaf_s},
+		x_step      = leaf_s,
+		y_step      = leaf_s,
+		pat_matrix  = gfx.MATRIX_IDENTITY,
+		cmds        = cmds_storage[0][:],
+	}
+
+	for lvl in 1..<LEVELS {
+		cmds_storage[lvl][0] = raster.Render_Cmd{
+			kind                 = .Fill_Pattern,
+			path                 = p_unit,
+			rule                 = .Non_Zero,
+			ctm                  = gfx.MATRIX_IDENTITY,
+			color                = {0, 0, 0, 1},
+			pattern              = &pats[lvl - 1],
+			has_pattern_base_ctm = true,
+			pattern_base_ctm     = gfx.MATRIX_IDENTITY,
+		}
+		pats[lvl] = raster.Tiling_Pattern_Desc{
+			id          = u64(1000 + lvl),
+			paint_type  = .Colored,
+			tiling_type = 1,
+			bbox        = {0, 0, 1, 1},
+			x_step      = 1,
+			y_step      = 1,
+			pat_matrix  = scale_translate(0.1, 0.1, 0, 0),
+			cmds        = cmds_storage[lvl][:],
+		}
+	}
+
+	fb: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	_, err := raster.render_bands_parallel(&fb, []raster.Render_Cmd{{
+		kind                 = .Fill_Pattern,
+		path                 = p_full,
+		rule                 = .Non_Zero,
+		ctm                  = gfx.MATRIX_IDENTITY,
+		color                = {0, 0, 0, 1},
+		pattern              = &pats[LEVELS - 1],
+		has_pattern_base_ctm = true,
+		pattern_base_ctm     = gfx.MATRIX_IDENTITY,
+	}}, raster.Band_Config{band_height = 16, thread_count = 2, clear_color = {1, 1, 1, 1}})
+	testing.expect_value(t, err, raster.Render_Error.None)
+	c := (16 * W + 16) * 4
+	testing.expect(t, fb.pixels[c + 1] > 240 && fb.pixels[c + 0] < 15 && fb.pixels[c + 2] < 15)
+}
+
+@(test)
+test_abismo_large_dashed_subpath_band_culled :: proc(t: ^testing.T) {
+	W :: 64
+	H :: 64
+	// Huge dashed rectangle: total perimeter > 100,000 * period (would hit MAX_DASH_SEGMENTS),
+	// but only 2 vertical edges pass through [0..64, 0..64], so dashes MUST remain visible (not solid).
+	pb: raster.Path_Builder
+	raster.path_builder_init(&pb); defer raster.path_builder_destroy(&pb)
+	raster.path_move_to(&pb, 16, 10)
+	raster.path_line_to(&pb, 16, 1_500_000)
+	raster.path_line_to(&pb, 48, 1_500_000)
+	raster.path_line_to(&pb, 48, 10)
+	p := raster.path_builder_as_path(&pb)
+
+	dashes := []f64{8.0, 8.0}
+	fb: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	_, err := raster.render_bands_parallel(&fb, []raster.Render_Cmd{{
+		kind  = .Stroke_Path,
+		path  = p,
+		ctm   = gfx.MATRIX_IDENTITY,
+		color = {0, 0, 1, 1},
+		stroke_style = {line_width = 4.0, line_cap = .Butt, line_join = .Miter, miter_limit = 10, dash_pattern = dashes, dash_phase = 0},
+	}}, raster.Band_Config{band_height = 32, thread_count = 2, clear_color = {1, 1, 1, 1}})
+	testing.expect_value(t, err, raster.Render_Error.None)
+
+	// y=14 is inside first ON dash [10..18] -> blue
+	on_off := (14 * W + 16) * 4
+	testing.expect(t, fb.pixels[on_off + 2] > 240 && fb.pixels[on_off + 0] < 15)
+	// y=22 is inside first OFF gap [18..26] -> white paper (not solid fallback!)
+	off_off := (22 * W + 16) * 4
+	testing.expect(t, fb.pixels[off_off + 0] > 240 && fb.pixels[off_off + 1] > 240 && fb.pixels[off_off + 2] > 240)
+}

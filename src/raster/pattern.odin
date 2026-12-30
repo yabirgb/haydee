@@ -9,7 +9,7 @@ import gfx "../gfx"
 MAX_PATTERN_DEPTH            :: 128
 MAX_PATTERN_TILES_PER_AXIS   :: 16384
 MAX_PATTERN_TILES_PER_BAND   :: 4096
-MAX_PATTERN_CALLS_PER_BAND   :: 4096
+MAX_PATTERN_CALLS_PER_BAND   :: 16384
 MAX_BAND_PATTERN_CACHE_BYTES :: 16 * 1024 * 1024
 SUBPIXEL_PATTERN_THRESHOLD   :: 0.25
 SUBPIXEL_CELL_SAMPLE_RES     :: 32
@@ -159,13 +159,14 @@ make_band_pattern_key :: proc "contextless" (
 
 @(private)
 Pattern_Exec_Ctx :: struct {
-	cache:         ^Pattern_Measure_Cache,
-	band_memo:     ^Band_Pattern_Memo,
-	call_count:    ^int,
-	visited_ids:   [MAX_PATTERN_DEPTH]u64,
-	depth:         int,
-	uncolored_rgb: [3]f64,
-	is_uncolored:  bool,
+	cache:             ^Pattern_Measure_Cache,
+	band_memo:         ^Band_Pattern_Memo,
+	call_count:        ^int,
+	visited_ids:       [MAX_PATTERN_DEPTH]u64,
+	depth:             int,
+	uncolored_rgb:     [3]f64,
+	is_uncolored:      bool,
+	in_converged_eval: bool,
 }
 
 @(private)
@@ -187,14 +188,15 @@ pattern_is_active_cycle :: proc "contextless" (ctx: ^Pattern_Exec_Ctx, id: u64) 
 }
 
 @(private)
-pattern_is_subpixel :: proc "contextless" (pat: ^Tiling_Pattern_Desc, pat_to_dev: gfx.Matrix_2D) -> bool {
+pattern_is_subpixel :: proc "contextless" (pat: ^Tiling_Pattern_Desc, pat_to_dev: gfx.Matrix_2D, in_converged := false) -> bool {
 	sx := abs(pat.x_step)
 	sy := abs(pat.y_step)
 	vx := gfx.matrix_transform_vector(pat_to_dev, gfx.Vec2{sx, 0.0})
 	vy := gfx.matrix_transform_vector(pat_to_dev, gfx.Vec2{0.0, sy})
 	w_px := math.hypot(vx.x, vx.y)
 	h_px := math.hypot(vy.x, vy.y)
-	return w_px < SUBPIXEL_PATTERN_THRESHOLD && h_px < SUBPIXEL_PATTERN_THRESHOLD
+	thresh := 4.0 if in_converged else SUBPIXEL_PATTERN_THRESHOLD
+	return w_px < thresh && h_px < thresh
 }
 
 // pattern_converged_measure evaluates the area-weighted average premultiplied color + alpha
@@ -222,7 +224,7 @@ pattern_converged_measure :: proc(
 	bbox := gfx.rect_normalize(pat.bbox)
 	bw_pat := bbox.x1 - bbox.x0
 	bh_pat := bbox.y1 - bbox.y0
-	if sx <= 1e-12 || sy <= 1e-12 || bw_pat <= 1e-12 || bh_pat <= 1e-12 {
+	if sx <= 1e-300 || sy <= 1e-300 || bw_pat <= 1e-300 || bh_pat <= 1e-300 {
 		return gfx.RGBA_F64{0, 0, 0, 0}
 	}
 	if !gfx.is_finite_f64(bw_pat) || !gfx.is_finite_f64(bh_pat) || bw_pat > 1e15 || bh_pat > 1e15 {
@@ -255,6 +257,7 @@ pattern_converged_measure :: proc(
 	sub_ctx := ctx^
 	sub_ctx.visited_ids[sub_ctx.depth] = eff_id
 	sub_ctx.depth += 1
+	sub_ctx.in_converged_eval = true
 	if pat.paint_type == .Uncolored {
 		sub_ctx.is_uncolored = true
 		sub_ctx.uncolored_rgb = {1.0, 1.0, 1.0}
@@ -281,7 +284,7 @@ pattern_converged_measure :: proc(
 		sum_b += f64(p.b)
 		sum_a += f64(p.a)
 	}
-	area_ratio := (bw_pat * bh_pat) / (sx * sy)
+	area_ratio := (bw_pat / sx) * (bh_pat / sy)
 	inv_n := area_ratio / f64(RES * RES)
 	raw_a := sum_a * inv_n
 	avg_a := gfx.clamp01(raw_a)
@@ -296,7 +299,6 @@ pattern_converged_measure :: proc(
 			a = avg_a,
 		}
 	}
-
 	pattern_cache_store(ctx.cache, eff_id, level, result)
 	return result
 }
@@ -446,7 +448,7 @@ render_pattern_fill_onto_surface :: proc(
 	bbox := gfx.rect_normalize(pat.bbox)
 	sx := abs(pat.x_step)
 	sy := abs(pat.y_step)
-	if gfx.rect_is_empty(bbox) || sx <= 1e-12 || sy <= 1e-12 {
+	if gfx.rect_is_empty(bbox) || sx <= 1e-300 || sy <= 1e-300 {
 		return
 	}
 
@@ -501,7 +503,7 @@ render_pattern_fill_onto_surface :: proc(
 	}
 
 	// Subpixel measure convergence fast path
-	if pattern_is_subpixel(pat, pat_to_dev) {
+	if pattern_is_subpixel(pat, pat_to_dev, ctx.in_converged_eval) {
 		conv := pattern_converged_measure(pat, u32(ctx.depth), ctx, arena, scratch_arena)
 		if conv.a <= 0.0 && !dst_surf.knockout {
 			return
@@ -647,6 +649,7 @@ render_pattern_fill_onto_surface :: proc(
 	sub_ctx := ctx^
 	sub_ctx.visited_ids[sub_ctx.depth] = eff_id
 	sub_ctx.depth += 1
+	sub_ctx.in_converged_eval = true
 	if is_uncol {
 		sub_ctx.is_uncolored = true
 		sub_ctx.uncolored_rgb = uncol_rgb
