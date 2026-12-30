@@ -144,6 +144,7 @@ Engine_State_Frame :: struct {
 	smask_id:           u64,
 	raster_smask_id:    u64,
 	smask_dict:         pdf.Dict,
+	smask_ctm:          gfx.Matrix_2D,
 	tr_fn:              ^Pdf_Function,
 	cur_font:           ^font.Resolved_Font,
 }
@@ -1824,6 +1825,7 @@ apply_extgstate :: proc(eng: ^Engine_Context, gs_name: string) {
 			ef.has_smask = false
 			ef.smask_id = 0
 			ef.smask_dict = {}
+			ef.smask_ctm = gfx.MATRIX_IDENTITY
 			gs.soft_mask = nil
 		} else if sm_res, _, ok_sm := resolve_to_arena(eng, c.smask_obj); ok_sm {
 			if sm_dict, is_smd := sm_res.(pdf.Dict); is_smd {
@@ -1834,6 +1836,7 @@ apply_extgstate :: proc(eng: ^Engine_Context, gs_name: string) {
 					ef.smask_id = eng.next_smask_id
 					eng.next_smask_id += 1
 					ef.smask_dict = sm_dict
+					ef.smask_ctm = gs.ctm
 				}
 			}
 		}
@@ -2170,11 +2173,11 @@ ensure_smask_synced :: proc(eng: ^Engine_Context) {
 		return
 	}
 	ef.raster_smask_id = ef.smask_id
-	apply_extgstate_smask(eng, ef.smask_dict)
+	apply_extgstate_smask(eng, ef.smask_dict, ef.smask_ctm)
 }
 
 @(private)
-apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
+apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict, smask_ctm: gfx.Matrix_2D) {
 	s_name, has_s := pdf.dict_get_name(sm_dict, "S")
 	if !has_s || (s_name != "Alpha" && s_name != "Luminosity") {
 		return
@@ -2260,12 +2263,23 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 	eng.subpath_start = {}
 	eng.has_cur_pt = false
 	eng.pending_clip = .None
+	// ISO 32000-1 §11.6.5.2: evaluate /G in the coordinate system active when `gs` set /SMask,
+	// with all other graphics state parameters initialized to defaults (no outer clip/alpha/blend/smask).
+	saved_gs := gfx.gstate_current(&eng.gstate_stack)^
+	saved_ef := eng.eng_frames[len(eng.eng_frames) - 1]
+	sm_bbox := gfx.Rect_F64{eng.ledger.bounds.x0, eng.ledger.bounds.y0, eng.ledger.bounds.x1, eng.ledger.bounds.y1} if eng.ledger != nil else gfx.RECT_INFINITE
+	sm_gs := gfx.graphics_state_default(sm_bbox)
+	sm_gs.ctm = smask_ctm
+	gfx.gstate_current(&eng.gstate_stack)^ = sm_gs
+	eng.eng_frames[len(eng.eng_frames) - 1] = Engine_State_Frame{}
 	g_resolved, g_owner, ok_gr := resolve_to_arena(eng, g_obj)
 	if ok_gr {
 		if g_stm, is_stm := g_resolved.(pdf.Stream_Ref); is_stm {
 			exec_form_xobject(eng, g_stm, g_owner, force_no_group = true)
 		}
 	}
+	gfx.gstate_current(&eng.gstate_stack)^ = saved_gs
+	eng.eng_frames[len(eng.eng_frames) - 1] = saved_ef
 	raster.path_builder_destroy(&eng.path_builder)
 	eng.path_builder = saved_pb
 	eng.cur_pt = saved_cur_pt

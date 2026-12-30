@@ -1653,3 +1653,46 @@ test_polish_babel_substep_pattern_e_recambio_and_premul_form_bilerp :: proc(t: ^
 		"Premultiplied bilinear Form cache blends cleanly over white without black fringe, got %v", mid_px)
 }
 
+@(test)
+test_smask_uses_gs_time_ctm :: proc(t: ^testing.T) {
+	// ISO 32000-1 §11.6.5.2: /SMask /G must be evaluated using the CTM active when `gs`
+	// was executed, NOT a subsequent `cm` applied before painting.
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// SMask /G is defined in page space: white left half [0..50] x [0..100], black right half.
+	sm_form := builder_add_stream(
+		&b,
+		"/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray /I true >>",
+		transmute([]u8)string("1 g 0 0 50 100 re f"),
+	)
+	gs_id := builder_add_obj(&b, fmt.tprintf("<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G %d 0 R >> >>", sm_form))
+
+	// Red background, then set /M0 gs at identity CTM, THEN translate by (+50, 0) via `cm`,
+	// and paint a blue rectangle covering [-50..50] in local space (= [0..100] in page space).
+	// If /G erroneously used post-`cm` CTM, the mask would shift to [50..100] instead of [0..50].
+	cs := "1 0 0 rg 0 0 100 100 re f q /M0 gs 1 0 0 1 50 0 cm 0 0 1 rg -50 0 100 100 re f Q"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", fmt.tprintf("/ExtGState << /M0 %d 0 R >>", gs_id), fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	// Left half [0..50] is inside /M0 -> blue; right half [50..100] is outside /M0 -> red.
+	left_px := px_rgba(&fb, 16, 32)
+	right_px := px_rgba(&fb, 48, 32)
+	testing.expectf(t, left_px[2] >= 250 && left_px[0] <= 5, "Left half inside gs-time SMask must be blue, got %v", left_px)
+	testing.expectf(t, right_px[0] >= 250 && right_px[2] <= 5, "Right half outside gs-time SMask must stay red, got %v", right_px)
+}
+
