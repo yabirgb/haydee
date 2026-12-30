@@ -122,64 +122,6 @@ framebuffer_destroy :: proc(fb: ^Framebuffer, allocator := context.allocator) {
 }
 
 @(private)
-cmd_dev_bbox_for_ctm :: proc(cmd: Render_Cmd, eff_ctm: gfx.Matrix_2D, pre_bbox: ^gfx.Rect_F64 = nil) -> (dbb: gfx.Rect_F64, ok: bool) {
-	is_sh_shape := cmd.kind == .Fill_Shading && cmd.has_shading_shape
-	if cmd.kind != .Fill_Path && cmd.kind != .Stroke_Path && cmd.kind != .Clip_Path && cmd.kind != .Fill_Pattern && !is_sh_shape {
-		return gfx.RECT_EMPTY, false
-	}
-	if len(cmd.path.points) == 0 {
-		return gfx.RECT_EMPTY, false
-	}
-	bbox := pre_bbox^ if pre_bbox != nil else path_compute_bbox(cmd.path)
-	if bbox.x1 < bbox.x0 || bbox.y1 < bbox.y0 {
-		return gfx.RECT_EMPTY, false
-	}
-	if (cmd.kind == .Fill_Path || cmd.kind == .Fill_Pattern || is_sh_shape) && (bbox.x1 <= bbox.x0 || bbox.y1 <= bbox.y0) {
-		return gfx.RECT_EMPTY, false
-	}
-	c0 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{bbox.x0, bbox.y0})
-	c1 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{bbox.x1, bbox.y0})
-	c2 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{bbox.x0, bbox.y1})
-	c3 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{bbox.x1, bbox.y1})
-	out := gfx.Rect_F64{
-		min(min(c0.x, c1.x), min(c2.x, c3.x)),
-		min(min(c0.y, c1.y), min(c2.y, c3.y)),
-		max(max(c0.x, c1.x), max(c2.x, c3.x)),
-		max(max(c0.y, c1.y), max(c2.y, c3.y)),
-	}
-	if cmd.kind == .Stroke_Path {
-		scale := max(gfx.matrix_max_scale(eff_ctm), 1.0)
-		w := max(cmd.stroke_style.line_width, 1.0)
-		miter := max(cmd.stroke_style.miter_limit, 1.0)
-		margin := 0.5 * w * scale * miter + 2.0
-		out.x0 -= margin
-		out.y0 -= margin
-		out.x1 += margin
-		out.y1 += margin
-	}
-	return out, true
-}
-
-@(private)
-cmd_band_intersects :: proc(cmd: Render_Cmd, eff_ctm: gfx.Matrix_2D, band_y0, band_y1, band_w: f64, pre_bbox: ^gfx.Rect_F64 = nil) -> bool {
-	is_sh_shape := cmd.kind == .Fill_Shading && cmd.has_shading_shape
-	if cmd.kind != .Fill_Path && cmd.kind != .Stroke_Path && cmd.kind != .Clip_Path && cmd.kind != .Fill_Pattern && !is_sh_shape {
-		return true
-	}
-	dev_bbox, ok_bb := cmd_dev_bbox_for_ctm(cmd, eff_ctm, pre_bbox)
-	if !ok_bb {
-		return cmd.kind == .Clip_Path
-	}
-	if dev_bbox.y1 <= band_y0 || dev_bbox.y0 >= band_y1 {
-		return cmd.kind == .Clip_Path
-	}
-	if cmd.kind == .Stroke_Path && (dev_bbox.x0 >= band_w || dev_bbox.x1 <= 0.0) {
-		return false
-	}
-	return true
-}
-
-@(private)
 is_axis_aligned_rect_path :: proc(path: Path, ctm: gfx.Matrix_2D) -> (r: gfx.Rect_F64, ok: bool) {
 	if abs(ctm.b) > 1e-12 || abs(ctm.c) > 1e-12 {
 		return {}, false
@@ -211,12 +153,6 @@ is_axis_aligned_rect_path :: proc(path: Path, ctm: gfx.Matrix_2D) -> (r: gfx.Rec
 MAX_SMASK_DEPTH :: 16
 
 @(private)
-Band_State_Stack_Frame :: struct {
-	has_smask: bool,
-	smask_cov: []f32,
-}
-
-@(private)
 Exec_Layer :: struct {
 	surf_stack:         [dynamic]Pooled_Surface,
 	clip_state:         ^Band_Clip_State,
@@ -225,6 +161,80 @@ Exec_Layer :: struct {
 	group_saved_smasks: [dynamic]^SMask_Ref,
 	active_smask_ref:   ^SMask_Ref,
 	smask_desc:         gfx.Soft_Mask,
+}
+
+@(private)
+Lattice_Index_Key :: struct {
+	shading_ptr: rawptr,
+	sh_to_dev:   gfx.Matrix_2D,
+}
+
+@(private)
+Lattice_Band_Cache :: struct {
+	indices: map[Lattice_Index_Key]int,
+	items:   [dynamic]Lattice_Row_Index,
+}
+
+@(private)
+destroy_lattice_cache :: proc(cache: ^Lattice_Band_Cache) {
+	if cache == nil {
+		return
+	}
+	for &item in cache.items {
+		destroy_lattice_row_index(&item)
+	}
+	delete(cache.items)
+	delete(cache.indices)
+	cache^ = {}
+}
+
+@(private)
+build_lattice_cache_for_soa :: proc(hot: ^Hot_Cmd_SoA, cold: ^Cold_Cmd_Payloads) -> Lattice_Band_Cache {
+	cache := Lattice_Band_Cache{}
+	if hot == nil || cold == nil || hot.count <= 0 {
+		return cache
+	}
+	kinds := hot.kinds
+	flags := hot.flags
+	pids  := hot.payload_ids
+	cids  := hot.ctm_ids
+	for i in 0..<hot.count {
+		if kinds[i] != .Fill_Shading {
+			continue
+		}
+		draw := &cold.draws[pids[i]]
+		if draw.shading == nil || draw.shading.shading_type != .Lattice_Gouraud {
+			continue
+		}
+		sh_ctm: gfx.Matrix_2D
+		if hot_flag_has(flags[i], .Has_Shading_Shape) {
+			sh_ctm = draw.pattern_base_ctm if hot_flag_has(flags[i], .Has_Pattern_Base_Ctm) else gfx.MATRIX_IDENTITY
+		} else {
+			sh_ctm = cold.ctms[cids[i]]
+		}
+		key := Lattice_Index_Key{shading_ptr = rawptr(draw.shading), sh_to_dev = sh_ctm}
+		if key in cache.indices {
+			continue
+		}
+		idx, err := build_lattice_row_index(draw.shading, sh_ctm, context.allocator)
+		if err == .None {
+			slot := len(cache.items)
+			append(&cache.items, idx)
+			cache.indices[key] = slot
+		}
+	}
+	return cache
+}
+
+@(private)
+lookup_lattice_index :: proc(cache: ^Lattice_Band_Cache, sh: ^Shading_Desc, sh_ctm: gfx.Matrix_2D) -> ^Lattice_Row_Index {
+	if cache == nil || len(cache.indices) == 0 || sh == nil {
+		return nil
+	}
+	if slot, ok := cache.indices[Lattice_Index_Key{shading_ptr = rawptr(sh), sh_to_dev = sh_ctm}]; ok {
+		return &cache.items[slot]
+	}
+	return nil
 }
 
 @(private)
@@ -248,15 +258,14 @@ clip_intersect_surf_window :: proc(win: Surf_Window, clip: ^Band_Clip_State) -> 
 }
 
 @(private)
-exec_single_draw_cmd :: proc(
-	cmd: Render_Cmd,
+exec_single_draw_cmd_soa :: proc(
+	hot: ^Hot_Cmd_SoA,
+	cold: ^Cold_Cmd_Payloads,
 	cmd_idx: int,
 	cur_frame: ^Pooled_Surface,
 	cur_clip: ^Band_Clip_State,
 	cur_smask: ^SMask_Ref,
 	parent_ctm: gfx.Matrix_2D,
-	eff_ctm: gfx.Matrix_2D,
-	eff_color: gfx.RGBA_F64,
 	band_y0_i, band_w, band_h: int,
 	scratch: ^Scanline_Scratch,
 	strips: ^Sparse_Strip_Band,
@@ -267,34 +276,51 @@ exec_single_draw_cmd :: proc(
 	pat_ctx: ^Pattern_Exec_Ctx,
 	arena: ^virtual.Arena,
 	scratch_arena: ^virtual.Arena,
-	pre_bb: ^gfx.Rect_F64,
-	meta: ^Shortcut_Cmd_Meta,
 	conflate: ^Subpixel_Conflation_Buf = nil,
+	lattice_cache: ^Lattice_Band_Cache = nil,
 ) {
+	if cur_clip.kind == .Empty || surf_window_empty(cur_frame.win) {
+		return
+	}
+
+	kind   := hot.kinds[cmd_idx]
+	dev_bb := hot.bboxes[cmd_idx]
+	flags  := hot.flags[cmd_idx]
 	band_y0 := f64(band_y0_i)
 	band_y1 := f64(band_y0_i + band_h)
-	surf_w := cur_frame.win.x1 - cur_frame.win.x0
-	allow_zero_ko := cur_frame.surf.knockout && !cmd.alpha_is_shape
 
-	#partial switch cmd.kind {
+	// Hot-only early band-row culling BEFORE touching cold draw payloads or CTM
+	if !hot_flag_has(flags, .Is_Unbounded) {
+		if gfx.rect_is_empty(dev_bb) || dev_bb.y1 <= band_y0 || dev_bb.y0 >= band_y1 {
+			return
+		}
+		if kind == .Stroke_Path && (dev_bb.x0 >= f64(band_w) || dev_bb.x1 <= 0.0) {
+			return
+		}
+	}
+
+	alpha_is_shape := hot_flag_has(flags, .Alpha_Is_Shape)
+	allow_zero_ko := cur_frame.surf.knockout && !alpha_is_shape
+	if cur_smask != nil && cur_smask.const_only && cur_smask.outside_val <= 0.0 && !allow_zero_ko {
+		return
+	}
+
+	draw := &cold.draws[hot.payload_ids[cmd_idx]]
+	eff_color := draw.color
+	if pat_ctx != nil && pat_ctx.is_uncolored {
+		eff_color.r = pat_ctx.uncolored_rgb[0]
+		eff_color.g = pat_ctx.uncolored_rgb[1]
+		eff_color.b = pat_ctx.uncolored_rgb[2]
+	}
+	if eff_color.a <= 0.0 && !allow_zero_ko {
+		return
+	}
+
+	eff_ctm := cold.ctms[hot.ctm_ids[cmd_idx]]
+	surf_w := cur_frame.win.x1 - cur_frame.win.x0
+
+	#partial switch kind {
 	case .Fill_Path:
-		if cur_clip.kind == .Empty || (eff_color.a <= 0.0 && !allow_zero_ko) || surf_window_empty(cur_frame.win) {
-			return
-		}
-		if cur_smask != nil && cur_smask.const_only && cur_smask.outside_val <= 0.0 && !allow_zero_ko {
-			return
-		}
-		dev_bb: gfx.Rect_F64
-		ok_bb := false
-		if meta != nil {
-			dev_bb = meta.dev_bbox
-			ok_bb = !gfx.rect_is_empty(dev_bb)
-		} else {
-			dev_bb, ok_bb = cmd_dev_bbox_for_ctm(cmd, eff_ctm, pre_bb)
-		}
-		if !ok_bb || dev_bb.y1 <= band_y0 || dev_bb.y0 >= band_y1 {
-			return
-		}
 		draw_win := clip_intersect_surf_window(cur_frame.win, cur_clip)
 		draw_win = surf_window_intersect(draw_win, Surf_Window{
 			x0 = int(math.floor(dev_bb.x0)),
@@ -306,32 +332,28 @@ exec_single_draw_cmd :: proc(
 			return
 		}
 
+		is_rect := hot_flag_has(flags, .Is_Rect)
 		subpixel_eligible := conflate != nil &&
 		                     !cur_frame.surf.knockout &&
-		                     cmd.blend_mode == .Normal &&
-		                     !cmd.alpha_is_shape &&
+		                     draw.blend_mode == .Normal &&
+		                     !alpha_is_shape &&
 		                     eff_color.a > 0.0 &&
 		                     (dev_bb.x1 - dev_bb.x0 < 1.5 || dev_bb.y1 - dev_bb.y0 < 1.5) &&
 		                     subpixel_conflate_ensure(conflate, band_w, band_h, virtual.arena_allocator(arena))
 
 		if subpixel_eligible {
 			subpixel_conflate_prepare_bbox(conflate, dev_bb, &cur_frame.surf, cur_frame.win)
-			if meta != nil && meta.is_rect {
-				r := meta.rect_dev
-				subpixel_conflate_add_rect(conflate, r.x0, r.y0 - band_y0, r.x1, r.y1 - band_y0, draw_win, cur_clip, cur_smask, eff_color)
-				return
-			}
-			if r, is_rect := is_axis_aligned_rect_path(cmd.path, eff_ctm); is_rect {
-				subpixel_conflate_add_rect(conflate, r.x0, r.y0 - band_y0, r.x1, r.y1 - band_y0, draw_win, cur_clip, cur_smask, eff_color)
+			if is_rect {
+				subpixel_conflate_add_rect(conflate, dev_bb.x0, dev_bb.y0 - band_y0, dev_bb.x1, dev_bb.y1 - band_y0, draw_win, cur_clip, cur_smask, eff_color)
 				return
 			}
 			clear(edges)
-			flatness := cmd.flatness if cmd.flatness > 0.0 else 1.0
-			flatten_path_to_band_edges(edges, cmd.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
+			flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+			flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
 			if len(edges^) == 0 {
 				return
 			}
-			rasterize_band_edges_window(edges^[:], cmd.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
+			rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 			subpixel_conflate_add_cov_window(conflate, cov_buf, draw_win, cur_clip, cur_smask, eff_color)
 			return
 		}
@@ -340,47 +362,23 @@ exec_single_draw_cmd :: proc(
 			subpixel_conflate_flush(conflate, &cur_frame.surf, cur_frame.win)
 		}
 
-		// Axis-aligned rect fast path directly into Sparse_Strip_Band (zero edges/scanline loops)
-		if meta != nil && meta.is_rect {
-			r := meta.rect_dev
-			sparse_strips_from_rect(strips, r.x0, r.y0 - band_y0, r.x1, r.y1 - band_y0, draw_win, cur_clip, 1.0)
-			sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, cmd.alpha_is_shape, cmd.blend_mode)
-			return
-		}
-		if r, is_rect := is_axis_aligned_rect_path(cmd.path, eff_ctm); is_rect {
-			sparse_strips_from_rect(strips, r.x0, r.y0 - band_y0, r.x1, r.y1 - band_y0, draw_win, cur_clip, 1.0)
-			sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, cmd.alpha_is_shape, cmd.blend_mode)
+		if is_rect {
+			sparse_strips_from_rect(strips, dev_bb.x0, dev_bb.y0 - band_y0, dev_bb.x1, dev_bb.y1 - band_y0, draw_win, cur_clip, 1.0)
+			sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, alpha_is_shape, draw.blend_mode)
 			return
 		}
 
 		clear(edges)
-		flatness := cmd.flatness if cmd.flatness > 0.0 else 1.0
-		flatten_path_to_band_edges(edges, cmd.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
+		flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+		flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
 		if len(edges^) == 0 {
 			return
 		}
-		rasterize_band_edges_window(edges^[:], cmd.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
+		rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 		sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
-		sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, cmd.alpha_is_shape, cmd.blend_mode)
+		sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, alpha_is_shape, draw.blend_mode)
 
 	case .Stroke_Path:
-		if cur_clip.kind == .Empty || (eff_color.a <= 0.0 && !allow_zero_ko) || surf_window_empty(cur_frame.win) {
-			return
-		}
-		if cur_smask != nil && cur_smask.const_only && cur_smask.outside_val <= 0.0 && !allow_zero_ko {
-			return
-		}
-		dev_bb: gfx.Rect_F64
-		ok_bb := false
-		if meta != nil {
-			dev_bb = meta.dev_bbox
-			ok_bb = !gfx.rect_is_empty(dev_bb)
-		} else {
-			dev_bb, ok_bb = cmd_dev_bbox_for_ctm(cmd, eff_ctm, pre_bb)
-		}
-		if !ok_bb || dev_bb.y1 <= band_y0 || dev_bb.y0 >= band_y1 || dev_bb.x0 >= f64(band_w) || dev_bb.x1 <= 0.0 {
-			return
-		}
 		draw_win := clip_intersect_surf_window(cur_frame.win, cur_clip)
 		draw_win = surf_window_intersect(draw_win, Surf_Window{
 			x0 = int(math.floor(dev_bb.x0)),
@@ -393,16 +391,16 @@ exec_single_draw_cmd :: proc(
 		}
 
 		clear(edges)
-		if cmd.stroke_style.line_cap == .Round && len(dot_cov_buf^) == 0 {
+		if draw.stroke_style.line_cap == .Round && len(dot_cov_buf^) == 0 {
 			dot_cov_buf^ = make([]f32, band_w * band_h, virtual.arena_allocator(arena))
 		}
-		flatness := cmd.flatness if cmd.flatness > 0.0 else 1.0
+		flatness := draw.flatness if draw.flatness > 0.0 else 1.0
 		cov_scale, has_dots := flatten_stroke_with_dot_cov(
 			edges,
 			dot_cov_buf^,
 			dot_cov_zeroed,
-			cmd.path,
-			cmd.stroke_style,
+			draw.path,
+			draw.stroke_style,
 			eff_ctm,
 			0.0,
 			band_y0,
@@ -436,7 +434,7 @@ exec_single_draw_cmd :: proc(
 				dot_cov_zeroed^ = false
 			}
 			sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
-			sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, cmd.alpha_is_shape, cmd.blend_mode)
+			sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, alpha_is_shape, draw.blend_mode)
 		} else {
 			scale_f := f32(gfx.clamp01(cov_scale))
 			sm_tmp: []f32
@@ -472,33 +470,27 @@ exec_single_draw_cmd :: proc(
 					row_cov,
 					sm_row,
 					eff_color,
-					cmd.alpha_is_shape,
-					cmd.blend_mode,
+					alpha_is_shape,
+					draw.blend_mode,
 				)
 			}
 			dot_cov_zeroed^ = false
 		}
 
 	case .Fill_Shading:
-		if cur_clip.kind == .Empty || cmd.shading == nil || (eff_color.a <= 0.0 && !allow_zero_ko) || surf_window_empty(cur_frame.win) {
-			return
-		}
-		if cur_smask != nil && cur_smask.const_only && cur_smask.outside_val <= 0.0 && !allow_zero_ko {
+		if draw.shading == nil {
 			return
 		}
 		sh_alpha := eff_color.a
 		scratch_alloc := virtual.arena_allocator(scratch_arena)
+		has_sh_shape := hot_flag_has(flags, .Has_Shading_Shape)
 
 		sh_dev_bb: gfx.Rect_F64
 		has_sh_bb := false
-		if cmd.has_shading_shape {
-			if meta != nil {
-				sh_dev_bb = meta.dev_bbox
-				has_sh_bb = !gfx.rect_is_empty(sh_dev_bb)
-			} else {
-				sh_dev_bb, has_sh_bb = cmd_dev_bbox_for_ctm(cmd, eff_ctm, pre_bb)
-			}
-			if !has_sh_bb || sh_dev_bb.y1 <= band_y0 || sh_dev_bb.y0 >= band_y1 {
+		if has_sh_shape {
+			sh_dev_bb = dev_bb
+			has_sh_bb = !gfx.rect_is_empty(sh_dev_bb)
+			if !has_sh_bb {
 				return
 			}
 		} else {
@@ -508,16 +500,12 @@ exec_single_draw_cmd :: proc(
 					has_sh_bb = true
 				}
 			}
-			if cmd.shading.has_bbox {
-				sh_xform := eff_ctm
-				bb_dev := gfx.matrix_transform_rect(sh_xform, gfx.rect_normalize(cmd.shading.bbox))
-				if !gfx.rect_is_empty(bb_dev) {
-					if has_sh_bb {
-						sh_dev_bb = gfx.rect_intersect(sh_dev_bb, bb_dev)
-					} else {
-						sh_dev_bb = bb_dev
-						has_sh_bb = true
-					}
+			if !hot_flag_has(flags, .Is_Unbounded) && !gfx.rect_is_empty(dev_bb) {
+				if has_sh_bb {
+					sh_dev_bb = gfx.rect_intersect(sh_dev_bb, dev_bb)
+				} else {
+					sh_dev_bb = dev_bb
+					has_sh_bb = true
 				}
 			}
 			if has_sh_bb && (gfx.rect_is_empty(sh_dev_bb) || sh_dev_bb.y1 <= band_y0 || sh_dev_bb.y0 >= band_y1) {
@@ -528,8 +516,8 @@ exec_single_draw_cmd :: proc(
 		conflate_sh: ^Subpixel_Conflation_Buf = nil
 		if has_sh_bb && conflate != nil &&
 		   !cur_frame.surf.knockout &&
-		   cmd.blend_mode == .Normal &&
-		   !cmd.alpha_is_shape &&
+		   draw.blend_mode == .Normal &&
+		   !alpha_is_shape &&
 		   eff_color.a > 0.0 &&
 		   (sh_dev_bb.x1 - sh_dev_bb.x0 < 1.5 || sh_dev_bb.y1 - sh_dev_bb.y0 < 1.5) &&
 		   subpixel_conflate_ensure(conflate, band_w, band_h, virtual.arena_allocator(arena)) {
@@ -539,7 +527,7 @@ exec_single_draw_cmd :: proc(
 			subpixel_conflate_flush(conflate, &cur_frame.surf, cur_frame.win)
 		}
 
-		if cmd.has_shading_shape {
+		if has_sh_shape {
 			draw_win := clip_intersect_surf_window(cur_frame.win, cur_clip)
 			draw_win = surf_window_intersect(draw_win, Surf_Window{
 				x0 = int(math.floor(sh_dev_bb.x0)),
@@ -551,19 +539,10 @@ exec_single_draw_cmd :: proc(
 				return
 			}
 
-			r_rect: gfx.Rect_F64
-			is_rect := false
-			if meta != nil && meta.is_rect {
-				r_rect = meta.rect_dev
-				is_rect = true
-			} else {
-				r_rect, is_rect = is_axis_aligned_rect_path(cmd.path, eff_ctm)
-			}
-
-			if is_rect {
+			if hot_flag_has(flags, .Is_Rect) {
 				dw := draw_win.x1 - draw_win.x0
-				ry0 := r_rect.y0 - band_y0
-				ry1 := r_rect.y1 - band_y0
+				ry0 := sh_dev_bb.y0 - band_y0
+				ry1 := sh_dev_bb.y1 - band_y0
 				for row in draw_win.y0..<draw_win.y1 {
 					yc := gfx.clamp01(min(ry1, f64(row + 1)) - max(ry0, f64(row)))
 					r_off := (row - draw_win.y0) * dw
@@ -572,27 +551,28 @@ exec_single_draw_cmd :: proc(
 						continue
 					}
 					for px in draw_win.x0..<draw_win.x1 {
-						xc := gfx.clamp01(min(r_rect.x1, f64(px + 1)) - max(r_rect.x0, f64(px)))
+						xc := gfx.clamp01(min(sh_dev_bb.x1, f64(px + 1)) - max(sh_dev_bb.x0, f64(px)))
 						cov_buf[r_off + (px - draw_win.x0)] = f32(xc * yc)
 					}
 				}
 			} else {
 				clear(edges)
-				flatness := cmd.flatness if cmd.flatness > 0.0 else 1.0
-				flatten_path_to_band_edges(edges, cmd.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
+				flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+				flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
 				if len(edges^) == 0 {
 					return
 				}
-				rasterize_band_edges_window(edges^[:], cmd.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
+				rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 			}
 			sh_ctm := parent_ctm
-			if cmd.has_pattern_base_ctm {
-				sh_ctm = gfx.matrix_multiply(cmd.pattern_base_ctm, parent_ctm)
+			if hot_flag_has(flags, .Has_Pattern_Base_Ctm) {
+				sh_ctm = gfx.matrix_multiply(draw.pattern_base_ctm, parent_ctm)
 			}
+			lat_idx := lookup_lattice_index(lattice_cache, draw.shading, sh_ctm)
 			rasterize_shading_band_win(
 				&cur_frame.surf,
 				cur_frame.win,
-				cmd.shading,
+				draw.shading,
 				sh_ctm,
 				band_y0_i,
 				band_w,
@@ -602,17 +582,19 @@ exec_single_draw_cmd :: proc(
 				cur_smask,
 				cov_buf,
 				sh_alpha,
-				cmd.blend_mode,
+				draw.blend_mode,
 				scratch_alloc,
 				draw_win,
 				conflate_sh,
-				cmd.alpha_is_shape,
+				alpha_is_shape,
+				lat_idx,
 			)
 		} else {
+			lat_idx := lookup_lattice_index(lattice_cache, draw.shading, eff_ctm)
 			rasterize_shading_band_win(
 				&cur_frame.surf,
 				cur_frame.win,
-				cmd.shading,
+				draw.shading,
 				eff_ctm,
 				band_y0_i,
 				band_w,
@@ -622,46 +604,36 @@ exec_single_draw_cmd :: proc(
 				cur_smask,
 				nil,
 				sh_alpha,
-				cmd.blend_mode,
+				draw.blend_mode,
 				scratch_alloc,
 				Surf_Window{},
 				conflate_sh,
-				cmd.alpha_is_shape,
+				alpha_is_shape,
+				lat_idx,
 			)
 		}
 
 	case .Fill_Pattern:
-		if cur_clip.kind == .Empty || cmd.pattern == nil || (eff_color.a <= 0.0 && !allow_zero_ko) || surf_window_empty(cur_frame.win) {
-			return
-		}
-		if cur_smask != nil && cur_smask.const_only && cur_smask.outside_val <= 0.0 && !allow_zero_ko {
-			return
-		}
-		if !cmd_band_intersects(cmd, eff_ctm, band_y0, band_y1, f64(band_w), pre_bb) {
+		if draw.pattern == nil {
 			return
 		}
 		if conflate != nil {
 			subpixel_conflate_flush(conflate, &cur_frame.surf, cur_frame.win)
 		}
 		clear(edges)
-		flatness := cmd.flatness if cmd.flatness > 0.0 else 1.0
-		flatten_path_to_band_edges(edges, cmd.path, eff_ctm, 0.0, band_y0, band_w, band_h, flatness)
+		flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+		flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, band_w, band_h, flatness)
 		if len(edges^) == 0 {
 			return
 		}
-		rasterize_band_edges(edges^[:], cmd.rule, band_w, band_h, scratch, cov_buf, 1.0)
+		rasterize_band_edges(edges^[:], draw.rule, band_w, band_h, scratch, cov_buf, 1.0)
 
-		bb_local := pre_bb^ if pre_bb != nil else path_compute_bbox(cmd.path)
-		shape_bbox_dev := gfx.matrix_transform_rect(eff_ctm, bb_local)
-		base_ctm := parent_ctm
-		if cmd.has_pattern_base_ctm {
-			base_ctm = gfx.matrix_multiply(cmd.pattern_base_ctm, parent_ctm)
-		}
+		base_ctm := gfx.matrix_multiply(draw.pattern_base_ctm, parent_ctm) if hot_flag_has(flags, .Has_Pattern_Base_Ctm) else parent_ctm
 		render_pattern_fill_onto_surface(
 			&cur_frame.surf,
-			cmd.pattern,
+			draw.pattern,
 			cov_buf,
-			shape_bbox_dev,
+			dev_bb,
 			base_ctm,
 			band_y0_i,
 			band_w,
@@ -669,7 +641,7 @@ exec_single_draw_cmd :: proc(
 			cur_clip,
 			nil,
 			eff_color,
-			cmd.blend_mode,
+			draw.blend_mode,
 			pat_ctx,
 			arena,
 			scratch_arena,
@@ -680,18 +652,22 @@ exec_single_draw_cmd :: proc(
 }
 
 @(private)
-exec_cmds_onto_surface :: proc(
+exec_cmds_onto_surface_soa :: proc(
 	root_surf: ^Band_Surface,
-	cmds: []Render_Cmd,
+	hot: ^Hot_Cmd_SoA,
+	cold: ^Cold_Cmd_Payloads,
 	parent_ctm: gfx.Matrix_2D,
 	band_y0_i, band_w, band_h: int,
 	pat_ctx: ^Pattern_Exec_Ctx,
 	arena: ^virtual.Arena,
 	scratch_arena: ^virtual.Arena,
 	pre_clip: ^Band_Clip_State = nil,
-	pre_bboxes: []gfx.Rect_F64 = nil,
 	plan: ^Shortcut_Plan = nil,
+	lattice_cache: ^Lattice_Band_Cache = nil,
 ) {
+	if hot == nil || cold == nil || hot.count <= 0 {
+		return
+	}
 	alloc := virtual.arena_allocator(arena)
 	band_y0 := f64(band_y0_i)
 
@@ -734,24 +710,30 @@ exec_cmds_onto_surface :: proc(
 	dot_cov_buf: []f32
 	dot_cov_zeroed := false
 
-	use_plan := plan != nil && len(plan.metas) == len(cmds) &&
+	use_plan := plan != nil && len(plan.run_by_cmd) == hot.count &&
 	            parent_ctm.a == 1 && parent_ctm.b == 0 && parent_ctm.c == 0 &&
 	            parent_ctm.d == 1 && parent_ctm.e == 0 && parent_ctm.f == 0
 
+	kinds := hot.kinds
+	flags := hot.flags
+	bboxes := hot.bboxes
+	pids := hot.payload_ids
+	cids := hot.ctm_ids
+
 	cmd_idx := 0
-	for cmd_idx < len(cmds) {
-		cmd := cmds[cmd_idx]
+	for cmd_idx < hot.count {
+		kind := kinds[cmd_idx]
 		if skip_smask_depth > 0 {
-			if cmd.kind == .Begin_SMask {
+			if kind == .Begin_SMask {
 				skip_smask_depth += 1
-			} else if cmd.kind == .End_SMask {
+			} else if kind == .End_SMask {
 				skip_smask_depth -= 1
 			}
 			cmd_idx += 1
 			continue
 		}
 
-		// Fast path: execute pruned pure-draw BVH run with opaque occluder culling
+		// Fast path: execute pruned pure-draw BVH run scanning ONLY Hot_Cmd_SoA
 		if use_plan && plan.run_by_cmd[cmd_idx] >= 0 {
 			run_idx := int(plan.run_by_cmd[cmd_idx])
 			cur := &layers[len(layers) - 1]
@@ -762,28 +744,19 @@ exec_cmds_onto_surface :: proc(
 			               (cur.active_smask_ref == nil || (cur.active_smask_ref.const_only && cur.active_smask_ref.outside_val >= 0.999999))
 
 			run_tmp := virtual.arena_temp_begin(scratch_arena)
-			shortcut_query_draw_run(plan, run_idx, active_win, band_y0_i, band_w, band_h, cur_clip, can_occlude, &run_cmds)
+			shortcut_query_draw_run_soa(plan, hot, run_idx, active_win, band_y0_i, band_w, band_h, cur_clip, can_occlude, &run_cmds)
 			virtual.arena_temp_end(run_tmp)
 
 			for k in run_cmds {
 				draw_tmp := virtual.arena_temp_begin(scratch_arena)
-				dcmd := cmds[k]
-				eff_color := dcmd.color
-				if pat_ctx != nil && pat_ctx.is_uncolored {
-					eff_color.r = pat_ctx.uncolored_rgb[0]
-					eff_color.g = pat_ctx.uncolored_rgb[1]
-					eff_color.b = pat_ctx.uncolored_rgb[2]
-				}
-				pre_bb: ^gfx.Rect_F64 = &pre_bboxes[k] if k < len(pre_bboxes) else nil
-				exec_single_draw_cmd(
-					dcmd,
+				exec_single_draw_cmd_soa(
+					hot,
+					cold,
 					k,
 					cur_frame,
 					cur_clip,
 					cur.active_smask_ref,
 					parent_ctm,
-					dcmd.ctm,
-					eff_color,
 					band_y0_i,
 					band_w,
 					band_h,
@@ -796,9 +769,8 @@ exec_cmds_onto_surface :: proc(
 					pat_ctx,
 					arena,
 					scratch_arena,
-					pre_bb,
-					&plan.metas[k],
 					&conflate,
+					lattice_cache,
 				)
 				virtual.arena_temp_end(draw_tmp)
 			}
@@ -808,21 +780,13 @@ exec_cmds_onto_surface :: proc(
 		}
 
 		cmd_tmp := virtual.arena_temp_begin(scratch_arena)
-		pre_bb: ^gfx.Rect_F64 = &pre_bboxes[cmd_idx] if cmd_idx < len(pre_bboxes) else nil
-
 		cur := &layers[len(layers) - 1]
 		cur_frame := &cur.surf_stack[len(cur.surf_stack) - 1]
 		cur_clip := cur.clip_state
-		eff_ctm := gfx.matrix_multiply(cmd.ctm, parent_ctm)
+		f := flags[cmd_idx]
+		pid := pids[cmd_idx]
 
-		eff_color := cmd.color
-		if pat_ctx != nil && pat_ctx.is_uncolored {
-			eff_color.r = pat_ctx.uncolored_rgb[0]
-			eff_color.g = pat_ctx.uncolored_rgb[1]
-			eff_color.b = pat_ctx.uncolored_rgb[2]
-		}
-
-		switch cmd.kind {
+		switch kind {
 		case .Save_State:
 			band_clip_save(cur_clip)
 			append(&cur.smask_stack, band_pool_retain_smask(cur.active_smask_ref))
@@ -842,17 +806,18 @@ exec_cmds_onto_surface :: proc(
 				continue
 			}
 
+			sm_desc := cold.smasks[pid]
 			sm_win := root_win
 			if use_plan {
 				tw, ok_tw := shortcut_subtree_window(plan, cmd_idx, band_y0_i, band_w, band_h, root_win, nil, false)
 				if ok_tw {
 					if surf_window_empty(tw) {
-						sm_copy := cmd.smask
+						sm_copy := sm_desc
 						outside := f32(gfx.smask_eval_luminosity(&sm_copy, gfx.RGBA_F64{0, 0, 0, 0}))
 						band_pool_release_smask(&pool, &cur.active_smask_ref)
 						cur.active_smask_ref = band_pool_create_const_smask(&pool, outside)
 						virtual.arena_temp_end(cmd_tmp)
-						cmd_idx = int(plan.metas[cmd_idx].match_idx) + 1
+						cmd_idx = int(plan.scopes[cmd_idx].match_idx) + 1
 						continue
 					}
 					sm_win = tw
@@ -875,7 +840,7 @@ exec_cmds_onto_surface :: proc(
 				clip_from_pool     = true,
 				smask_stack        = make([dynamic]^SMask_Ref, 0, 8, alloc),
 				group_saved_smasks = make([dynamic]^SMask_Ref, 0, 4, alloc),
-				smask_desc         = cmd.smask,
+				smask_desc         = sm_desc,
 			}
 			append(&new_layer.surf_stack, s_ps)
 			append(&layers, new_layer)
@@ -935,22 +900,26 @@ exec_cmds_onto_surface :: proc(
 				if ok_tw {
 					if surf_window_empty(tw) {
 						virtual.arena_temp_end(cmd_tmp)
-						cmd_idx = int(plan.metas[cmd_idx].match_idx) + 1
+						cmd_idx = int(plan.scopes[cmd_idx].match_idx) + 1
 						continue
 					}
 					gw = tw
 				}
 			}
 
+			grp_p := cold.groups[pid]
+			isolated := hot_flag_has(f, .Isolated)
+			knockout := hot_flag_has(f, .Knockout)
+			alpha_is_shape := hot_flag_has(f, .Alpha_Is_Shape)
 			grp, ok_grp := band_pool_acquire_surface(
 				&pool,
 				gw,
-				cmd.isolated,
-				cmd.knockout,
-				cmd.group_alpha,
-				cmd.blend_mode,
-				track_shape    = cur_frame.surf.track_shape || cmd.knockout,
-				alpha_is_shape = cmd.alpha_is_shape,
+				isolated,
+				knockout,
+				grp_p.group_alpha,
+				grp_p.blend_mode,
+				track_shape    = cur_frame.surf.track_shape || knockout,
+				alpha_is_shape = alpha_is_shape,
 			)
 			if !ok_grp {
 				virtual.arena_temp_end(cmd_tmp)
@@ -958,7 +927,7 @@ exec_cmds_onto_surface :: proc(
 				continue
 			}
 			subpixel_conflate_flush(&conflate, &cur_frame.surf, cur_frame.win)
-			if !cmd.isolated {
+			if !isolated {
 				band_surface_copy_backdrop_win(
 					&grp.surf,
 					gw.x0, gw.y0, gw.x1 - gw.x0, gw.y1 - gw.y0,
@@ -1002,28 +971,29 @@ exec_cmds_onto_surface :: proc(
 				cmd_idx += 1
 				continue
 			}
-			if r, is_rect := is_axis_aligned_rect_path(cmd.path, eff_ctm); is_rect {
+			if hot_flag_has(f, .Is_Rect) {
+				r := bboxes[cmd_idx]
 				band_clip_apply_rect(cur_clip, r.x0, r.y0 - band_y0, r.x1, r.y1 - band_y0)
 				virtual.arena_temp_end(cmd_tmp)
 				cmd_idx += 1
 				continue
 			}
+			draw := &cold.draws[pid]
+			eff_ctm := cold.ctms[cids[cmd_idx]]
 			clear(&edges)
-			flatness := cmd.flatness if cmd.flatness > 0.0 else 1.0
-			flatten_path_to_band_edges(&edges, cmd.path, eff_ctm, 0.0, band_y0, band_w, band_h, flatness)
-			band_clip_apply_edges(cur_clip, edges[:], cmd.rule)
+			flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+			flatten_path_to_band_edges(&edges, draw.path, eff_ctm, 0.0, band_y0, band_w, band_h, flatness)
+			band_clip_apply_edges(cur_clip, edges[:], draw.rule)
 
 		case .Fill_Path, .Stroke_Path, .Fill_Shading, .Fill_Pattern:
-			meta_ptr: ^Shortcut_Cmd_Meta = &plan.metas[cmd_idx] if use_plan else nil
-			exec_single_draw_cmd(
-				cmd,
+			exec_single_draw_cmd_soa(
+				hot,
+				cold,
 				cmd_idx,
 				cur_frame,
 				cur_clip,
 				cur.active_smask_ref,
 				parent_ctm,
-				eff_ctm,
-				eff_color,
 				band_y0_i,
 				band_w,
 				band_h,
@@ -1036,9 +1006,8 @@ exec_cmds_onto_surface :: proc(
 				pat_ctx,
 				arena,
 				scratch_arena,
-				pre_bb,
-				meta_ptr,
 				&conflate,
+				lattice_cache,
 			)
 		}
 
@@ -1087,6 +1056,44 @@ exec_cmds_onto_surface :: proc(
 }
 
 @(private)
+exec_cmds_onto_surface :: proc(
+	root_surf: ^Band_Surface,
+	cmds: []Render_Cmd,
+	parent_ctm: gfx.Matrix_2D,
+	band_y0_i, band_w, band_h: int,
+	pat_ctx: ^Pattern_Exec_Ctx,
+	arena: ^virtual.Arena,
+	scratch_arena: ^virtual.Arena,
+	pre_clip: ^Band_Clip_State = nil,
+	pre_bboxes: []gfx.Rect_F64 = nil,
+	plan: ^Shortcut_Plan = nil,
+) {
+	_ = pre_bboxes
+	_ = plan
+	if len(cmds) == 0 {
+		return
+	}
+	mark := virtual.arena_temp_begin(arena)
+	defer virtual.arena_temp_end(mark)
+	hot, cold := render_cmds_to_soa(cmds, parent_ctm, virtual.arena_allocator(arena))
+	exec_cmds_onto_surface_soa(
+		root_surf,
+		&hot,
+		&cold,
+		parent_ctm,
+		band_y0_i,
+		band_w,
+		band_h,
+		pat_ctx,
+		arena,
+		scratch_arena,
+		pre_clip,
+		nil,
+		nil,
+	)
+}
+
+@(private)
 exec_tile_cmds_with_clip :: proc(
 	pat_surf: ^Band_Surface,
 	tile_clip_cmd: Render_Cmd,
@@ -1104,7 +1111,6 @@ exec_tile_cmds_with_clip :: proc(
 	tile_clip: Band_Clip_State
 	band_clip_init(&tile_clip, band_w, band_h, alloc)
 
-	// Apply tile BBox clip in tile_mat space
 	if r_clip, ok_r := is_axis_aligned_rect_path(tile_clip_cmd.path, tile_mat); ok_r {
 		band_clip_apply_rect(&tile_clip, r_clip.x0, r_clip.y0 - f64(band_y0_i), r_clip.x1, r_clip.y1 - f64(band_y0_i))
 	} else {
@@ -1131,16 +1137,17 @@ exec_tile_cmds_with_clip :: proc(
 }
 
 @(private)
-render_single_band :: proc(
+render_single_band_soa :: proc(
 	fb: ^Framebuffer,
-	cmds: []Render_Cmd,
+	hot: ^Hot_Cmd_SoA,
+	cold: ^Cold_Cmd_Payloads,
 	clear_color: gfx.RGBA_F64,
 	band_y0_i, band_h: int,
 	pat_cache: ^Pattern_Measure_Cache,
 	arena: ^virtual.Arena,
 	scratch_arena: ^virtual.Arena,
-	pre_bboxes: []gfx.Rect_F64 = nil,
 	plan: ^Shortcut_Plan = nil,
+	lattice_cache: ^Lattice_Band_Cache = nil,
 ) {
 	virtual.arena_free_all(arena)
 	virtual.arena_free_all(scratch_arena)
@@ -1168,9 +1175,10 @@ render_single_band :: proc(
 		band_memo  = &band_memo,
 		call_count = &pat_calls,
 	}
-	exec_cmds_onto_surface(
+	exec_cmds_onto_surface_soa(
 		&root_surf,
-		cmds,
+		hot,
+		cold,
 		gfx.MATRIX_IDENTITY,
 		band_y0_i,
 		band_w,
@@ -1179,8 +1187,8 @@ render_single_band :: proc(
 		arena,
 		scratch_arena,
 		nil,
-		pre_bboxes,
 		plan,
+		lattice_cache,
 	)
 
 	for row in 0..<band_h {
@@ -1193,15 +1201,16 @@ render_single_band :: proc(
 
 @(private)
 Band_Job_Shared :: struct {
-	fb:          ^Framebuffer,
-	cmds:        []Render_Cmd,
-	pre_bboxes:  []gfx.Rect_F64,
-	plan:        ^Shortcut_Plan,
-	clear_color: gfx.RGBA_F64,
-	band_height: int,
-	total_bands: int,
-	next_band:   int, // atomic cursor
-	pat_cache:   ^Pattern_Measure_Cache,
+	fb:            ^Framebuffer,
+	hot:           ^Hot_Cmd_SoA,
+	cold:          ^Cold_Cmd_Payloads,
+	plan:          ^Shortcut_Plan,
+	lattice_cache: ^Lattice_Band_Cache,
+	clear_color:   gfx.RGBA_F64,
+	band_height:   int,
+	total_bands:   int,
+	next_band:     int, // atomic cursor
+	pat_cache:     ^Pattern_Measure_Cache,
 }
 
 @(private)
@@ -1225,11 +1234,11 @@ Persistent_Task_Arg :: struct {
 
 @(private)
 Persistent_Band_Pool :: struct {
-	mu:         sync.Mutex,
-	inited:     bool,
-	failed:     bool,
-	pool:       thread.Pool,
-	workers:    []Persistent_Worker_Arena,
+	mu:      sync.Mutex,
+	inited:  bool,
+	failed:  bool,
+	pool:    thread.Pool,
+	workers: []Persistent_Worker_Arena,
 }
 
 @(private)
@@ -1307,7 +1316,7 @@ band_worker_proc :: proc(task: thread.Task) {
 		y0 := band_idx * shared.band_height
 		bh := min(shared.band_height, shared.fb.height - y0)
 		if bh > 0 {
-			render_single_band(shared.fb, shared.cmds, shared.clear_color, y0, bh, shared.pat_cache, &arg.arena, &arg.scratch_arena, shared.pre_bboxes, shared.plan)
+			render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, shared.pat_cache, &arg.arena, &arg.scratch_arena, shared.plan, shared.lattice_cache)
 		}
 	}
 }
@@ -1325,23 +1334,29 @@ persistent_band_worker_proc :: proc(task: thread.Task) {
 		y0 := band_idx * shared.band_height
 		bh := min(shared.band_height, shared.fb.height - y0)
 		if bh > 0 {
-			render_single_band(shared.fb, shared.cmds, shared.clear_color, y0, bh, shared.pat_cache, &w.arena, &w.scratch_arena, shared.pre_bboxes, shared.plan)
+			render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, shared.pat_cache, &w.arena, &w.scratch_arena, shared.plan, shared.lattice_cache)
 		}
 	}
 }
 
-// render_bands_parallel rasterizes cmds across horizontal bands in parallel using
-// core:thread and per-worker Worker_Band_Arena (virtual.Arena), guaranteeing
-// deterministic bit-identical output independent of thread count.
-render_bands_parallel :: proc(
+// render_soa_parallel rasterizes pre-split Hot_Cmd_SoA + Cold_Cmd_Payloads across horizontal bands
+// in parallel, scanning only compact hot arrays during BVH/occluder culling and band dispatch.
+render_soa_parallel :: proc(
 	fb: ^Framebuffer,
-	cmds: []Render_Cmd,
+	hot: ^Hot_Cmd_SoA,
+	cold: ^Cold_Cmd_Payloads,
 	cfg := Band_Config{},
 ) -> (stats: Render_Stats, err: Render_Error) {
 	if fb == nil || fb.width <= 0 || fb.height <= 0 || fb.stride < fb.width * 4 {
 		return stats, .Invalid_Target
 	}
 	if len(fb.pixels) < fb.stride * fb.height {
+		return stats, .Invalid_Target
+	}
+	if hot == nil || cold == nil {
+		return stats, .Invalid_Target
+	}
+	if hot.count > 0 && (len(hot.kinds) < hot.count || len(hot.bboxes) < hot.count || len(hot.flags) < hot.count || len(hot.ctm_ids) < hot.count || len(hot.payload_ids) < hot.count) {
 		return stats, .Invalid_Target
 	}
 
@@ -1359,34 +1374,20 @@ render_bands_parallel :: proc(
 	pattern_cache_init(&pat_cache)
 	defer pattern_cache_destroy(&pat_cache)
 
-	// Build Shortcut_Plan once per page when multi-command (supports BVH culling, opaque occlusion & tight groups)
+	// Build Shortcut_Plan scanning only hot.kinds/bboxes/flags
 	plan_buf: Shortcut_Plan
 	plan_ptr: ^Shortcut_Plan = nil
-	if len(cmds) >= SHORTCUT_MIN_PLAN_CMDS {
-		plan_buf = shortcut_plan_build(cmds)
+	if hot.count >= SHORTCUT_MIN_PLAN_CMDS {
+		plan_buf = shortcut_plan_build_soa(hot)
 		plan_ptr = &plan_buf
 	}
 	defer if plan_ptr != nil {
 		shortcut_plan_destroy(&plan_buf)
 	}
 
-	// Precompute command bounding boxes once across all bands
-	pre_bboxes: []gfx.Rect_F64
-	if len(cmds) > 0 && total_bands > 1 {
-		pre_bboxes = make([]gfx.Rect_F64, len(cmds))
-		for cmd, i in cmds {
-			if cmd.kind == .Fill_Path || cmd.kind == .Stroke_Path || cmd.kind == .Clip_Path || cmd.kind == .Fill_Pattern || (cmd.kind == .Fill_Shading && cmd.has_shading_shape) {
-				if len(cmd.path.points) > 0 {
-					pre_bboxes[i] = path_compute_bbox(cmd.path)
-				} else {
-					pre_bboxes[i] = gfx.RECT_EMPTY
-				}
-			} else {
-				pre_bboxes[i] = gfx.RECT_EMPTY
-			}
-		}
-	}
-	defer delete(pre_bboxes)
+	lattice_cache := build_lattice_cache_for_soa(hot, cold)
+	defer destroy_lattice_cache(&lattice_cache)
+	lattice_ptr: ^Lattice_Band_Cache = &lattice_cache if len(lattice_cache.indices) > 0 else nil
 
 	if n_threads <= 1 {
 		if sync.mutex_try_lock(&g_band_pool.mu) {
@@ -1396,7 +1397,7 @@ render_bands_parallel :: proc(
 				for b in 0..<total_bands {
 					y0 := b * band_h
 					bh := min(band_h, fb.height - y0)
-					render_single_band(fb, cmds, cfg.clear_color, y0, bh, &pat_cache, &w0.arena, &w0.scratch_arena, pre_bboxes, plan_ptr)
+					render_single_band_soa(fb, hot, cold, cfg.clear_color, y0, bh, &pat_cache, &w0.arena, &w0.scratch_arena, plan_ptr, lattice_ptr)
 				}
 				sync.mutex_unlock(&g_band_pool.mu)
 				return Render_Stats{bands_rendered = total_bands, threads_used = 1}, .None
@@ -1418,24 +1419,24 @@ render_bands_parallel :: proc(
 		for b in 0..<total_bands {
 			y0 := b * band_h
 			bh := min(band_h, fb.height - y0)
-			render_single_band(fb, cmds, cfg.clear_color, y0, bh, &pat_cache, &arena, &scratch_arena, pre_bboxes, plan_ptr)
+			render_single_band_soa(fb, hot, cold, cfg.clear_color, y0, bh, &pat_cache, &arena, &scratch_arena, plan_ptr, lattice_ptr)
 		}
 		return Render_Stats{bands_rendered = total_bands, threads_used = 1}, .None
 	}
 
 	shared := Band_Job_Shared{
-		fb          = fb,
-		cmds        = cmds,
-		pre_bboxes  = pre_bboxes,
-		plan        = plan_ptr,
-		clear_color = cfg.clear_color,
-		band_height = band_h,
-		total_bands = total_bands,
-		next_band   = 0,
-		pat_cache   = &pat_cache,
+		fb            = fb,
+		hot           = hot,
+		cold          = cold,
+		plan          = plan_ptr,
+		lattice_cache = lattice_ptr,
+		clear_color   = cfg.clear_color,
+		band_height   = band_h,
+		total_bands   = total_bands,
+		next_band     = 0,
+		pat_cache     = &pat_cache,
 	}
 
-	// Fast path: reuse persistent worker pool and per-worker virtual arenas when uncontested
 	if sync.mutex_try_lock(&g_band_pool.mu) {
 		ok_p := ensure_persistent_pool()
 		if ok_p && n_threads <= len(g_band_pool.workers) {
@@ -1496,4 +1497,17 @@ render_bands_parallel :: proc(
 	thread.pool_finish(&pool)
 
 	return Render_Stats{bands_rendered = total_bands, threads_used = n_threads}, .None
+}
+
+// render_bands_parallel rasterizes cmds across horizontal bands in parallel using
+// core:thread and per-worker virtual.Arena, guaranteeing deterministic bit-identical output.
+render_bands_parallel :: proc(
+	fb: ^Framebuffer,
+	cmds: []Render_Cmd,
+	cfg := Band_Config{},
+) -> (stats: Render_Stats, err: Render_Error) {
+	hot, cold := render_cmds_to_soa(cmds, gfx.MATRIX_IDENTITY)
+	defer hot_cmd_soa_destroy(&hot)
+	defer cold_cmd_payloads_destroy(&cold)
+	return render_soa_parallel(fb, &hot, &cold, cfg)
 }

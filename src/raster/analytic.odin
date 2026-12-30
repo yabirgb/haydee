@@ -194,36 +194,39 @@ Dense_Edge :: struct {
 }
 
 @(private)
-sort_dense_crossings_small :: proc "contextless" (s: []Dense_Crossing) {
+sort_dense_crossings_small :: proc "contextless" (s: #soa[]Dense_Crossing) {
 	n := len(s)
 	for i in 1..<n {
-		key := s[i]
+		kx := s.x[i]
+		kd := s.dir[i]
 		j := i - 1
-		for j >= 0 && s[j].x > key.x {
-			s[j + 1] = s[j]
+		for j >= 0 && s.x[j] > kx {
+			s.x[j + 1] = s.x[j]
+			s.dir[j + 1] = s.dir[j]
 			j -= 1
 		}
-		s[j + 1] = key
+		s.x[j + 1] = kx
+		s.dir[j + 1] = kd
 	}
 }
 
 @(private)
-sort_dense_crossings_qsort :: proc "contextless" (slice_in: []Dense_Crossing) {
+sort_dense_crossings_qsort :: proc "contextless" (slice_in: #soa[]Dense_Crossing) {
 	s := slice_in
 	for len(s) > 24 {
 		n := len(s)
 		mid := n / 2
-		if s[mid].x < s[0].x { s[0], s[mid] = s[mid], s[0] }
-		if s[n - 1].x < s[0].x { s[0], s[n - 1] = s[n - 1], s[0] }
-		if s[n - 1].x < s[mid].x { s[mid], s[n - 1] = s[n - 1], s[mid] }
-		pivot := s[mid].x
+		if s.x[mid] < s.x[0] { s[0], s[mid] = s[mid], s[0] }
+		if s.x[n - 1] < s.x[0] { s[0], s[n - 1] = s[n - 1], s[0] }
+		if s.x[n - 1] < s.x[mid] { s[mid], s[n - 1] = s[n - 1], s[mid] }
+		pivot := s.x[mid]
 		s[mid], s[n - 2] = s[n - 2], s[mid]
 
 		i := 1
 		j := n - 3
 		for {
-			for i < n - 1 && s[i].x < pivot { i += 1 }
-			for j > 0 && s[j].x > pivot { j -= 1 }
+			for i < n - 1 && s.x[i] < pivot { i += 1 }
+			for j > 0 && s.x[j] > pivot { j -= 1 }
 			if i >= j {
 				break
 			}
@@ -251,7 +254,7 @@ sort_dense_crossings_qsort :: proc "contextless" (slice_in: []Dense_Crossing) {
 }
 
 @(private)
-sort_dense_crossings_radix :: proc(s: []Dense_Crossing, tmp_buf: ^[dynamic]Dense_Crossing) {
+sort_dense_crossings_radix :: proc(s: #soa[]Dense_Crossing, tmp_buf: ^#soa[dynamic]Dense_Crossing) {
 	n := len(s)
 	resize(tmp_buf, n)
 	src := s
@@ -262,8 +265,8 @@ sort_dense_crossings_radix :: proc(s: []Dense_Crossing, tmp_buf: ^[dynamic]Dense
 	for pass in 0..<8 {
 		shift := u32(pass * 8)
 		mem.zero_slice(counts[:])
-		for c in src {
-			b := (transmute(u64)c.x >> shift) & 0xFF
+		for xi in src.x[:n] {
+			b := (transmute(u64)xi >> shift) & 0xFF
 			counts[b] += 1
 		}
 		uniform := false
@@ -282,11 +285,13 @@ sort_dense_crossings_radix :: proc(s: []Dense_Crossing, tmp_buf: ^[dynamic]Dense
 			counts[i] = off
 			off += cnt
 		}
-		for c in src {
-			b := (transmute(u64)c.x >> shift) & 0xFF
+		for i in 0..<n {
+			xv := src.x[i]
+			b := (transmute(u64)xv >> shift) & 0xFF
 			idx := counts[b]
 			counts[b] = idx + 1
-			dst[idx] = c
+			dst.x[idx] = xv
+			dst.dir[idx] = src.dir[i]
 		}
 		src, dst = dst, src
 		in_tmp = !in_tmp
@@ -298,16 +303,16 @@ sort_dense_crossings_radix :: proc(s: []Dense_Crossing, tmp_buf: ^[dynamic]Dense
 
 @(private)
 eval_subscanline_1d_fast :: proc(
-	dense_edges: []Dense_Edge,
+	dense_edges: #soa[]Dense_Edge,
 	y_sub: f64,
 	weight: f64,
 	rule: Fill_Rule,
 	vx0: int,
 	vw: int,
 	out_cov: []f64,
-	crossings: ^[dynamic]Dense_Crossing,
-	sorted: ^[dynamic]Dense_Crossing,
-	radix_tmp: ^[dynamic]Dense_Crossing,
+	crossings: ^#soa[dynamic]Dense_Crossing,
+	sorted: ^#soa[dynamic]Dense_Crossing,
+	radix_tmp: ^#soa[dynamic]Dense_Crossing,
 	px_meta: []int, // length 5 * vw + 1: offsets[vw+1], cursors[vw], pos[vw], neg[vw], net[vw]
 ) {
 	resize(crossings, len(dense_edges))
@@ -329,22 +334,31 @@ eval_subscanline_1d_fast :: proc(
 	mem.zero_slice(neg_cnt)
 	mem.zero_slice(net_dir)
 
-	for de in dense_edges {
-		if de.y0 <= y_sub && y_sub < de.y1 {
-			xc := de.x0 + (y_sub - de.y0) * de.slope
+	n_de := len(dense_edges)
+	de_y0 := dense_edges.y0[:n_de]
+	de_y1 := dense_edges.y1[:n_de]
+	de_x0 := dense_edges.x0[:n_de]
+	de_sl := dense_edges.slope[:n_de]
+	de_dr := dense_edges.dir[:n_de]
+	for di in 0..<n_de {
+		y0v := de_y0[di]
+		if y0v <= y_sub && y_sub < de_y1[di] {
+			xc := de_x0[di] + (y_sub - y0v) * de_sl[di]
+			d_i8 := de_dr[di]
 			if xc <= x_lo {
-				w_left += int(de.dir)
+				w_left += int(d_i8)
 			} else if xc < x_hi {
 				lpx := clamp(int(xc - x_lo), 0, vw - 1)
 				counts[lpx] += 1
-				d := int(de.dir)
+				d := int(d_i8)
 				net_dir[lpx] += d
 				if d > 0 {
 					pos_cnt[lpx] += d
 				} else {
 					neg_cnt[lpx] -= d
 				}
-				cross_buf[n_cross] = Dense_Crossing{xc, de.dir}
+				cross_buf.x[n_cross] = xc
+				cross_buf.dir[n_cross] = d_i8
 				n_cross += 1
 			}
 		}
@@ -372,11 +386,12 @@ eval_subscanline_1d_fast :: proc(
 	resize(sorted, n_cross)
 	sorted_buf := sorted[:]
 	for i in 0..<n_cross {
-		c := cross_buf[i]
-		lpx := clamp(int(c.x - x_lo), 0, vw - 1)
+		cx := cross_buf.x[i]
+		lpx := clamp(int(cx - x_lo), 0, vw - 1)
 		idx := cursors[lpx]
 		cursors[lpx] = idx + 1
-		sorted_buf[idx] = c
+		sorted_buf.x[idx] = cx
+		sorted_buf.dir[idx] = cross_buf.dir[i]
 	}
 
 	w := w_left
@@ -400,14 +415,14 @@ eval_subscanline_1d_fast :: proc(
 		}
 		fpx0 := f64(vx0 + lpx)
 		if cnt == 1 {
-			c := sorted_buf[start]
+			cx := sorted_buf.x[start]
 			cov_px := 0.0
 			if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
-				cov_px += c.x - fpx0
+				cov_px += cx - fpx0
 			}
-			w += int(c.dir)
+			w += int(sorted_buf.dir[start])
 			if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
-				cov_px += (fpx0 + 1.0) - c.x
+				cov_px += (fpx0 + 1.0) - cx
 			}
 			out_cov[lpx] += cov_px * weight
 			continue
@@ -424,12 +439,15 @@ eval_subscanline_1d_fast :: proc(
 
 		cov_px := 0.0
 		prev_x := fpx0
-		for c in bucket {
+		bx := bucket.x[:cnt]
+		bdir := bucket.dir[:cnt]
+		for bi in 0..<cnt {
+			cx := bx[bi]
 			if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
-				cov_px += c.x - prev_x
+				cov_px += cx - prev_x
 			}
-			w += int(c.dir)
-			prev_x = c.x
+			w += int(bdir[bi])
+			prev_x = cx
 		}
 		if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
 			cov_px += (fpx0 + 1.0) - prev_x
@@ -440,49 +458,56 @@ eval_subscanline_1d_fast :: proc(
 
 @(private)
 rasterize_dense_row_fallback :: proc(
-	row_edges: []Band_Edge,
+	row_edges: #soa[]Band_Edge,
 	row_y0, row_y1: f64,
 	rule: Fill_Rule,
 	vx0: int,
 	vw: int,
 	scratch: ^Scanline_Scratch,
 	out_cov: []f32,
-	dense_edges: ^[dynamic]Dense_Edge,
-	crossings: ^[dynamic]Dense_Crossing,
-	sorted: ^[dynamic]Dense_Crossing,
-	radix_tmp: ^[dynamic]Dense_Crossing,
+	dense_edges: ^#soa[dynamic]Dense_Edge,
+	crossings: ^#soa[dynamic]Dense_Crossing,
+	sorted: ^#soa[dynamic]Dense_Crossing,
+	radix_tmp: ^#soa[dynamic]Dense_Crossing,
 	offsets: []int,
 	ys: ^[dynamic]f64,
 ) {
 	acc := scratch.dense_acc[:vw]
 	mem.zero_slice(acc)
 
-	clear(dense_edges)
-	reserve(dense_edges, len(row_edges))
-	for e in row_edges {
-		dy := e.y1 - e.y0
-		slope := (e.x1 - e.x0) / dy if dy > 1e-18 else 0.0
-		append(dense_edges, Dense_Edge{
-			x0    = e.x0,
-			y0    = e.y0,
-			y1    = e.y1,
-			slope = slope,
-			dir   = e.dir,
-		})
+	n_re := len(row_edges)
+	resize(dense_edges, n_re)
+	re_x0 := row_edges.x0[:n_re]
+	re_y0 := row_edges.y0[:n_re]
+	re_x1 := row_edges.x1[:n_re]
+	re_y1 := row_edges.y1[:n_re]
+	re_dr := row_edges.dir[:n_re]
+	for ri in 0..<n_re {
+		ey0 := re_y0[ri]
+		ey1 := re_y1[ri]
+		dy := ey1 - ey0
+		slope := (re_x1[ri] - re_x0[ri]) / dy if dy > 1e-18 else 0.0
+		dense_edges.x0[ri] = re_x0[ri]
+		dense_edges.y0[ri] = ey0
+		dense_edges.y1[ri] = ey1
+		dense_edges.slope[ri] = slope
+		dense_edges.dir[ri] = re_dr[ri]
 	}
 
-	if len(row_edges) <= DENSE_EXACT_EDGE_THRESHOLD {
+	if n_re <= DENSE_EXACT_EDGE_THRESHOLD {
 		clear(ys)
 		append(ys, row_y0, row_y1)
 		for s in 1..<DENSE_SUBSCANLINES {
 			append(ys, row_y0 + f64(s) / f64(DENSE_SUBSCANLINES))
 		}
-		for e in row_edges {
-			if e.y0 > row_y0 && e.y0 < row_y1 {
-				append(ys, e.y0)
+		for ri in 0..<n_re {
+			ey0 := re_y0[ri]
+			ey1 := re_y1[ri]
+			if ey0 > row_y0 && ey0 < row_y1 {
+				append(ys, ey0)
 			}
-			if e.y1 > row_y0 && e.y1 < row_y1 {
-				append(ys, e.y1)
+			if ey1 > row_y0 && ey1 < row_y1 {
+				append(ys, ey1)
 			}
 		}
 		slice.sort(ys[:])
@@ -534,16 +559,16 @@ rasterize_band_edges_window :: proc(
 	scale_f32 := f32(gfx.clamp01(cov_scale))
 	use_aet := len(edges) > 64 && vh > 1
 
-	row_edges := make([dynamic]Band_Edge, 0, min(len(edges), 256), context.temp_allocator)
+	row_edges := make(#soa[dynamic]Band_Edge, 0, min(len(edges), 256), context.temp_allocator)
 	defer delete(row_edges)
 
-	dense_edges := make([dynamic]Dense_Edge, 0, 0, context.temp_allocator)
+	dense_edges := make(#soa[dynamic]Dense_Edge, 0, 0, context.temp_allocator)
 	defer delete(dense_edges)
-	dense_crossings := make([dynamic]Dense_Crossing, 0, 128, context.temp_allocator)
+	dense_crossings := make(#soa[dynamic]Dense_Crossing, 0, 128, context.temp_allocator)
 	defer delete(dense_crossings)
-	dense_sorted := make([dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
+	dense_sorted := make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
 	defer delete(dense_sorted)
-	radix_tmp := make([dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
+	radix_tmp := make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
 	defer delete(radix_tmp)
 	dense_offsets := make([]int, 5 * vw + 1, context.temp_allocator)
 	defer delete(dense_offsets, context.temp_allocator)
@@ -583,7 +608,7 @@ rasterize_band_edges_window :: proc(
 		if use_aet {
 			idx := 0
 			for idx < len(row_edges) {
-				if row_edges[idx].y1 <= row_y0 {
+				if row_edges.y1[idx] <= row_y0 {
 					unordered_remove(&row_edges, idx)
 				} else {
 					idx += 1
@@ -603,7 +628,8 @@ rasterize_band_edges_window :: proc(
 			}
 		}
 
-		if len(row_edges) == 0 {
+		n_re := len(row_edges)
+		if n_re == 0 {
 			mem.zero_slice(row_out)
 			continue
 		}
@@ -613,16 +639,25 @@ rasterize_band_edges_window :: proc(
 		mem.zero_slice(scratch.crossings[:vw])
 		start_winding := 0.0
 
-		for e in row_edges {
-			sy0 := max(e.y0, row_y0)
-			sy1 := min(e.y1, row_y1)
+		re_x0 := row_edges.x0[:n_re]
+		re_y0 := row_edges.y0[:n_re]
+		re_x1 := row_edges.x1[:n_re]
+		re_y1 := row_edges.y1[:n_re]
+		re_dr := row_edges.dir[:n_re]
+		for ri in 0..<n_re {
+			ey0 := re_y0[ri]
+			ey1 := re_y1[ri]
+			sy0 := max(ey0, row_y0)
+			sy1 := min(ey1, row_y1)
 			if sy1 <= sy0 {
 				continue
 			}
-			inv_dy := 1.0 / (e.y1 - e.y0)
-			sx0 := e.x0 if sy0 == e.y0 else (e.x0 + (sy0 - e.y0) * (e.x1 - e.x0) * inv_dy)
-			sx1 := e.x1 if sy1 == e.y1 else (e.x0 + (sy1 - e.y0) * (e.x1 - e.x0) * inv_dy)
-			accumulate_row_segment(scratch, &start_winding, sx0, sy0, sx1, sy1, e.dir, vx0, vw)
+			ex0 := re_x0[ri]
+			ex1 := re_x1[ri]
+			inv_dy := 1.0 / (ey1 - ey0)
+			sx0 := ex0 if sy0 == ey0 else (ex0 + (sy0 - ey0) * (ex1 - ex0) * inv_dy)
+			sx1 := ex1 if sy1 == ey1 else (ex0 + (sy1 - ey0) * (ex1 - ex0) * inv_dy)
+			accumulate_row_segment(scratch, &start_winding, sx0, sy0, sx1, sy1, re_dr[ri], vx0, vw)
 		}
 
 		has_dense := false

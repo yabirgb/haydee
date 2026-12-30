@@ -50,7 +50,7 @@ Sparse_Strip_Band :: struct {
 	win:         Surf_Window,
 	row_start:   []i32,
 	row_end:     []i32,
-	runs:        [dynamic]Sparse_Strip_Run,
+	runs:        #soa[dynamic]Sparse_Strip_Run,
 	alpha_pool:  [dynamic]f32,
 	row_scratch: []f32,
 	allocator:   mem.Allocator,
@@ -62,7 +62,7 @@ sparse_strip_band_init :: proc(sb: ^Sparse_Strip_Band, max_w, max_h: int, alloca
 	sb^ = Sparse_Strip_Band{
 		row_start   = make([]i32, h, allocator),
 		row_end     = make([]i32, h, allocator),
-		runs        = make([dynamic]Sparse_Strip_Run, 0, max(h * 4, 64), allocator),
+		runs        = make(#soa[dynamic]Sparse_Strip_Run, 0, max(h * 4, 64), allocator),
 		alpha_pool  = make([dynamic]f32, 0, max(w * 4, 256), allocator),
 		row_scratch = make([]f32, w, allocator),
 		allocator   = allocator,
@@ -112,9 +112,9 @@ sparse_emit_solid_run :: proc(sb: ^Sparse_Strip_Band, row, x0, x1: int, cov: f32
 	c := min(cov, 1.0)
 	// Coalesce with preceding Solid run on the same row if identical coverage
 	if len(sb.runs) > 0 {
-		prev := &sb.runs[len(sb.runs) - 1]
-		if int(prev.row) == row && prev.kind == .Solid && int(prev.x1) == x0 && abs(prev.solid_cov - c) <= 1e-6 {
-			prev.x1 = i32(x1)
+		last := len(sb.runs) - 1
+		if int(sb.runs.row[last]) == row && sb.runs.kind[last] == .Solid && int(sb.runs.x1[last]) == x0 && abs(sb.runs.solid_cov[last] - c) <= 1e-6 {
+			sb.runs.x1[last] = i32(x1)
 			return
 		}
 	}
@@ -470,20 +470,22 @@ sparse_composite_strips_onto_surf :: proc(
 		}
 
 		for r_idx in rs..<re {
-			run := sb.runs[r_idx]
-			rx0 := max(int(run.x0), surf_win.x0)
-			rx1 := min(int(run.x1), surf_win.x1)
+			rx0_raw := int(sb.runs.x0[r_idx])
+			rx1_raw := int(sb.runs.x1[r_idx])
+			rx0 := max(rx0_raw, surf_win.x0)
+			rx1 := min(rx1_raw, surf_win.x1)
 			if rx1 <= rx0 {
 				continue
 			}
 			span := rx1 - rx0
 			lx0 := rx0 - surf_win.x0
 
-			if run.kind == .Solid {
+			if sb.runs.kind[r_idx] == .Solid {
+				scov := sb.runs.solid_cov[r_idx]
 				if fast_normal && !has_var_smask {
-					a_eff := run.solid_cov * obj_a32 * const_sm
+					a_eff := scov * obj_a32 * const_sm
 					if has_shape_buf {
-						sh := min(a_eff if alpha_is_shape else run.solid_cov, 1.0)
+						sh := min(a_eff if alpha_is_shape else scov, 1.0)
 						gs_row := surf.group_shape[s_base + lx0 : s_base + lx0 + span]
 						for i in 0..<span {
 							gs_row[i] = gs_row[i] + sh - gs_row[i] * sh
@@ -517,7 +519,7 @@ sparse_composite_strips_onto_surf :: proc(
 					sb.row_scratch = make([]f32, span, sb.allocator)
 				}
 				for i in 0..<span {
-					sb.row_scratch[i] = run.solid_cov
+					sb.row_scratch[i] = scov
 				}
 				sm_row: []f32 = nil
 				if smask_ref != nil {
@@ -528,7 +530,7 @@ sparse_composite_strips_onto_surf :: proc(
 				}
 				composite_coverage_row_win(surf, surf_win.x0, surf_win.y0, surf_w, row, rx0, rx1, sb.row_scratch[:span], sm_row, src_rgba, alpha_is_shape, blend_mode)
 			} else {
-				off := int(run.alpha_off) + (rx0 - int(run.x0))
+				off := int(sb.runs.alpha_off[r_idx]) + (rx0 - rx0_raw)
 				vals := sb.alpha_pool[off : off + span]
 				if smask_ref == nil {
 					composite_coverage_row_win(surf, surf_win.x0, surf_win.y0, surf_w, row, rx0, rx1, vals, nil, src_rgba, alpha_is_shape, blend_mode)

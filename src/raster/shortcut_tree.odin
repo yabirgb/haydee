@@ -4,9 +4,318 @@ import "core:math"
 import "core:mem"
 import gfx "../gfx"
 
-SHORTCUT_TILE_PX :: 16
-SHORTCUT_LEAF_SIZE :: 8
+SHORTCUT_TILE_PX       :: 16
+SHORTCUT_LEAF_SIZE     :: 8
 SHORTCUT_MIN_PLAN_CMDS :: 8
+
+Hot_Cmd_Flag :: enum u8 {
+	Is_Rect              = 0,
+	Is_Opaque_Rect       = 1,
+	Is_Unbounded         = 2,
+	Isolated             = 3,
+	Knockout             = 4,
+	Alpha_Is_Shape       = 5,
+	Has_Shading_Shape    = 6,
+	Has_Pattern_Base_Ctm = 7,
+}
+
+hot_flag_has :: #force_inline proc "contextless" (flags: u8, bit: Hot_Cmd_Flag) -> bool {
+	return (flags & (u8(1) << u8(bit))) != 0
+}
+
+hot_flag_bit :: #force_inline proc "contextless" (bit: Hot_Cmd_Flag) -> u8 {
+	return u8(1) << u8(bit)
+}
+
+// Hot_Cmd_SoA holds compact hot per-command culling and dispatch arrays scanned linearly
+// during BVH build, occluder testing, and per-band execution without touching cold payloads.
+Hot_Cmd_SoA :: struct {
+	count:          int,
+	kinds:          []Cmd_Kind,
+	bboxes:         []gfx.Rect_F64,
+	flags:          []u8,
+	clip_layer_ids: []u32,
+	ctm_ids:        []u32,
+	payload_ids:    []u32,
+	allocator:      mem.Allocator,
+}
+
+Cold_Draw_Payload :: struct {
+	path:             Path,
+	rule:             Fill_Rule,
+	stroke_style:     Stroke_Style,
+	flatness:         f64,
+	color:            gfx.RGBA_F64,
+	blend_mode:       gfx.Blend_Mode,
+	shading:          ^Shading_Desc,
+	pattern:          ^Tiling_Pattern_Desc,
+	pattern_base_ctm: gfx.Matrix_2D,
+}
+
+Cold_Group_Payload :: struct {
+	group_alpha: f64,
+	blend_mode:  gfx.Blend_Mode,
+}
+
+Cold_Cmd_Payloads :: struct {
+	ctms:      []gfx.Matrix_2D, // index 0 is always gfx.MATRIX_IDENTITY
+	draws:     []Cold_Draw_Payload,
+	groups:    []Cold_Group_Payload,
+	smasks:    []gfx.Soft_Mask,
+	allocator: mem.Allocator,
+}
+
+hot_cmd_soa_destroy :: proc(hot: ^Hot_Cmd_SoA) {
+	if hot == nil {
+		return
+	}
+	delete(hot.kinds, hot.allocator)
+	delete(hot.bboxes, hot.allocator)
+	delete(hot.flags, hot.allocator)
+	delete(hot.clip_layer_ids, hot.allocator)
+	delete(hot.ctm_ids, hot.allocator)
+	delete(hot.payload_ids, hot.allocator)
+	hot^ = {}
+}
+
+cold_cmd_payloads_destroy :: proc(cold: ^Cold_Cmd_Payloads) {
+	if cold == nil {
+		return
+	}
+	delete(cold.ctms, cold.allocator)
+	delete(cold.draws, cold.allocator)
+	delete(cold.groups, cold.allocator)
+	delete(cold.smasks, cold.allocator)
+	cold^ = {}
+}
+
+@(private)
+compute_cmd_bbox_for_ctm :: proc(cmd: Render_Cmd, eff_ctm: gfx.Matrix_2D) -> (dev_bb: gfx.Rect_F64, is_rect: bool, is_unbounded: bool) {
+	#partial switch cmd.kind {
+	case .Fill_Path, .Stroke_Path, .Fill_Pattern, .Clip_Path:
+		if len(cmd.path.points) == 0 {
+			return gfx.RECT_EMPTY, false, false
+		}
+		local_bb := path_compute_bbox(cmd.path)
+		if local_bb.x1 < local_bb.x0 || local_bb.y1 < local_bb.y0 {
+			return gfx.RECT_EMPTY, false, false
+		}
+		if (cmd.kind == .Fill_Path || cmd.kind == .Fill_Pattern) && (local_bb.x1 <= local_bb.x0 || local_bb.y1 <= local_bb.y0) {
+			return gfx.RECT_EMPTY, false, false
+		}
+		if cmd.kind == .Fill_Path || cmd.kind == .Clip_Path {
+			if r, ok_r := is_axis_aligned_rect_path(cmd.path, eff_ctm); ok_r {
+				return r, true, false
+			}
+		}
+		c0 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y0})
+		c1 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y0})
+		c2 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y1})
+		c3 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y1})
+		dbb := gfx.Rect_F64{
+			min(min(c0.x, c1.x), min(c2.x, c3.x)),
+			min(min(c0.y, c1.y), min(c2.y, c3.y)),
+			max(max(c0.x, c1.x), max(c2.x, c3.x)),
+			max(max(c0.y, c1.y), max(c2.y, c3.y)),
+		}
+		if cmd.kind == .Stroke_Path {
+			scale := max(gfx.matrix_max_scale(eff_ctm), 1.0)
+			w := max(cmd.stroke_style.line_width, 1.0)
+			miter := max(cmd.stroke_style.miter_limit, 1.0)
+			margin := 0.5 * w * scale * miter + 2.0
+			dbb.x0 -= margin
+			dbb.y0 -= margin
+			dbb.x1 += margin
+			dbb.y1 += margin
+		}
+		return dbb, false, false
+
+	case .Fill_Shading:
+		if cmd.has_shading_shape {
+			if len(cmd.path.points) == 0 {
+				return gfx.RECT_EMPTY, false, false
+			}
+			local_bb := path_compute_bbox(cmd.path)
+			if local_bb.x1 <= local_bb.x0 || local_bb.y1 <= local_bb.y0 {
+				return gfx.RECT_EMPTY, false, false
+			}
+			if r, ok_r := is_axis_aligned_rect_path(cmd.path, eff_ctm); ok_r {
+				return r, true, false
+			}
+			c0 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y0})
+			c1 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y0})
+			c2 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y1})
+			c3 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y1})
+			dbb := gfx.Rect_F64{
+				min(min(c0.x, c1.x), min(c2.x, c3.x)),
+				min(min(c0.y, c1.y), min(c2.y, c3.y)),
+				max(max(c0.x, c1.x), max(c2.x, c3.x)),
+				max(max(c0.y, c1.y), max(c2.y, c3.y)),
+			}
+			return dbb, false, false
+		}
+		if cmd.shading != nil && cmd.shading.has_bbox {
+			nb := gfx.rect_normalize(cmd.shading.bbox)
+			if nb.x1 <= nb.x0 || nb.y1 <= nb.y0 {
+				return gfx.RECT_EMPTY, false, false
+			}
+			c0 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{nb.x0, nb.y0})
+			c1 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{nb.x1, nb.y0})
+			c2 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{nb.x0, nb.y1})
+			c3 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{nb.x1, nb.y1})
+			dbb := gfx.Rect_F64{
+				min(min(c0.x, c1.x), min(c2.x, c3.x)),
+				min(min(c0.y, c1.y), min(c2.y, c3.y)),
+				max(max(c0.x, c1.x), max(c2.x, c3.x)),
+				max(max(c0.y, c1.y), max(c2.y, c3.y)),
+			}
+			return dbb, false, false
+		}
+		return gfx.RECT_EMPTY, false, true
+	}
+	return gfx.RECT_EMPTY, false, false
+}
+
+// render_cmds_to_soa packs AoS Render_Cmd slice into Hot_Cmd_SoA culling metadata and Cold_Cmd_Payloads.
+render_cmds_to_soa :: proc(
+	cmds: []Render_Cmd,
+	parent_ctm := gfx.MATRIX_IDENTITY,
+	allocator := context.allocator,
+) -> (hot: Hot_Cmd_SoA, cold: Cold_Cmd_Payloads) {
+	n := len(cmds)
+	if n == 0 {
+		return {}, {}
+	}
+
+	is_ident_parent := parent_ctm == gfx.MATRIX_IDENTITY
+
+	hot = Hot_Cmd_SoA{
+		count          = n,
+		kinds          = make([]Cmd_Kind, n, allocator),
+		bboxes         = make([]gfx.Rect_F64, n, allocator),
+		flags          = make([]u8, n, allocator),
+		clip_layer_ids = make([]u32, n, allocator),
+		ctm_ids        = make([]u32, n, allocator),
+		payload_ids    = make([]u32, n, allocator),
+		allocator      = allocator,
+	}
+
+	ctms_dyn := make([dynamic]gfx.Matrix_2D, 1, max(min(n / 4, 256), 16), allocator)
+	ctms_dyn[0] = gfx.MATRIX_IDENTITY
+
+	draws_dyn  := make([dynamic]Cold_Draw_Payload, 0, n, allocator)
+	groups_dyn := make([dynamic]Cold_Group_Payload, 0, 16, allocator)
+	smasks_dyn := make([dynamic]gfx.Soft_Mask, 0, 16, allocator)
+
+	clip_stack := make([dynamic]u32, 0, 32, context.temp_allocator)
+	defer delete(clip_stack)
+	cur_clip_layer: u32 = 0
+	next_clip_layer: u32 = 1
+
+	intern_ctm :: #force_inline proc(ctms: ^[dynamic]gfx.Matrix_2D, m: gfx.Matrix_2D) -> u32 {
+		if m == gfx.MATRIX_IDENTITY {
+			return 0
+		}
+		last := len(ctms^) - 1
+		if last > 0 && ctms^[last] == m {
+			return u32(last)
+		}
+		append(ctms, m)
+		return u32(len(ctms^) - 1)
+	}
+
+	for cmd, i in cmds {
+		hot.kinds[i] = cmd.kind
+		hot.bboxes[i] = gfx.RECT_EMPTY
+		hot.clip_layer_ids[i] = cur_clip_layer
+
+		#partial switch cmd.kind {
+		case .Fill_Path, .Stroke_Path, .Clip_Path, .Fill_Shading, .Fill_Pattern:
+			eff_ctm := cmd.ctm if is_ident_parent else gfx.matrix_multiply(cmd.ctm, parent_ctm)
+			dbb, is_r, unb := compute_cmd_bbox_for_ctm(cmd, eff_ctm)
+			hot.bboxes[i] = dbb
+
+			f: u8 = 0
+			if is_r {
+				f |= hot_flag_bit(.Is_Rect)
+				if cmd.kind == .Fill_Path && cmd.color.a >= 1.0 - 1e-9 &&
+				   (cmd.blend_mode == .Normal || cmd.blend_mode == .Compatible) {
+					f |= hot_flag_bit(.Is_Opaque_Rect)
+				}
+			}
+			if unb {
+				f |= hot_flag_bit(.Is_Unbounded)
+			}
+			if cmd.alpha_is_shape {
+				f |= hot_flag_bit(.Alpha_Is_Shape)
+			}
+			if cmd.has_shading_shape {
+				f |= hot_flag_bit(.Has_Shading_Shape)
+			}
+			if cmd.has_pattern_base_ctm {
+				f |= hot_flag_bit(.Has_Pattern_Base_Ctm)
+			}
+			hot.flags[i] = f
+			hot.ctm_ids[i] = intern_ctm(&ctms_dyn, eff_ctm)
+
+			pid := u32(len(draws_dyn))
+			append(&draws_dyn, Cold_Draw_Payload{
+				path             = cmd.path,
+				rule             = cmd.rule,
+				stroke_style     = cmd.stroke_style,
+				flatness         = cmd.flatness,
+				color            = cmd.color,
+				blend_mode       = cmd.blend_mode,
+				shading          = cmd.shading,
+				pattern          = cmd.pattern,
+				pattern_base_ctm = cmd.pattern_base_ctm,
+			})
+			hot.payload_ids[i] = pid
+
+			if cmd.kind == .Clip_Path {
+				cur_clip_layer = next_clip_layer
+				next_clip_layer += 1
+				hot.clip_layer_ids[i] = cur_clip_layer
+			}
+
+		case .Save_State:
+			append(&clip_stack, cur_clip_layer)
+
+		case .Restore_State:
+			if len(clip_stack) > 0 {
+				cur_clip_layer = pop(&clip_stack)
+			}
+			hot.clip_layer_ids[i] = cur_clip_layer
+
+		case .Begin_Group:
+			f: u8 = 0
+			if cmd.isolated { f |= hot_flag_bit(.Isolated) }
+			if cmd.knockout { f |= hot_flag_bit(.Knockout) }
+			if cmd.alpha_is_shape { f |= hot_flag_bit(.Alpha_Is_Shape) }
+			hot.flags[i] = f
+			pid := u32(len(groups_dyn))
+			append(&groups_dyn, Cold_Group_Payload{
+				group_alpha = cmd.group_alpha,
+				blend_mode  = cmd.blend_mode,
+			})
+			hot.payload_ids[i] = pid
+
+		case .Begin_SMask:
+			pid := u32(len(smasks_dyn))
+			append(&smasks_dyn, cmd.smask)
+			hot.payload_ids[i] = pid
+		}
+	}
+
+	cold = Cold_Cmd_Payloads{
+		ctms      = ctms_dyn[:],
+		draws     = draws_dyn[:],
+		groups    = groups_dyn[:],
+		smasks    = smasks_dyn[:],
+		allocator = allocator,
+	}
+	return hot, cold
+}
 
 @(private)
 Shortcut_BVH_Node :: struct {
@@ -19,12 +328,7 @@ Shortcut_BVH_Node :: struct {
 }
 
 @(private)
-Shortcut_Cmd_Meta :: struct {
-	dev_bbox:              gfx.Rect_F64,
-	rect_dev:              gfx.Rect_F64,
-	is_rect:               bool,
-	is_opaque_rect:        bool,
-	is_unbounded:          bool,
+Shortcut_Scope_Meta :: struct {
 	match_idx:             i32,
 	subtree_bbox:          gfx.Rect_F64,
 	subtree_unbounded:     bool,
@@ -39,7 +343,7 @@ Shortcut_Run :: struct {
 }
 
 Shortcut_Plan :: struct {
-	metas:      []Shortcut_Cmd_Meta,
+	scopes:     []Shortcut_Scope_Meta,
 	run_by_cmd: []i32,
 	runs:       [dynamic]Shortcut_Run,
 	nodes:      [dynamic]Shortcut_BVH_Node,
@@ -52,104 +356,21 @@ is_pure_draw_cmd_kind :: #force_inline proc "contextless" (k: Cmd_Kind) -> bool 
 }
 
 @(private)
-compute_cmd_root_bbox :: proc(cmd: Render_Cmd) -> (dev_bb: gfx.Rect_F64, is_rect: bool, rect_dev: gfx.Rect_F64, is_unbounded: bool) {
-	#partial switch cmd.kind {
-	case .Fill_Path, .Stroke_Path, .Fill_Pattern:
-		if len(cmd.path.points) == 0 {
-			return gfx.RECT_EMPTY, false, {}, false
-		}
-		local_bb := path_compute_bbox(cmd.path)
-		if local_bb.x1 < local_bb.x0 || local_bb.y1 < local_bb.y0 {
-			return gfx.RECT_EMPTY, false, {}, false
-		}
-		if (cmd.kind == .Fill_Path || cmd.kind == .Fill_Pattern) && (local_bb.x1 <= local_bb.x0 || local_bb.y1 <= local_bb.y0) {
-			return gfx.RECT_EMPTY, false, {}, false
-		}
-		c0 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{local_bb.x0, local_bb.y0})
-		c1 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{local_bb.x1, local_bb.y0})
-		c2 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{local_bb.x0, local_bb.y1})
-		c3 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{local_bb.x1, local_bb.y1})
-		dbb := gfx.Rect_F64{
-			min(min(c0.x, c1.x), min(c2.x, c3.x)),
-			min(min(c0.y, c1.y), min(c2.y, c3.y)),
-			max(max(c0.x, c1.x), max(c2.x, c3.x)),
-			max(max(c0.y, c1.y), max(c2.y, c3.y)),
-		}
-		if cmd.kind == .Stroke_Path {
-			scale := max(gfx.matrix_max_scale(cmd.ctm), 1.0)
-			w := max(cmd.stroke_style.line_width, 1.0)
-			miter := max(cmd.stroke_style.miter_limit, 1.0)
-			margin := 0.5 * w * scale * miter + 2.0
-			dbb.x0 -= margin
-			dbb.y0 -= margin
-			dbb.x1 += margin
-			dbb.y1 += margin
-		}
-		if cmd.kind == .Fill_Path {
-			if r, ok_r := is_axis_aligned_rect_path(cmd.path, cmd.ctm); ok_r {
-				return dbb, true, r, false
-			}
-		}
-		return dbb, false, {}, false
-
-	case .Fill_Shading:
-		if cmd.has_shading_shape {
-			if len(cmd.path.points) == 0 {
-				return gfx.RECT_EMPTY, false, {}, false
-			}
-			local_bb := path_compute_bbox(cmd.path)
-			if local_bb.x1 <= local_bb.x0 || local_bb.y1 <= local_bb.y0 {
-				return gfx.RECT_EMPTY, false, {}, false
-			}
-			c0 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{local_bb.x0, local_bb.y0})
-			c1 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{local_bb.x1, local_bb.y0})
-			c2 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{local_bb.x0, local_bb.y1})
-			c3 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{local_bb.x1, local_bb.y1})
-			dbb := gfx.Rect_F64{
-				min(min(c0.x, c1.x), min(c2.x, c3.x)),
-				min(min(c0.y, c1.y), min(c2.y, c3.y)),
-				max(max(c0.x, c1.x), max(c2.x, c3.x)),
-				max(max(c0.y, c1.y), max(c2.y, c3.y)),
-			}
-			return dbb, false, {}, false
-		}
-		if cmd.shading != nil && cmd.shading.has_bbox {
-			nb := gfx.rect_normalize(cmd.shading.bbox)
-			if nb.x1 <= nb.x0 || nb.y1 <= nb.y0 {
-				return gfx.RECT_EMPTY, false, {}, false
-			}
-			c0 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{nb.x0, nb.y0})
-			c1 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{nb.x1, nb.y0})
-			c2 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{nb.x0, nb.y1})
-			c3 := gfx.matrix_transform_point(cmd.ctm, gfx.Vec2{nb.x1, nb.y1})
-			dbb := gfx.Rect_F64{
-				min(min(c0.x, c1.x), min(c2.x, c3.x)),
-				min(min(c0.y, c1.y), min(c2.y, c3.y)),
-				max(max(c0.x, c1.x), max(c2.x, c3.x)),
-				max(max(c0.y, c1.y), max(c2.y, c3.y)),
-			}
-			return dbb, false, {}, false
-		}
-		return gfx.RECT_EMPTY, false, {}, true
-	}
-	return gfx.RECT_EMPTY, false, {}, false
-}
-
-@(private)
-build_bvh_subtree :: proc(
-	metas: []Shortcut_Cmd_Meta,
+build_bvh_subtree_soa :: proc(
+	hot: ^Hot_Cmd_SoA,
 	nodes: ^[dynamic]Shortcut_BVH_Node,
 	lo, hi: int,
 ) -> i32 {
 	if hi - lo <= SHORTCUT_LEAF_SIZE {
 		bb := gfx.RECT_EMPTY
 		unb := false
+		bboxes := hot.bboxes
+		flags  := hot.flags
 		for i in lo..<hi {
-			m := metas[i]
-			if m.is_unbounded {
+			if hot_flag_has(flags[i], .Is_Unbounded) {
 				unb = true
-			} else if !gfx.rect_is_empty(m.dev_bbox) {
-				bb = gfx.rect_union(bb, m.dev_bbox)
+			} else if !gfx.rect_is_empty(bboxes[i]) {
+				bb = gfx.rect_union(bb, bboxes[i])
 			}
 		}
 		idx := i32(len(nodes))
@@ -165,8 +386,8 @@ build_bvh_subtree :: proc(
 	}
 
 	mid := lo + (hi - lo) / 2
-	l_idx := build_bvh_subtree(metas, nodes, lo, mid)
-	r_idx := build_bvh_subtree(metas, nodes, mid, hi)
+	l_idx := build_bvh_subtree_soa(hot, nodes, lo, mid)
+	r_idx := build_bvh_subtree_soa(hot, nodes, mid, hi)
 	ln := nodes[l_idx]
 	rn := nodes[r_idx]
 	idx := i32(len(nodes))
@@ -181,10 +402,10 @@ build_bvh_subtree :: proc(
 	return idx
 }
 
-shortcut_plan_build :: proc(cmds: []Render_Cmd, allocator := context.allocator) -> Shortcut_Plan {
-	n := len(cmds)
+shortcut_plan_build_soa :: proc(hot: ^Hot_Cmd_SoA, allocator := context.allocator) -> Shortcut_Plan {
+	n := hot.count if hot != nil else 0
 	plan := Shortcut_Plan{
-		metas      = make([]Shortcut_Cmd_Meta, n, allocator),
+		scopes     = make([]Shortcut_Scope_Meta, n, allocator),
 		run_by_cmd = make([]i32, n, allocator),
 		runs       = make([dynamic]Shortcut_Run, 0, 16, allocator),
 		nodes      = make([dynamic]Shortcut_BVH_Node, 0, max(n / 4, 16), allocator),
@@ -192,6 +413,9 @@ shortcut_plan_build :: proc(cmds: []Render_Cmd, allocator := context.allocator) 
 	}
 	for &r in plan.run_by_cmd {
 		r = -1
+	}
+	if hot == nil || n == 0 {
+		return plan
 	}
 
 	Scope_Frame :: struct {
@@ -221,23 +445,18 @@ shortcut_plan_build :: proc(cmds: []Render_Cmd, allocator := context.allocator) 
 		}
 	}
 
-	for cmd, i in cmds {
-		m := &plan.metas[i]
-		m.match_idx = -1
-		m.subtree_bbox = gfx.RECT_EMPTY
+	kinds  := hot.kinds
+	bboxes := hot.bboxes
+	flags  := hot.flags
 
-		switch cmd.kind {
+	for i in 0..<n {
+		sm := &plan.scopes[i]
+		sm.match_idx = -1
+		sm.subtree_bbox = gfx.RECT_EMPTY
+
+		switch kinds[i] {
 		case .Fill_Path, .Stroke_Path, .Fill_Shading, .Fill_Pattern:
-			dbb, is_r, rd, unb := compute_cmd_root_bbox(cmd)
-			m.dev_bbox = dbb
-			m.is_rect = is_r
-			m.rect_dev = rd
-			m.is_unbounded = unb
-			if cmd.kind == .Fill_Path && is_r && cmd.color.a >= 1.0 - 1e-9 &&
-			   (cmd.blend_mode == .Normal || cmd.blend_mode == .Compatible) {
-				m.is_opaque_rect = true
-			}
-			propagate_draw(&stack, dbb, unb)
+			propagate_draw(&stack, bboxes[i], hot_flag_has(flags[i], .Is_Unbounded))
 
 		case .Save_State:
 			append(&stack, Scope_Frame{
@@ -253,9 +472,9 @@ shortcut_plan_build :: proc(cmds: []Render_Cmd, allocator := context.allocator) 
 			save_depth = max(save_depth - 1, 0)
 			if len(stack) > 0 && stack[len(stack) - 1].kind == .Save_State {
 				fr := pop(&stack)
-				plan.metas[fr.open_idx].match_idx = i32(i)
-				plan.metas[fr.open_idx].subtree_bbox = fr.bbox
-				plan.metas[fr.open_idx].subtree_unbounded = fr.unbounded
+				plan.scopes[fr.open_idx].match_idx = i32(i)
+				plan.scopes[fr.open_idx].subtree_bbox = fr.bbox
+				plan.scopes[fr.open_idx].subtree_unbounded = fr.unbounded
 				propagate_draw(&stack, fr.bbox, fr.unbounded)
 			} else {
 				for &fr in stack {
@@ -275,7 +494,7 @@ shortcut_plan_build :: proc(cmds: []Render_Cmd, allocator := context.allocator) 
 		case .End_Group:
 			if len(stack) > 0 && stack[len(stack) - 1].kind == .Begin_Group {
 				fr := pop(&stack)
-				om := &plan.metas[fr.open_idx]
+				om := &plan.scopes[fr.open_idx]
 				om.match_idx = i32(i)
 				om.subtree_bbox = fr.bbox
 				om.subtree_unbounded = fr.unbounded
@@ -303,13 +522,11 @@ shortcut_plan_build :: proc(cmds: []Render_Cmd, allocator := context.allocator) 
 			smask_depth = max(smask_depth - 1, 0)
 			if len(stack) > 0 && stack[len(stack) - 1].kind == .Begin_SMask {
 				fr := pop(&stack)
-				om := &plan.metas[fr.open_idx]
+				om := &plan.scopes[fr.open_idx]
 				om.match_idx = i32(i)
 				om.subtree_bbox = fr.bbox
 				om.subtree_unbounded = fr.unbounded
 				om.balanced_no_clip_leak = (save_depth == fr.save_depth_at_entry)
-				// SMask clips/draws only mask future outer draws, do not leak into outer group draws unless used;
-				// keeping outer bbox unaffected preserves tight outer bounds.
 			} else {
 				for &fr in stack {
 					fr.clip_leaked = true
@@ -317,10 +534,8 @@ shortcut_plan_build :: proc(cmds: []Render_Cmd, allocator := context.allocator) 
 			}
 
 		case .Clear_SMask:
-			// Does not alter spatial bounds
 
 		case .Clip_Path:
-			// Any Clip_Path outside an SMask and at or below a group's entry save depth leaks out if group skipped
 			if smask_depth == 0 {
 				for &fr in stack {
 					if fr.kind == .Begin_Group && save_depth <= fr.save_depth_at_entry {
@@ -331,19 +546,19 @@ shortcut_plan_build :: proc(cmds: []Render_Cmd, allocator := context.allocator) 
 		}
 	}
 
-	// Build BVHs for contiguous pure-draw runs of length >= SHORTCUT_MIN_PLAN_CMDS
+	// Build BVHs for contiguous pure-draw runs of length >= SHORTCUT_MIN_PLAN_CMDS scanning ONLY hot.kinds
 	idx := 0
 	for idx < n {
-		if !is_pure_draw_cmd_kind(cmds[idx].kind) {
+		if !is_pure_draw_cmd_kind(kinds[idx]) {
 			idx += 1
 			continue
 		}
 		end := idx + 1
-		for end < n && is_pure_draw_cmd_kind(cmds[end].kind) {
+		for end < n && is_pure_draw_cmd_kind(kinds[end]) {
 			end += 1
 		}
 		if end - idx >= SHORTCUT_MIN_PLAN_CMDS {
-			root := build_bvh_subtree(plan.metas, &plan.nodes, idx, end)
+			root := build_bvh_subtree_soa(hot, &plan.nodes, idx, end)
 			run_idx := i32(len(plan.runs))
 			append(&plan.runs, Shortcut_Run{
 				start_cmd = i32(idx),
@@ -358,11 +573,18 @@ shortcut_plan_build :: proc(cmds: []Render_Cmd, allocator := context.allocator) 
 	return plan
 }
 
+shortcut_plan_build :: proc(cmds: []Render_Cmd, allocator := context.allocator) -> Shortcut_Plan {
+	hot, cold := render_cmds_to_soa(cmds, gfx.MATRIX_IDENTITY, context.temp_allocator)
+	defer hot_cmd_soa_destroy(&hot)
+	defer cold_cmd_payloads_destroy(&cold)
+	return shortcut_plan_build_soa(&hot, allocator)
+}
+
 shortcut_plan_destroy :: proc(plan: ^Shortcut_Plan) {
 	if plan == nil {
 		return
 	}
-	delete(plan.metas, plan.allocator)
+	delete(plan.scopes, plan.allocator)
 	delete(plan.run_by_cmd, plan.allocator)
 	delete(plan.runs)
 	delete(plan.nodes)
@@ -380,10 +602,10 @@ shortcut_subtree_window :: proc(
 	clip: ^Band_Clip_State,
 	restrict_to_clip: bool,
 ) -> (win: Surf_Window, ok: bool) {
-	if plan == nil || cmd_idx < 0 || cmd_idx >= len(plan.metas) {
+	if plan == nil || cmd_idx < 0 || cmd_idx >= len(plan.scopes) {
 		return {}, false
 	}
-	m := &plan.metas[cmd_idx]
+	m := &plan.scopes[cmd_idx]
 	if m.match_idx <= i32(cmd_idx) || !m.balanced_no_clip_leak || m.subtree_unbounded {
 		return {}, false
 	}
@@ -425,11 +647,12 @@ shortcut_subtree_window :: proc(
 	return w, true
 }
 
-// shortcut_query_draw_run performs top-down BVH + reverse painter-order opaque occlusion
-// culling over a pure-draw run, writing surviving command indices in ascending painter order.
+// shortcut_query_draw_run_soa performs top-down BVH + reverse painter-order opaque occlusion
+// culling purely over Hot_Cmd_SoA arrays, writing surviving command indices in ascending painter order.
 @(private)
-shortcut_query_draw_run :: proc(
+shortcut_query_draw_run_soa :: proc(
 	plan: ^Shortcut_Plan,
+	hot: ^Hot_Cmd_SoA,
 	run_idx: int,
 	active_win: Surf_Window,
 	band_y0_i, band_w, band_h: int,
@@ -438,7 +661,7 @@ shortcut_query_draw_run :: proc(
 	out_cmds: ^[dynamic]int,
 ) {
 	clear(out_cmds)
-	if plan == nil || run_idx < 0 || run_idx >= len(plan.runs) || surf_window_empty(active_win) {
+	if plan == nil || hot == nil || run_idx < 0 || run_idx >= len(plan.runs) || surf_window_empty(active_win) {
 		return
 	}
 	run := plan.runs[run_idx]
@@ -518,7 +741,9 @@ shortcut_query_draw_run :: proc(
 		return false
 	}
 
-	band_y0_f := f64(band_y0_i)
+	hot_bboxes := hot.bboxes
+	hot_flags  := hot.flags
+	band_y0_f  := f64(band_y0_i)
 	stack: [64]i32
 	sp := 0
 	stack[0] = run.root_node
@@ -539,24 +764,23 @@ shortcut_query_draw_run :: proc(
 			}
 			continue
 		}
-		// Leaf: walk backward cmd_hi-1 .. cmd_lo
+		// Leaf: walk backward cmd_hi-1 .. cmd_lo scanning ONLY compact hot arrays
 		for k := int(node.cmd_hi) - 1; k >= int(node.cmd_lo); k -= 1 {
 			if live_tiles == 0 {
 				break
 			}
-			m := &plan.metas[k]
-			if !m.is_unbounded && !bbox_has_live_tile(m.dev_bbox, band_y0_f, band_w, band_h, nx, ny, active_win, tile_dead) {
+			f := hot_flags[k]
+			bb := hot_bboxes[k]
+			if !hot_flag_has(f, .Is_Unbounded) && !bbox_has_live_tile(bb, band_y0_f, band_w, band_h, nx, ny, active_win, tile_dead) {
 				continue
 			}
 			append(out_cmds, k)
-			if can_occlude && m.is_opaque_rect {
-				// Mark all tiles strictly contained inside opaque rect (at pixel boundaries) as occluded
-				rx0 := max(m.rect_dev.x0, f64(active_win.x0))
-				ry0 := max(m.rect_dev.y0 - band_y0_f, f64(active_win.y0))
-				rx1 := min(m.rect_dev.x1, f64(active_win.x1))
-				ry1 := min(m.rect_dev.y1 - band_y0_f, f64(active_win.y1))
+			if can_occlude && hot_flag_has(f, .Is_Opaque_Rect) {
+				rx0 := max(bb.x0, f64(active_win.x0))
+				ry0 := max(bb.y0 - band_y0_f, f64(active_win.y0))
+				rx1 := min(bb.x1, f64(active_win.x1))
+				ry1 := min(bb.y1 - band_y0_f, f64(active_win.y1))
 				if rx1 > rx0 && ry1 > ry0 {
-					// Interior full tiles strictly inside [ceil(rx0)..floor(rx1)) x [ceil(ry0)..floor(ry1))
 					pix_x0 := int(math.ceil(rx0))
 					pix_y0 := int(math.ceil(ry0))
 					pix_x1 := int(math.floor(rx1))
@@ -565,7 +789,6 @@ shortcut_query_draw_run :: proc(
 					ty0 := (pix_y0 + SHORTCUT_TILE_PX - 1) / SHORTCUT_TILE_PX
 					tx1 := pix_x1 / SHORTCUT_TILE_PX
 					ty1 := pix_y1 / SHORTCUT_TILE_PX
-					// Handle right/bottom partial band edge tile if rect extends to band_w/band_h
 					if pix_x1 >= band_w { tx1 = nx }
 					if pix_y1 >= band_h { ty1 = ny }
 					for ty in ty0..<min(ty1, ny) {

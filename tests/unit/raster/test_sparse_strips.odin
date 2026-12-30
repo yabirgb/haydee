@@ -1,6 +1,8 @@
 package test_raster
 
 import "core:fmt"
+import "core:mem"
+import "core:slice"
 import "core:testing"
 import "core:time"
 import gfx "../../../src/gfx"
@@ -923,4 +925,260 @@ test_verifier_regressions_knockout_smask_and_pattern_blit :: proc(t: ^testing.T)
 	gap_y := (16 * 64 + 10) * 4
 	testing.expect(t, abs(int(fb4.pixels[gap_x + 0]) - 128) <= 2)
 	testing.expect(t, abs(int(fb4.pixels[gap_y + 0]) - 128) <= 2)
+}
+
+@(test)
+test_dod_render_soa_parallel_parity :: proc(t: ^testing.T) {
+	W :: 64
+	H :: 64
+
+	pb_r, pb_c, pb_tri, pb_str, pb_sm, pb_pat: raster.Path_Builder
+	raster.path_builder_init(&pb_r)
+	raster.path_builder_init(&pb_c)
+	raster.path_builder_init(&pb_tri)
+	raster.path_builder_init(&pb_str)
+	raster.path_builder_init(&pb_sm)
+	raster.path_builder_init(&pb_pat)
+	defer {
+		raster.path_builder_destroy(&pb_r)
+		raster.path_builder_destroy(&pb_c)
+		raster.path_builder_destroy(&pb_tri)
+		raster.path_builder_destroy(&pb_str)
+		raster.path_builder_destroy(&pb_sm)
+		raster.path_builder_destroy(&pb_pat)
+	}
+
+	raster.path_rect(&pb_r, 0, 0, 64, 64)
+	raster.path_rect(&pb_c, 6, 6, 52, 52)
+	raster.path_move_to(&pb_tri, 12, 8)
+	raster.path_line_to(&pb_tri, 58, 30)
+	raster.path_line_to(&pb_tri, 18, 56)
+	raster.path_close(&pb_tri)
+	raster.path_move_to(&pb_str, 8, 8)
+	raster.path_line_to(&pb_str, 56, 56)
+	raster.path_rect(&pb_sm, 16, 16, 32, 32)
+	raster.path_rect(&pb_pat, 0, 0, 4, 4)
+
+	pat := raster.Tiling_Pattern_Desc{
+		id          = 951,
+		paint_type  = .Colored,
+		tiling_type = 1,
+		bbox        = {0, 0, 8, 8},
+		x_step      = 8,
+		y_step      = 8,
+		pat_matrix  = gfx.MATRIX_IDENTITY,
+		cmds        = []raster.Render_Cmd{{
+			kind = .Fill_Path, path = raster.path_builder_as_path(&pb_pat), rule = .Non_Zero,
+			ctm = gfx.MATRIX_IDENTITY, color = {0.2, 0.7, 0.3, 1}, blend_mode = .Normal,
+		}},
+	}
+
+	fn_ax :: proc(in_vals, out_vals: []f64, _: rawptr) -> bool {
+		t_v := in_vals[0]
+		out_vals[0], out_vals[1], out_vals[2] = t_v, 0.3, 1.0 - t_v
+		return true
+	}
+	sh := raster.Shading_Desc{
+		shading_type = .Axial,
+		color_space  = &gfx.DEVICE_RGB_CS,
+		fn           = fn_ax,
+		coords       = {0, 0, 64, 0, 0, 0},
+		domain_1d    = {0, 1},
+		extend       = {true, true},
+	}
+
+	cmds := []raster.Render_Cmd{
+		{kind = .Save_State},
+		{kind = .Clip_Path, path = raster.path_builder_as_path(&pb_c), rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY},
+		{kind = .Fill_Path, path = raster.path_builder_as_path(&pb_r), rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY, color = {0.9, 0.9, 0.85, 1}, blend_mode = .Normal},
+		{kind = .Begin_SMask, smask = gfx.Soft_Mask{kind = .Alpha}},
+		{kind = .Fill_Path, path = raster.path_builder_as_path(&pb_sm), rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 0, 0.5}, blend_mode = .Normal},
+		{kind = .End_SMask},
+		{kind = .Begin_Group, isolated = true, knockout = false, group_alpha = 0.8, blend_mode = .Multiply},
+		{kind = .Fill_Pattern, path = raster.path_builder_as_path(&pb_r), rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 0, 1}, pattern = &pat, blend_mode = .Normal},
+		{kind = .Fill_Path, path = raster.path_builder_as_path(&pb_tri), rule = .Even_Odd, ctm = gfx.MATRIX_IDENTITY, color = {0.8, 0.2, 0.2, 0.6}, blend_mode = .Normal},
+		{kind = .End_Group},
+		{kind = .Clear_SMask},
+		{kind = .Fill_Shading, ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 0, 0.4}, shading = &sh, blend_mode = .Normal},
+		{kind = .Stroke_Path, path = raster.path_builder_as_path(&pb_str), ctm = gfx.MATRIX_IDENTITY, stroke_style = raster.Stroke_Style{line_width = 3.0, line_cap = .Round}, color = {0.1, 0.1, 0.9, 1}, blend_mode = .Normal},
+		{kind = .Restore_State},
+	}
+
+	fb_aos, fb_soa: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_aos, W, H), raster.Render_Error.None)
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_soa, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb_aos)
+	defer raster.framebuffer_destroy(&fb_soa)
+
+	cfg := raster.Band_Config{band_height = 16, thread_count = 4, clear_color = {1, 1, 1, 1}}
+	_, e_aos := raster.render_bands_parallel(&fb_aos, cmds, cfg)
+	testing.expect_value(t, e_aos, raster.Render_Error.None)
+
+	hot, cold := raster.render_cmds_to_soa(cmds)
+	defer raster.hot_cmd_soa_destroy(&hot)
+	defer raster.cold_cmd_payloads_destroy(&cold)
+
+	testing.expect_value(t, hot.count, len(cmds))
+	_, e_soa := raster.render_soa_parallel(&fb_soa, &hot, &cold, cfg)
+	testing.expect_value(t, e_soa, raster.Render_Error.None)
+	testing.expect(t, slice.equal(fb_aos.pixels, fb_soa.pixels))
+}
+
+@(test)
+test_dod_malla_streaming_lattice_and_grid_fn :: proc(t: ^testing.T) {
+	// 1. 3000 x 3000 Lattice_Gouraud mesh (9M vertices = 17,988,002 triangles, 63 MB packed stream)
+	//    rendered cleanly via per-band streaming row-Y index (zero OOM / zero 14 GB triangle buffer!)
+	GRID :: 3000
+	BPV  :: 7 // 2x16-bit coords + 3x8-bit RGB
+	total_bytes := GRID * GRID * BPV
+	stream_buf := make([]u8, total_bytes)
+	defer delete(stream_buf)
+
+	for r in 0..<GRID {
+		y_u16 := u16((r * 65535) / (GRID - 1))
+		y_hi := u8(y_u16 >> 8)
+		y_lo := u8(y_u16 & 0xFF)
+		r_col := u8((r * 255) / (GRID - 1))
+		row_off := r * GRID * BPV
+		for c in 0..<GRID {
+			x_u16 := u16((c * 65535) / (GRID - 1))
+			off := row_off + c * BPV
+			stream_buf[off + 0] = u8(x_u16 >> 8)
+			stream_buf[off + 1] = u8(x_u16 & 0xFF)
+			stream_buf[off + 2] = y_hi
+			stream_buf[off + 3] = y_lo
+			stream_buf[off + 4] = r_col
+			stream_buf[off + 5] = u8((c * 255) / (GRID - 1))
+			stream_buf[off + 6] = 128
+		}
+	}
+
+	// Case A: full 1.33 px/cell density mapped [0..4000] rendered onto 512x128 crop window (no decimation!)
+	sh_malla_full := raster.Shading_Desc{
+		shading_type     = .Lattice_Gouraud,
+		color_space      = &gfx.DEVICE_RGB_CS,
+		bits_per_coord   = 16,
+		bits_per_comp    = 8,
+		vertices_per_row = GRID,
+		decode           = {0, 4000, 0, 4000, 0, 1, 0, 1, 0, 1},
+		stream_data      = stream_buf,
+	}
+	fb_full: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_full, 512, 128), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb_full)
+
+	t_m0 := time.now()
+	_, ef := raster.render_bands_parallel(&fb_full, []raster.Render_Cmd{{
+		kind = .Fill_Shading, shading = &sh_malla_full, ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 0, 1},
+	}}, raster.Band_Config{band_height = 32, thread_count = 4})
+	ms_full := time.duration_milliseconds(time.since(t_m0))
+	testing.expect_value(t, ef, raster.Render_Error.None)
+	fmt.printf("[PERF] malla_3000x3000_fullres_crop (512x128, 4T, streamed): %.2f ms\n", ms_full)
+
+	// At (400, 100): r ~ 100/4000*255=6, g ~ 400/4000*255=26, b ~ 128
+	mf_i := (100 * 512 + 400) * 4
+	testing.expect(t, abs(int(fb_full.pixels[mf_i + 0]) - 6) <= 2)
+	testing.expect(t, abs(int(fb_full.pixels[mf_i + 1]) - 26) <= 2)
+	testing.expect(t, abs(int(fb_full.pixels[mf_i + 2]) - 128) <= 2)
+
+	// Case B: subpixel-dense 3000x3000 mapped [0..500] onto 500x500 (0.166 px/cell < 0.5 px -> decimated!)
+	sh_malla_sub := sh_malla_full
+	sh_malla_sub.decode = {0, 500, 0, 500, 0, 1, 0, 1, 0, 1}
+	fb_sub: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_sub, 500, 500), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb_sub)
+
+	t_m1 := time.now()
+	_, esub := raster.render_bands_parallel(&fb_sub, []raster.Render_Cmd{{
+		kind = .Fill_Shading, shading = &sh_malla_sub, ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 0, 1},
+	}}, raster.Band_Config{band_height = 64, thread_count = 4})
+	ms_sub := time.duration_milliseconds(time.since(t_m1))
+	testing.expect_value(t, esub, raster.Render_Error.None)
+	fmt.printf("[PERF] malla_3000x3000_subpixel_decimated (500x500, 4T): %.2f ms\n", ms_sub)
+
+	// At (250, 250): ~50% x, 50% y -> (128, 128, 128)
+	ms_i := (250 * 500 + 250) * 4
+	testing.expect(t, abs(int(fb_sub.pixels[ms_i + 0]) - 128) <= 3)
+	testing.expect(t, abs(int(fb_sub.pixels[ms_i + 1]) - 128) <= 3)
+	testing.expect(t, abs(int(fb_sub.pixels[ms_i + 2]) - 128) <= 2)
+
+	// 2. Grid_Shading_Fn (RAA hook on Type 1 Function shading) + fallback when returning false
+	Grid_Test_Ctx :: struct {
+		calls:       int,
+		should_fail: bool,
+	}
+	test_grid_cb :: proc(
+		x0, y0, x1, y1: int,
+		band_y0_i: int,
+		inv_dev_to_sh: gfx.Matrix_2D,
+		domain_2d: [4]f64,
+		n_cs: int,
+		out_vals: []f64,
+		out_hit: []bool,
+		ctx: rawptr,
+		scratch_alloc: mem.Allocator,
+	) -> bool {
+		_ = scratch_alloc
+		gc := (^Grid_Test_Ctx)(ctx)
+		gc.calls += 1
+		if gc.should_fail {
+			return false
+		}
+		rw := x1 - x0
+		for row in y0..<y1 {
+			py := f64(band_y0_i + row) + 0.5
+			for px in x0..<x1 {
+				px_c := f64(px) + 0.5
+				u := inv_dev_to_sh.a * px_c + inv_dev_to_sh.c * py + inv_dev_to_sh.e
+				v := inv_dev_to_sh.b * px_c + inv_dev_to_sh.d * py + inv_dev_to_sh.f
+				gi := (row - y0) * rw + (px - x0)
+				if u >= domain_2d[0] && u <= domain_2d[1] && v >= domain_2d[2] && v <= domain_2d[3] {
+					out_vals[gi * n_cs + 0] = u / 32.0
+					out_vals[gi * n_cs + 1] = v / 32.0
+					out_vals[gi * n_cs + 2] = 0.5
+					out_hit[gi] = true
+				}
+			}
+		}
+		return true
+	}
+	scalar_fallback_fn :: proc(in_vals, out_vals: []f64, _: rawptr) -> bool {
+		out_vals[0] = in_vals[0] / 32.0
+		out_vals[1] = in_vals[1] / 32.0
+		out_vals[2] = 0.5
+		return true
+	}
+
+	g_ctx := Grid_Test_Ctx{}
+	sh_grid := raster.Shading_Desc{
+		shading_type = .Function,
+		color_space  = &gfx.DEVICE_RGB_CS,
+		fn           = scalar_fallback_fn,
+		grid_fn      = test_grid_cb,
+		fn_ctx       = &g_ctx,
+		domain_2d    = {0, 32, 0, 32},
+		sh_matrix    = gfx.MATRIX_IDENTITY,
+		has_bbox     = true,
+		bbox         = {4, 4, 28, 28},
+	}
+
+	fb_g, fb_fb: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_g, 32, 32), raster.Render_Error.None)
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_fb, 32, 32), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb_g)
+	defer raster.framebuffer_destroy(&fb_fb)
+
+	// 1 thread avoids data race on g_ctx.calls while testing grid_fn invocation + fallback parity
+	_, eg1 := raster.render_bands_parallel(&fb_g, []raster.Render_Cmd{{
+		kind = .Fill_Shading, shading = &sh_grid, ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 0, 1},
+	}}, raster.Band_Config{band_height = 8, thread_count = 1, clear_color = {1, 0, 0, 1}})
+	testing.expect_value(t, eg1, raster.Render_Error.None)
+	testing.expect(t, g_ctx.calls > 0)
+
+	g_ctx.should_fail = true
+	_, eg2 := raster.render_bands_parallel(&fb_fb, []raster.Render_Cmd{{
+		kind = .Fill_Shading, shading = &sh_grid, ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 0, 1},
+	}}, raster.Band_Config{band_height = 8, thread_count = 1, clear_color = {1, 0, 0, 1}})
+	testing.expect_value(t, eg2, raster.Render_Error.None)
+	testing.expect(t, slice.equal(fb_g.pixels, fb_fb.pixels))
 }

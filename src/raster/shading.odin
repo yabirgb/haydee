@@ -29,12 +29,27 @@ Batch_Shading_Fn :: #type proc(
 	scratch_alloc: mem.Allocator,
 ) -> bool
 
+// Grid_Shading_Fn evaluates a rectangular block [x0..x1) x [y0..y1) of a Type 1 (Function)
+// shading directly in one call, storing packed [n_cs]f64 outputs and hit mask.
+Grid_Shading_Fn :: #type proc(
+	x0, y0, x1, y1: int,
+	band_y0_i: int,
+	inv_dev_to_sh: gfx.Matrix_2D,
+	domain_2d: [4]f64,
+	n_cs: int,
+	out_vals: []f64,
+	out_hit: []bool,
+	ctx: rawptr,
+	scratch_alloc: mem.Allocator,
+) -> bool
+
 Shading_Desc :: struct {
 	shading_type:     Shading_Type,
 	color_space:      ^gfx.Color_Space,
 	fn:               Shading_Fn,
 	fn_ctx:           rawptr,
 	batch_fn:         Batch_Shading_Fn,
+	grid_fn:          Grid_Shading_Fn,
 
 	has_bbox:         bool,
 	bbox:             gfx.Rect_F64,
@@ -245,21 +260,182 @@ eval_tensor_patch_pt :: proc "contextless" (pts: [4][4]gfx.Vec2, u, v: f64) -> g
 }
 
 @(private)
+Lattice_Row_Index :: struct {
+	cols:           int,
+	num_rows:       int,
+	bytes_per_vert: int,
+	n_stream_comps: int,
+	row_min_y:      []f32,
+	row_max_y:      []f32,
+	row_min_x:      []f32,
+	row_max_x:      []f32,
+	avg_dx_px:      f64,
+	avg_dy_px:      f64,
+	allocator:      mem.Allocator,
+}
+
+@(private)
+destroy_lattice_row_index :: proc(idx: ^Lattice_Row_Index) {
+	if idx == nil {
+		return
+	}
+	delete(idx.row_min_y, idx.allocator)
+	delete(idx.row_max_y, idx.allocator)
+	delete(idx.row_min_x, idx.allocator)
+	delete(idx.row_max_x, idx.allocator)
+	idx^ = {}
+}
+
+@(private)
+Mesh_Stream_Sink :: struct {
+	tris:           ^[dynamic]Mesh_Triangle, // non-nil -> decode_shading_mesh_triangles AoS mode
+	desc:           ^Shading_Desc,
+	sh_to_dev:      gfx.Matrix_2D,
+	band_y0:        f64,
+	r_win:          Surf_Window,
+	rw:             int,
+	n_stream_comps: int,
+	alpha:          f64,
+	out_rgb:        []gfx.RGBA_F64,
+	out_hit:        []bool,
+	batch_scratch:  ^rawptr,
+	scratch_alloc:  mem.Allocator,
+	emitted_any:    bool,
+}
+
+@(private)
+rasterize_mesh_tri_dev_into_win :: proc(
+	dp0_in, dp1_in, dp2_in: gfx.Vec2,
+	c0_in, c1_in, c2_in: []f64,
+	desc: ^Shading_Desc,
+	n_stream_comps: int,
+	alpha: f64,
+	r_win: Surf_Window,
+	rw: int,
+	out_rgb: []gfx.RGBA_F64,
+	out_hit: []bool,
+	batch_scratch: ^rawptr,
+	scratch_alloc: mem.Allocator,
+) {
+	dp0, dp1, dp2 := dp0_in, dp1_in, dp2_in
+	c0, c1, c2 := c0_in, c1_in, c2_in
+
+	area := edge_fn(dp0, dp1, dp2)
+	if abs(area) <= 1e-12 {
+		return
+	}
+	if area < 0.0 {
+		dp1, dp2 = dp2, dp1
+		c1, c2 = c2, c1
+		area = -area
+	}
+	inv_area := 1.0 / area
+
+	min_x := max(int(math.floor(min(dp0.x, min(dp1.x, dp2.x)))), r_win.x0)
+	max_x := min(int(math.ceil(max(dp0.x, max(dp1.x, dp2.x)))), r_win.x1)
+	min_y := max(int(math.floor(min(dp0.y, min(dp1.y, dp2.y)))), r_win.y0)
+	max_y := min(int(math.ceil(max(dp0.y, max(dp1.y, dp2.y)))), r_win.y1)
+	if min_x >= max_x || min_y >= max_y {
+		return
+	}
+
+	tl0 := is_top_left_edge(dp1, dp2)
+	tl1 := is_top_left_edge(dp2, dp0)
+	tl2 := is_top_left_edge(dp0, dp1)
+
+	for row in min_y..<max_y {
+		py := f64(row) + 0.5
+		for px in min_x..<max_x {
+			p := gfx.Vec2{f64(px) + 0.5, py}
+			w0 := edge_fn(dp1, dp2, p)
+			w1 := edge_fn(dp2, dp0, p)
+			w2 := edge_fn(dp0, dp1, p)
+
+			ok0 := (w0 >= 0.0) if tl0 else (w0 > 0.0)
+			ok1 := (w1 >= 0.0) if tl1 else (w1 > 0.0)
+			ok2 := (w2 >= 0.0) if tl2 else (w2 > 0.0)
+			if !(ok0 && ok1 && ok2) {
+				continue
+			}
+
+			l0 := w0 * inv_area
+			l1 := w1 * inv_area
+			l2 := w2 * inv_area
+			interp: [gfx.MAX_COLOR_COMPONENTS]f64
+			for k in 0..<n_stream_comps {
+				interp[k] = l0 * c0[k] + l1 * c1[k] + l2 * c2[k]
+			}
+			m_idx := (row - r_win.y0) * rw + (px - r_win.x0)
+			out_rgb[m_idx] = eval_shading_components(desc, interp[:], n_stream_comps, alpha, batch_scratch, scratch_alloc)
+			out_hit[m_idx] = true
+		}
+	}
+}
+
+@(private)
+emit_mesh_tri :: #force_inline proc(
+	sink: ^Mesh_Stream_Sink,
+	p0, p1, p2: gfx.Vec2,
+	c0, c1, c2: [gfx.MAX_COLOR_COMPONENTS]f64,
+) {
+	sink.emitted_any = true
+	if sink.tris != nil {
+		append(sink.tris, Mesh_Triangle{p = {p0, p1, p2}, c = {c0, c1, c2}})
+		return
+	}
+	dp0 := gfx.matrix_transform_point(sink.sh_to_dev, p0)
+	dp1 := gfx.matrix_transform_point(sink.sh_to_dev, p1)
+	dp2 := gfx.matrix_transform_point(sink.sh_to_dev, p2)
+	dp0.y -= sink.band_y0
+	dp1.y -= sink.band_y0
+	dp2.y -= sink.band_y0
+	c0v := c0
+	c1v := c1
+	c2v := c2
+	rasterize_mesh_tri_dev_into_win(
+		dp0, dp1, dp2,
+		c0v[:sink.n_stream_comps], c1v[:sink.n_stream_comps], c2v[:sink.n_stream_comps],
+		sink.desc,
+		sink.n_stream_comps,
+		sink.alpha,
+		sink.r_win,
+		sink.rw,
+		sink.out_rgb,
+		sink.out_hit,
+		sink.batch_scratch,
+		sink.scratch_alloc,
+	)
+}
+
+@(private)
 tessellate_tensor_patch :: proc(
 	pts: [4][4]gfx.Vec2,
 	corners_c: [4][gfx.MAX_COLOR_COMPONENTS]f64,
 	n_comps: int,
 	sh_to_dev: gfx.Matrix_2D,
-	tris: ^[dynamic]Mesh_Triangle,
+	sink: ^Mesh_Stream_Sink,
 ) {
-	// Estimate device-space curvature error across rows & cols of the 4x4 control net
+	// Estimate device-space curvature error & control-net bbox (skip off-window patches cleanly)
 	max_err := 0.0
+	bb_x0, bb_y0 := math.INF_F64, math.INF_F64
+	bb_x1, bb_y1 := -math.INF_F64, -math.INF_F64
 	for i in 0..<4 {
 		p0 := gfx.matrix_transform_point(sh_to_dev, pts[i][0])
 		p1 := gfx.matrix_transform_point(sh_to_dev, pts[i][1])
 		p2 := gfx.matrix_transform_point(sh_to_dev, pts[i][2])
 		p3 := gfx.matrix_transform_point(sh_to_dev, pts[i][3])
 		max_err = max(max_err, point_to_segment_dist(p1, p0, p3), point_to_segment_dist(p2, p0, p3))
+		bb_x0 = min(bb_x0, p0.x, p1.x, p2.x, p3.x)
+		bb_y0 = min(bb_y0, p0.y, p1.y, p2.y, p3.y)
+		bb_x1 = max(bb_x1, p0.x, p1.x, p2.x, p3.x)
+		bb_y1 = max(bb_y1, p0.y, p1.y, p2.y, p3.y)
+	}
+	if sink.tris == nil {
+		b0 := bb_y0 - sink.band_y0
+		b1 := bb_y1 - sink.band_y0
+		if bb_x1 < f64(sink.r_win.x0) || bb_x0 > f64(sink.r_win.x1) || b1 < f64(sink.r_win.y0) || b0 > f64(sink.r_win.y1) {
+			return
+		}
 	}
 	for j in 0..<4 {
 		p0 := gfx.matrix_transform_point(sh_to_dev, pts[0][j])
@@ -306,30 +482,325 @@ tessellate_tensor_patch :: proc(
 			i10 := (iu + 1) * cols + iv
 			i11 := (iu + 1) * cols + (iv + 1)
 
-			append(tris, Mesh_Triangle{
-				p = {grid_pts[i00], grid_pts[i01], grid_pts[i11]},
-				c = {grid_cols[i00], grid_cols[i01], grid_cols[i11]},
-			})
-			append(tris, Mesh_Triangle{
-				p = {grid_pts[i00], grid_pts[i11], grid_pts[i10]},
-				c = {grid_cols[i00], grid_cols[i11], grid_cols[i10]},
-			})
+			emit_mesh_tri(sink, grid_pts[i00], grid_pts[i01], grid_pts[i11], grid_cols[i00], grid_cols[i01], grid_cols[i11])
+			emit_mesh_tri(sink, grid_pts[i00], grid_pts[i11], grid_pts[i10], grid_cols[i00], grid_cols[i11], grid_cols[i10])
 		}
 	}
 }
 
-// decode_shading_mesh_triangles validates bit counts and stream bounds (guarding against
-// hostile /BitsPer*=0 or /VerticesPerRow=2^40) and decodes Shading Types 4, 5, 6, 7 into
-// Gouraud triangles in shading space.
-decode_shading_mesh_triangles :: proc(
+@(private)
+build_lattice_row_index :: proc(
 	desc: ^Shading_Desc,
 	sh_to_dev: gfx.Matrix_2D,
-	tris: ^[dynamic]Mesh_Triangle,
+	alloc: mem.Allocator,
+) -> (idx: Lattice_Row_Index, err: Shading_Error) {
+	if desc == nil || desc.shading_type != .Lattice_Gouraud {
+		return {}, .Invalid_Shading
+	}
+	n_stream_comps := 1 if (desc.fn != nil || desc.batch_fn != nil || desc.grid_fn != nil) else gfx.color_space_num_components(desc.color_space)
+	if n_stream_comps <= 0 || n_stream_comps > gfx.MAX_COLOR_COMPONENTS {
+		return {}, .Invalid_Shading
+	}
+	if !valid_coord_bits(desc.bits_per_coord) || !valid_comp_bits(desc.bits_per_comp) || desc.vertices_per_row < 2 {
+		return {}, .Invalid_Shading
+	}
+	if len(desc.decode) < 4 + 2 * n_stream_comps {
+		return {}, .Invalid_Shading
+	}
+	bits_per_vert := u64(desc.bits_per_coord) * 2 + u64(desc.bits_per_comp) * u64(n_stream_comps)
+	bytes_per_vert := int((bits_per_vert + 7) / 8)
+	if bytes_per_vert <= 0 {
+		return {}, .Invalid_Shading
+	}
+	max_verts := u64(len(desc.stream_data)) / u64(bytes_per_vert)
+	if desc.vertices_per_row > max_verts || (max_verts / 2) < desc.vertices_per_row {
+		return {}, .Truncated_Stream
+	}
+	cols := int(desc.vertices_per_row)
+	num_rows := int(max_verts / desc.vertices_per_row)
+	if num_rows < 2 {
+		return {}, .Truncated_Stream
+	}
+
+	row_min_y := make([]f32, num_rows, alloc)
+	row_max_y := make([]f32, num_rows, alloc)
+	row_min_x := make([]f32, num_rows, alloc)
+	row_max_x := make([]f32, num_rows, alloc)
+
+	x0_d, x_span_d := desc.decode[0], (desc.decode[1] - desc.decode[0])
+	y0_d, y_span_d := desc.decode[2], (desc.decode[3] - desc.decode[2])
+	fast_16 := desc.bits_per_coord == 16
+	inv_16 := 1.0 / 65535.0
+	row_bytes := cols * bytes_per_vert
+
+	dx_sum, dy_sum := 0.0, 0.0
+	dx_cnt, dy_cnt := 0, 0
+	row_sample_step := max(num_rows / 16, 1)
+	prev_row_p0 := gfx.Vec2{}
+	have_prev_row := false
+
+	for r in 0..<num_rows {
+		rmnx, rmny := math.INF_F64, math.INF_F64
+		rmxx, rmxy := -math.INF_F64, -math.INF_F64
+		row_base := r * row_bytes
+		sample_dx := (r % row_sample_step) == 0
+		prev_pt := gfx.Vec2{}
+
+		if fast_16 {
+			data := desc.stream_data
+			for c in 0..<cols {
+				off := row_base + c * bytes_per_vert
+				xu := (u16(data[off]) << 8) | u16(data[off + 1])
+				yu := (u16(data[off + 2]) << 8) | u16(data[off + 3])
+				sx := x0_d + (f64(xu) * inv_16) * x_span_d
+				sy := y0_d + (f64(yu) * inv_16) * y_span_d
+				dx := sh_to_dev.a * sx + sh_to_dev.c * sy + sh_to_dev.e
+				dy := sh_to_dev.b * sx + sh_to_dev.d * sy + sh_to_dev.f
+				if dx < rmnx { rmnx = dx }
+				if dx > rmxx { rmxx = dx }
+				if dy < rmny { rmny = dy }
+				if dy > rmxy { rmxy = dy }
+				if sample_dx && c > 0 {
+					dx_sum += math.hypot(dx - prev_pt.x, dy - prev_pt.y)
+					dx_cnt += 1
+				}
+				if c == 0 && (r % row_sample_step == 0 || (have_prev_row && r == row_sample_step)) {
+					cur_p0 := gfx.Vec2{dx, dy}
+					if have_prev_row {
+						dy_sum += math.hypot(cur_p0.x - prev_row_p0.x, cur_p0.y - prev_row_p0.y) / f64(row_sample_step)
+						dy_cnt += 1
+					}
+					prev_row_p0 = cur_p0
+					have_prev_row = true
+				}
+				prev_pt = {dx, dy}
+			}
+		} else {
+			for c in 0..<cols {
+				off := row_base + c * bytes_per_vert
+				reader := Mesh_Bit_Reader{data = desc.stream_data[off : off + bytes_per_vert]}
+				xr, ok1 := bit_reader_read(&reader, desc.bits_per_coord)
+				yr, ok2 := bit_reader_read(&reader, desc.bits_per_coord)
+				if !ok1 || !ok2 {
+					break
+				}
+				sx := decode_bits_range(xr, desc.bits_per_coord, desc.decode[0], desc.decode[1])
+				sy := decode_bits_range(yr, desc.bits_per_coord, desc.decode[2], desc.decode[3])
+				dx := sh_to_dev.a * sx + sh_to_dev.c * sy + sh_to_dev.e
+				dy := sh_to_dev.b * sx + sh_to_dev.d * sy + sh_to_dev.f
+				if dx < rmnx { rmnx = dx }
+				if dx > rmxx { rmxx = dx }
+				if dy < rmny { rmny = dy }
+				if dy > rmxy { rmxy = dy }
+				if sample_dx && c > 0 {
+					dx_sum += math.hypot(dx - prev_pt.x, dy - prev_pt.y)
+					dx_cnt += 1
+				}
+				if c == 0 && (r % row_sample_step == 0 || (have_prev_row && r == row_sample_step)) {
+					cur_p0 := gfx.Vec2{dx, dy}
+					if have_prev_row {
+						dy_sum += math.hypot(cur_p0.x - prev_row_p0.x, cur_p0.y - prev_row_p0.y) / f64(row_sample_step)
+						dy_cnt += 1
+					}
+					prev_row_p0 = cur_p0
+					have_prev_row = true
+				}
+				prev_pt = {dx, dy}
+			}
+		}
+
+		row_min_x[r] = f32(rmnx)
+		row_max_x[r] = f32(rmxx)
+		row_min_y[r] = f32(rmny)
+		row_max_y[r] = f32(rmxy)
+	}
+
+	avg_dx := (dx_sum / f64(dx_cnt)) if dx_cnt > 0 else 1.0
+	avg_dy := (dy_sum / f64(dy_cnt)) if dy_cnt > 0 else 1.0
+	return Lattice_Row_Index{
+		cols           = cols,
+		num_rows       = num_rows,
+		bytes_per_vert = bytes_per_vert,
+		n_stream_comps = n_stream_comps,
+		row_min_y      = row_min_y,
+		row_max_y      = row_max_y,
+		row_min_x      = row_min_x,
+		row_max_x      = row_max_x,
+		avg_dx_px      = avg_dx,
+		avg_dy_px      = avg_dy,
+		allocator      = alloc,
+	}, .None
+}
+
+@(private)
+decode_lattice_row_sampled :: proc(
+	desc: ^Shading_Desc,
+	idx: ^Lattice_Row_Index,
+	r: int,
+	col_stride: int,
+	s_cols: int,
+	sh_to_dev: gfx.Matrix_2D,
+	band_y0: f64,
+	out_pts: []gfx.Vec2,
+	out_c: []f64,
+) {
+	nc := idx.n_stream_comps
+	bpv := idx.bytes_per_vert
+	row_base := r * idx.cols * bpv
+	fast_16_8 := desc.bits_per_coord == 16 && desc.bits_per_comp == 8
+	x0_d, x_span_d := desc.decode[0], (desc.decode[1] - desc.decode[0])
+	y0_d, y_span_d := desc.decode[2], (desc.decode[3] - desc.decode[2])
+	inv_16 := 1.0 / 65535.0
+	inv_8 := 1.0 / 255.0
+
+	for sc in 0..<s_cols {
+		col := (idx.cols - 1) if (sc == s_cols - 1) else (sc * col_stride)
+		off := row_base + col * bpv
+		c_dst := out_c[sc * nc : (sc + 1) * nc]
+		if fast_16_8 {
+			data := desc.stream_data
+			xu := (u16(data[off]) << 8) | u16(data[off + 1])
+			yu := (u16(data[off + 2]) << 8) | u16(data[off + 3])
+			sx := x0_d + (f64(xu) * inv_16) * x_span_d
+			sy := y0_d + (f64(yu) * inv_16) * y_span_d
+			out_pts[sc] = {
+				sh_to_dev.a * sx + sh_to_dev.c * sy + sh_to_dev.e,
+				sh_to_dev.b * sx + sh_to_dev.d * sy + sh_to_dev.f - band_y0,
+			}
+			for k in 0..<nc {
+				c0_d := desc.decode[4 + k * 2]
+				c_span := desc.decode[5 + k * 2] - c0_d
+				c_dst[k] = c0_d + (f64(data[off + 4 + k]) * inv_8) * c_span
+			}
+		} else {
+			reader := Mesh_Bit_Reader{data = desc.stream_data[off : off + bpv]}
+			v, ok := read_mesh_vertex(&reader, false, 0, desc.bits_per_coord, desc.bits_per_comp, nc, desc.decode)
+			if ok {
+				dp := gfx.matrix_transform_point(sh_to_dev, v.pt)
+				dp.y -= band_y0
+				out_pts[sc] = dp
+				for k in 0..<nc {
+					c_dst[k] = v.c[k]
+				}
+			}
+		}
+	}
+}
+
+@(private)
+rasterize_lattice_gouraud_band :: proc(
+	desc: ^Shading_Desc,
+	idx: ^Lattice_Row_Index,
+	sh_to_dev: gfx.Matrix_2D,
+	band_y0: f64,
+	r_win: Surf_Window,
+	rw: int,
+	alpha: f64,
+	out_rgb: []gfx.RGBA_F64,
+	out_hit: []bool,
+	batch_scratch: ^rawptr,
+	scratch_alloc: mem.Allocator,
+) {
+	col_stride := 1
+	row_stride := 1
+	if idx.avg_dx_px > 0.0 && idx.avg_dx_px < 0.5 && idx.cols > 4 {
+		col_stride = clamp(int(math.floor(0.5 / idx.avg_dx_px)), 1, max(idx.cols / 4, 1))
+	}
+	if idx.avg_dy_px > 0.0 && idx.avg_dy_px < 0.5 && idx.num_rows > 4 {
+		row_stride = clamp(int(math.floor(0.5 / idx.avg_dy_px)), 1, max(idx.num_rows / 4, 1))
+	}
+
+	s_cols := (idx.cols - 1 + col_stride - 1) / col_stride + 1
+	if ((s_cols - 1) * col_stride) != (idx.cols - 1) {
+		if (s_cols - 2) * col_stride >= idx.cols - 1 {
+			s_cols -= 1
+		}
+	}
+	if s_cols < 2 {
+		s_cols = 2
+	}
+	nc := idx.n_stream_comps
+
+	prev_pts := make([]gfx.Vec2, s_cols, scratch_alloc)
+	cur_pts  := make([]gfx.Vec2, s_cols, scratch_alloc)
+	prev_c   := make([]f64, s_cols * nc, scratch_alloc)
+	cur_c    := make([]f64, s_cols * nc, scratch_alloc)
+	defer {
+		delete(prev_pts, scratch_alloc)
+		delete(cur_pts, scratch_alloc)
+		delete(prev_c, scratch_alloc)
+		delete(cur_c, scratch_alloc)
+	}
+
+	dev_x0 := f64(r_win.x0)
+	dev_x1 := f64(r_win.x1)
+	dev_y0 := band_y0 + f64(r_win.y0)
+	dev_y1 := band_y0 + f64(r_win.y1)
+
+	cached_row := -1
+	r0 := 0
+	for r0 < idx.num_rows - 1 {
+		r1 := min(r0 + row_stride, idx.num_rows - 1)
+		p_min_y := f64(idx.row_min_y[r0])
+		p_max_y := f64(idx.row_max_y[r0])
+		p_min_x := f64(idx.row_min_x[r0])
+		p_max_x := f64(idx.row_max_x[r0])
+		for rk in (r0 + 1)..=r1 {
+			p_min_y = min(p_min_y, f64(idx.row_min_y[rk]))
+			p_max_y = max(p_max_y, f64(idx.row_max_y[rk]))
+			p_min_x = min(p_min_x, f64(idx.row_min_x[rk]))
+			p_max_x = max(p_max_x, f64(idx.row_max_x[rk]))
+		}
+		if p_max_y < dev_y0 || p_min_y > dev_y1 || p_max_x < dev_x0 || p_min_x > dev_x1 {
+			r0 = r1
+			continue
+		}
+
+		if cached_row != r0 {
+			decode_lattice_row_sampled(desc, idx, r0, col_stride, s_cols, sh_to_dev, band_y0, prev_pts, prev_c)
+		}
+		decode_lattice_row_sampled(desc, idx, r1, col_stride, s_cols, sh_to_dev, band_y0, cur_pts, cur_c)
+		cached_row = r1
+
+		for sc in 0..<(s_cols - 1) {
+			p00 := prev_pts[sc]
+			p01 := prev_pts[sc + 1]
+			p10 := cur_pts[sc]
+			p11 := cur_pts[sc + 1]
+			q_min_x := min(min(p00.x, p01.x), min(p10.x, p11.x))
+			q_max_x := max(max(p00.x, p01.x), max(p10.x, p11.x))
+			q_min_y := min(min(p00.y, p01.y), min(p10.y, p11.y))
+			q_max_y := max(max(p00.y, p01.y), max(p10.y, p11.y))
+			if q_max_x <= f64(r_win.x0) || q_min_x >= f64(r_win.x1) ||
+			   q_max_y <= f64(r_win.y0) || q_min_y >= f64(r_win.y1) {
+				continue
+			}
+
+			c00 := prev_c[sc * nc : (sc + 1) * nc]
+			c01 := prev_c[(sc + 1) * nc : (sc + 2) * nc]
+			c10 := cur_c[sc * nc : (sc + 1) * nc]
+			c11 := cur_c[(sc + 1) * nc : (sc + 2) * nc]
+
+			rasterize_mesh_tri_dev_into_win(p00, p01, p10, c00, c01, c10, desc, nc, alpha, r_win, rw, out_rgb, out_hit, batch_scratch, scratch_alloc)
+			rasterize_mesh_tri_dev_into_win(p01, p11, p10, c01, c11, c10, desc, nc, alpha, r_win, rw, out_rgb, out_hit, batch_scratch, scratch_alloc)
+		}
+
+		prev_pts, cur_pts = cur_pts, prev_pts
+		prev_c, cur_c = cur_c, prev_c
+		r0 = r1
+	}
+}
+
+@(private)
+stream_shading_mesh_to_sink :: proc(
+	desc: ^Shading_Desc,
+	sh_to_dev: gfx.Matrix_2D,
+	sink: ^Mesh_Stream_Sink,
 ) -> Shading_Error {
 	if desc == nil {
 		return .Invalid_Shading
 	}
-	n_stream_comps := 1 if desc.fn != nil else gfx.color_space_num_components(desc.color_space)
+	n_stream_comps := 1 if (desc.fn != nil || desc.batch_fn != nil || desc.grid_fn != nil) else gfx.color_space_num_components(desc.color_space)
 	if n_stream_comps <= 0 || n_stream_comps > gfx.MAX_COLOR_COMPONENTS {
 		return .Invalid_Shading
 	}
@@ -366,13 +837,13 @@ decode_shading_mesh_triangles :: proc(
 					break
 				}
 				have = 3
-				append(tris, Mesh_Triangle{p = {v0.pt, v1.pt, v2.pt}, c = {v0.c, v1.c, v2.c}})
+				emit_mesh_tri(sink, v0.pt, v1.pt, v2.pt, v0.c, v1.c, v2.c)
 			} else if v.flag == 1 && have >= 3 {
 				v0, v1, v2 = v1, v2, v
-				append(tris, Mesh_Triangle{p = {v0.pt, v1.pt, v2.pt}, c = {v0.c, v1.c, v2.c}})
+				emit_mesh_tri(sink, v0.pt, v1.pt, v2.pt, v0.c, v1.c, v2.c)
 			} else if v.flag == 2 && have >= 3 {
 				v0, v1, v2 = v0, v2, v
-				append(tris, Mesh_Triangle{p = {v0.pt, v1.pt, v2.pt}, c = {v0.c, v1.c, v2.c}})
+				emit_mesh_tri(sink, v0.pt, v1.pt, v2.pt, v0.c, v1.c, v2.c)
 			} else {
 				return .Invalid_Shading
 			}
@@ -420,14 +891,8 @@ decode_shading_mesh_triangles :: proc(
 				cur_row[c] = v
 			}
 			for c in 0..<(cols - 1) {
-				append(tris, Mesh_Triangle{
-					p = {prev_row[c].pt, prev_row[c + 1].pt, cur_row[c].pt},
-					c = {prev_row[c].c,  prev_row[c + 1].c,  cur_row[c].c},
-				})
-				append(tris, Mesh_Triangle{
-					p = {prev_row[c + 1].pt, cur_row[c + 1].pt, cur_row[c].pt},
-					c = {prev_row[c + 1].c,  cur_row[c + 1].c,  cur_row[c].c},
-				})
+				emit_mesh_tri(sink, prev_row[c].pt, prev_row[c + 1].pt, cur_row[c].pt, prev_row[c].c, prev_row[c + 1].c, cur_row[c].c)
+				emit_mesh_tri(sink, prev_row[c + 1].pt, cur_row[c + 1].pt, cur_row[c].pt, prev_row[c + 1].c, cur_row[c + 1].c, cur_row[c].c)
 			}
 			copy(prev_row, cur_row)
 		}
@@ -596,7 +1061,7 @@ decode_shading_mesh_triangles :: proc(
 				pts[2][2] = coons_interior(pts[3][3], pts[3][2], pts[2][3], pts[3][0], pts[0][3], pts[0][2], pts[2][0], pts[0][0])
 			}
 
-			tessellate_tensor_patch(pts, cols, n_stream_comps, sh_to_dev, tris)
+			tessellate_tensor_patch(pts, cols, n_stream_comps, sh_to_dev, sink)
 			prev_pts = pts
 			prev_cols = cols
 			has_prev = true
@@ -607,6 +1072,21 @@ decode_shading_mesh_triangles :: proc(
 	}
 
 	return .None
+}
+
+// decode_shading_mesh_triangles validates bit counts and stream bounds (guarding against
+// hostile /BitsPer*=0 or /VerticesPerRow=2^40) and decodes Shading Types 4, 5, 6, 7 into
+// Gouraud triangles in shading space.
+decode_shading_mesh_triangles :: proc(
+	desc: ^Shading_Desc,
+	sh_to_dev: gfx.Matrix_2D,
+	tris: ^[dynamic]Mesh_Triangle,
+) -> Shading_Error {
+	if tris == nil {
+		return .Invalid_Shading
+	}
+	sink := Mesh_Stream_Sink{tris = tris}
+	return stream_shading_mesh_to_sink(desc, sh_to_dev, &sink)
 }
 
 @(private)
@@ -886,6 +1366,7 @@ rasterize_shading_band_win :: proc(
 	shape_win := Surf_Window{},
 	conflate: ^Subpixel_Conflation_Buf = nil,
 	alpha_is_shape := false,
+	lattice_idx: ^Lattice_Row_Index = nil,
 ) {
 	if surf == nil || desc == nil || band_w <= 0 || band_h <= 0 || surf_window_empty(surf_win) {
 		return
@@ -945,6 +1426,18 @@ rasterize_shading_band_win :: proc(
 	if use_shape_win {
 		r_win = surf_window_intersect(r_win, shape_win)
 	}
+	nbbox := gfx.rect_normalize(desc.bbox) if desc.has_bbox else gfx.Rect_F64{}
+	if desc.has_bbox {
+		b_dev := gfx.matrix_transform_rect(ctm, nbbox)
+		if !gfx.rect_is_empty(b_dev) {
+			r_win = surf_window_intersect(r_win, Surf_Window{
+				int(math.floor(b_dev.x0)),
+				int(math.floor(b_dev.y0)) - band_y0_i,
+				int(math.ceil(b_dev.x1)),
+				int(math.ceil(b_dev.y1)) - band_y0_i,
+			})
+		}
+	}
 	if surf_window_empty(r_win) {
 		return
 	}
@@ -963,7 +1456,7 @@ rasterize_shading_band_win :: proc(
 		bg_rgba = gfx.color_to_srgb_rgba(desc.color_space, desc.background, alpha)
 	}
 
-	// Mesh Types 4..7: decode and rasterize triangles into band-local buffers first
+	// Mesh Types 4..7: stream directly per-band (zero giant []Mesh_Triangle AoS allocs)
 	batch_scratch: rawptr = nil
 	is_mesh := desc.shading_type >= .Free_Form_Gouraud
 	var_mesh_rgb: []gfx.RGBA_F64
@@ -978,83 +1471,75 @@ rasterize_shading_band_win :: proc(
 	rw := r_win.x1 - r_win.x0
 	rh := r_win.y1 - r_win.y0
 	if is_mesh {
-		tris := make([dynamic]Mesh_Triangle, 0, 64, context.temp_allocator)
-		defer delete(tris)
-
-		m_err := decode_shading_mesh_triangles(desc, sh_to_dev, &tris)
-		if m_err != .None && len(tris) == 0 && !desc.has_background {
+		n_stream_comps := 1 if (desc.fn != nil || desc.batch_fn != nil || desc.grid_fn != nil) else gfx.color_space_num_components(desc.color_space)
+		if n_stream_comps <= 0 || n_stream_comps > gfx.MAX_COLOR_COMPONENTS {
 			return
 		}
-
 		var_mesh_rgb = make([]gfx.RGBA_F64, rw * rh, context.temp_allocator)
 		var_mesh_hit = make([]bool, rw * rh, context.temp_allocator)
-		n_stream_comps := 1 if (desc.fn != nil || desc.batch_fn != nil) else gfx.color_space_num_components(desc.color_space)
 		band_y0 := f64(band_y0_i)
 
-		for tri in tris {
-			dp0 := gfx.matrix_transform_point(sh_to_dev, tri.p[0])
-			dp1 := gfx.matrix_transform_point(sh_to_dev, tri.p[1])
-			dp2 := gfx.matrix_transform_point(sh_to_dev, tri.p[2])
-			dp0.y -= band_y0
-			dp1.y -= band_y0
-			dp2.y -= band_y0
-
-			area := edge_fn(dp0, dp1, dp2)
-			if abs(area) <= 1e-12 {
-				continue
-			}
-			c0, c1, c2 := tri.c[0], tri.c[1], tri.c[2]
-			if area < 0.0 {
-				dp1, dp2 = dp2, dp1
-				c1, c2 = c2, c1
-				area = -area
-			}
-			inv_area := 1.0 / area
-
-			min_x := max(int(math.floor(min(dp0.x, min(dp1.x, dp2.x)))), r_win.x0)
-			max_x := min(int(math.ceil(max(dp0.x, max(dp1.x, dp2.x)))), r_win.x1)
-			min_y := max(int(math.floor(min(dp0.y, min(dp1.y, dp2.y)))), r_win.y0)
-			max_y := min(int(math.ceil(max(dp0.y, max(dp1.y, dp2.y)))), r_win.y1)
-			if min_x >= max_x || min_y >= max_y {
-				continue
-			}
-
-			tl0 := is_top_left_edge(dp1, dp2)
-			tl1 := is_top_left_edge(dp2, dp0)
-			tl2 := is_top_left_edge(dp0, dp1)
-
-			for row in min_y..<max_y {
-				py := f64(row) + 0.5
-				for px in min_x..<max_x {
-					p := gfx.Vec2{f64(px) + 0.5, py}
-					w0 := edge_fn(dp1, dp2, p)
-					w1 := edge_fn(dp2, dp0, p)
-					w2 := edge_fn(dp0, dp1, p)
-
-					ok0 := (w0 >= 0.0) if tl0 else (w0 > 0.0)
-					ok1 := (w1 >= 0.0) if tl1 else (w1 > 0.0)
-					ok2 := (w2 >= 0.0) if tl2 else (w2 > 0.0)
-					if !(ok0 && ok1 && ok2) {
-						continue
-					}
-
-					l0 := w0 * inv_area
-					l1 := w1 * inv_area
-					l2 := w2 * inv_area
-					interp: [gfx.MAX_COLOR_COMPONENTS]f64
-					for k in 0..<n_stream_comps {
-						interp[k] = l0 * c0[k] + l1 * c1[k] + l2 * c2[k]
-					}
-					m_idx := (row - r_win.y0) * rw + (px - r_win.x0)
-					var_mesh_rgb[m_idx] = eval_shading_components(desc, interp[:], n_stream_comps, alpha, &batch_scratch, scratch_alloc)
-					var_mesh_hit[m_idx] = true
+		if desc.shading_type == .Lattice_Gouraud {
+			local_idx: Lattice_Row_Index
+			use_idx := lattice_idx
+			if use_idx == nil {
+				var_err: Shading_Error
+				local_idx, var_err = build_lattice_row_index(desc, sh_to_dev, scratch_alloc)
+				if var_err != .None && !desc.has_background {
+					return
 				}
+				if var_err == .None {
+					use_idx = &local_idx
+				}
+			}
+			defer if lattice_idx == nil && use_idx != nil {
+				destroy_lattice_row_index(&local_idx)
+			}
+			if use_idx != nil {
+				rasterize_lattice_gouraud_band(desc, use_idx, sh_to_dev, band_y0, r_win, rw, alpha, var_mesh_rgb, var_mesh_hit, &batch_scratch, scratch_alloc)
+			}
+		} else {
+			sink := Mesh_Stream_Sink{
+				desc           = desc,
+				sh_to_dev      = sh_to_dev,
+				band_y0        = band_y0,
+				r_win          = r_win,
+				rw             = rw,
+				n_stream_comps = n_stream_comps,
+				alpha          = alpha,
+				out_rgb        = var_mesh_rgb,
+				out_hit        = var_mesh_hit,
+				batch_scratch  = &batch_scratch,
+				scratch_alloc  = scratch_alloc,
+			}
+			m_err := stream_shading_mesh_to_sink(desc, sh_to_dev, &sink)
+			if m_err != .None && !sink.emitted_any && !desc.has_background {
+				return
 			}
 		}
 	}
 
 	n_cs := gfx.color_space_num_components(desc.color_space)
-	use_batch := !is_mesh && desc.batch_fn != nil && n_cs > 0 && n_cs <= gfx.MAX_COLOR_COMPONENTS
+	use_grid := !is_mesh && desc.shading_type == .Function && desc.grid_fn != nil && n_cs > 0 && n_cs <= gfx.MAX_COLOR_COMPONENTS
+	var_grid_vals: []f64
+	var_grid_hit:  []bool
+	if use_grid {
+		var_grid_vals = make([]f64, rw * rh * n_cs, scratch_alloc)
+		var_grid_hit = make([]bool, rw * rh, scratch_alloc)
+		if !desc.grid_fn(r_win.x0, r_win.y0, r_win.x1, r_win.y1, band_y0_i, inv_dev_to_sh, desc.domain_2d, n_cs, var_grid_vals, var_grid_hit, desc.fn_ctx, scratch_alloc) {
+			delete(var_grid_vals, scratch_alloc)
+			delete(var_grid_hit, scratch_alloc)
+			var_grid_vals = nil
+			var_grid_hit = nil
+			use_grid = false
+		}
+	}
+	defer if use_grid {
+		delete(var_grid_vals, scratch_alloc)
+		delete(var_grid_hit, scratch_alloc)
+	}
+
+	use_batch := !is_mesh && !use_grid && desc.batch_fn != nil && n_cs > 0 && n_cs <= gfx.MAX_COLOR_COMPONENTS
 	n_in := 2 if desc.shading_type == .Function else 1
 
 	row_px:  []int
@@ -1075,22 +1560,6 @@ rasterize_shading_band_win :: proc(
 		delete(row_sm, scratch_alloc)
 		delete(row_in, scratch_alloc)
 		delete(row_out, scratch_alloc)
-	}
-
-	nbbox := gfx.rect_normalize(desc.bbox) if desc.has_bbox else gfx.Rect_F64{}
-	if desc.has_bbox {
-		b_dev := gfx.matrix_transform_rect(ctm, nbbox)
-		if !gfx.rect_is_empty(b_dev) {
-			r_win = surf_window_intersect(r_win, Surf_Window{
-				int(math.floor(b_dev.x0)),
-				int(math.floor(b_dev.y0)) - band_y0_i,
-				int(math.ceil(b_dev.x1)),
-				int(math.ceil(b_dev.y1)) - band_y0_i,
-			})
-			if surf_window_empty(r_win) {
-				return
-			}
-		}
 	}
 
 	// Evaluate per-pixel across active window rows and composite onto surf
@@ -1138,6 +1607,18 @@ rasterize_shading_band_win :: proc(
 				m_idx := (row - r_win.y0) * rw + (px - r_win.x0)
 				if var_mesh_hit[m_idx] {
 					emit_shading_pixel(surf, conflate, s_idx, px, row, var_mesh_rgb[m_idx], cov, sm_val, blend_mode, alpha_is_shape)
+				} else if desc.has_background {
+					emit_shading_pixel(surf, conflate, s_idx, px, row, bg_rgba, cov, sm_val, blend_mode, alpha_is_shape)
+				}
+				continue
+			}
+
+			if use_grid {
+				g_idx := (row - r_win.y0) * rw + (px - r_win.x0)
+				if var_grid_hit[g_idx] {
+					g_slice := var_grid_vals[g_idx * n_cs : (g_idx + 1) * n_cs]
+					col := gfx.color_to_srgb_rgba(desc.color_space, gfx.color_value_slice(g_slice), alpha)
+					emit_shading_pixel(surf, conflate, s_idx, px, row, col, cov, sm_val, blend_mode, alpha_is_shape)
 				} else if desc.has_background {
 					emit_shading_pixel(surf, conflate, s_idx, px, row, bg_rgba, cov, sm_val, blend_mode, alpha_is_shape)
 				}
