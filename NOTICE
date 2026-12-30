@@ -1,0 +1,34 @@
+Haydee PDF Engine — Third-Party & Standard Specification Notices
+==================================================================
+
+Haydee is implemented in pure Odin using only the Odin `core:` standard library
+and zero external C/C++/Rust runtime dependencies. The following open
+specifications, metric definitions, and character tables are referenced:
+
+1. ISO 32000-1 (PDF 1.7) Standard Font Encodings & Character Collections
+   - StandardEncoding, WinAnsiEncoding, MacRomanEncoding, PDFDocEncoding,
+     Symbol encoding, and ZapfDingbats encoding (ISO 32000-1 Annex D).
+   - Standard 14 PostScript font advance width tables and FontDescriptor baseline
+     metrics (Times-Roman, Times-Bold, Times-Italic, Times-BoldItalic, Helvetica,
+     Helvetica-Bold, Helvetica-Oblique, Helvetica-BoldOblique, Courier,
+     Courier-Bold, Courier-Oblique, Courier-BoldOblique, Symbol, ZapfDingbats).
+   - Adobe Glyph List (AGL) & ZapfDingbats glyph-name-to-Unicode mappings
+     (Adobe Glyph List Specification, Apache-2.0 / MIT-style open mapping data).
+
+2. Adobe CMap & CIDFont Predefined Character Collection Semantics
+   - Predefined PDF CMap names, writing modes (`WMode`), codespace bounds,
+     and Registry-Ordering-Supplement semantics (`Identity-H/V`,
+     `Adobe-Japan1`, `Adobe-GB1`, `Adobe-CNS1`, `Adobe-Korea1`:
+     `UniJIS-UCS2-H/V`, `UniGB-UCS2-H/V`, `UniCNS-UCS2-H/V`, `UniKS-UCS2-H/V`,
+     `90ms-RKSJ-H/V`, `EUC-H/V`, `GBK-EUC-H/V`, `B5pc-H/V`, `KSCms-UHC-H/V`)
+     derived from Adobe Technical Notes #5078, #5079, #5080, #5093, and #5411
+     (Adobe CMap Resources, BSD-3-Clause).
+
+3. Host Open / System Fallback Fonts
+   - Haydee bundles NO third-party font binary files in this repository.
+   - When a PDF references an unembedded font (including Standard 14 fonts or CJK
+     collections), Haydee searches at runtime (read-only mmap via
+     `core:mem/virtual`) for compatible system or open-licensed fonts installed on
+     the host (such as Liberation, TeX Gyre, Nimbus / URW Base35, DejaVu, Noto,
+     or host OS system fonts) and falls back to a clean geometric `.notdef`
+     outline box if no host font file is available.
