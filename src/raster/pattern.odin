@@ -323,6 +323,7 @@ composite_pat_pixels_onto_dst :: proc(
 		return
 	}
 	has_legacy_smask := smask_ref == nil && len(smask_cov) >= n_pixels
+	has_track_shape := dst_surf.track_shape && len(dst_surf.group_shape) >= dst_w * dst_h
 	r_win := surf_window_intersect(dst_win, vis_win)
 	if surf_window_empty(r_win) {
 		return
@@ -380,6 +381,10 @@ composite_pat_pixels_onto_dst :: proc(
 				dst_surf.pixels[d_idx] = gfx.RGBA_F32{f32(res.r), f32(res.g), f32(res.b), f32(res.a)}
 				pag := f64(dst_surf.group_alpha[d_idx])
 				dst_surf.group_alpha[d_idx] = f32(pag + eff_alpha - pag * eff_alpha)
+				if has_track_shape {
+					sg := f64(dst_surf.group_shape[d_idx])
+					dst_surf.group_shape[d_idx] = f32(sg + cov - sg * cov)
+				}
 			} else {
 				p0 := gfx.RGBA_F64{
 					r = f64(dst_surf.initial_backdrop[d_idx].r),
@@ -398,6 +403,9 @@ composite_pat_pixels_onto_dst :: proc(
 					a = f32(one_minus_shape * f64(prev.a) + cov * p_over_0.a),
 				}
 				dst_surf.group_alpha[d_idx] = f32(one_minus_shape * f64(dst_surf.group_alpha[d_idx]) + cov * op_pat)
+				if has_track_shape {
+					dst_surf.group_shape[d_idx] = f32(one_minus_shape * f64(dst_surf.group_shape[d_idx]) + cov)
+				}
 			}
 		}
 	}

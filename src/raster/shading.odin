@@ -1109,6 +1109,7 @@ eval_shading_domain_sample :: proc "contextless" (
 	inv_dev_to_sh: gfx.Matrix_2D,
 	dev_pt: gfx.Vec2,
 	out_in: []f64,
+	allow_subpixel_clamp := false,
 ) -> (s_ramp: f64, ok: bool) {
 	#partial switch desc.shading_type {
 	case .Function:
@@ -1119,6 +1120,16 @@ eval_shading_domain_sample :: proc "contextless" (
 			out_in[0] = dom_pt.x
 			out_in[1] = dom_pt.y
 			return 0.0, true
+		}
+		if allow_subpixel_clamp {
+			dx_half := 0.5 * (abs(inv_dev_to_sh.a) + abs(inv_dev_to_sh.c)) + 1e-9
+			dy_half := 0.5 * (abs(inv_dev_to_sh.b) + abs(inv_dev_to_sh.d)) + 1e-9
+			if dom_pt.x >= xmin - dx_half && dom_pt.x <= xmax + dx_half &&
+			   dom_pt.y >= ymin - dy_half && dom_pt.y <= ymax + dy_half {
+				out_in[0] = clamp(dom_pt.x, xmin, xmax)
+				out_in[1] = clamp(dom_pt.y, ymin, ymax)
+				return 0.0, true
+			}
 		}
 		return 0.0, false
 
@@ -1627,7 +1638,7 @@ rasterize_shading_band_win :: proc(
 
 			if use_batch {
 				in_slot := row_in[batch_cnt * n_in : (batch_cnt + 1) * n_in]
-				_, ok_dom := eval_shading_domain_sample(desc, inv_dev_to_sh, dev_pt, in_slot)
+				_, ok_dom := eval_shading_domain_sample(desc, inv_dev_to_sh, dev_pt, in_slot, use_shape_win || has_full_shape || cov < 1.0)
 				if !ok_dom {
 					if desc.has_background {
 						emit_shading_pixel(surf, conflate, s_idx, px, row, bg_rgba, cov, sm_val, blend_mode, alpha_is_shape)
@@ -1642,7 +1653,7 @@ rasterize_shading_band_win :: proc(
 			}
 
 			in_buf: [2]f64
-			s_ramp, ok_dom := eval_shading_domain_sample(desc, inv_dev_to_sh, dev_pt, in_buf[:n_in])
+			s_ramp, ok_dom := eval_shading_domain_sample(desc, inv_dev_to_sh, dev_pt, in_buf[:n_in], use_shape_win || has_full_shape || cov < 1.0)
 			if !ok_dom {
 				if desc.has_background {
 					emit_shading_pixel(surf, conflate, s_idx, px, row, bg_rgba, cov, sm_val, blend_mode, alpha_is_shape)

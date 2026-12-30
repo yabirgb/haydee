@@ -5,7 +5,9 @@ import "core:mem"
 import "core:slice"
 import "core:testing"
 import "core:time"
+import common "../../../src/common"
 import gfx "../../../src/gfx"
+import ir "../../../src/ir"
 import raster "../../../src/raster"
 
 scale_translate :: #force_inline proc "contextless" (sx, sy, tx, ty: f64) -> gfx.Matrix_2D {
@@ -1181,4 +1183,434 @@ test_dod_malla_streaming_lattice_and_grid_fn :: proc(t: ^testing.T) {
 	}}, raster.Band_Config{band_height = 8, thread_count = 1, clear_color = {1, 0, 0, 1}})
 	testing.expect_value(t, eg2, raster.Render_Error.None)
 	testing.expect(t, slice.equal(fb_g.pixels, fb_fb.pixels))
+}
+
+@(test)
+test_dod_render_ledger_parallel_parity :: proc(t: ^testing.T) {
+	W :: 64
+	H :: 64
+
+	// Build shared paths for AoS Render_Cmds
+	pb_bg, pb_dash, pb_clip, pb_grp, pb_sm, pb_sh, pb_pat, pb_cell: raster.Path_Builder
+	raster.path_builder_init(&pb_bg); defer raster.path_builder_destroy(&pb_bg)
+	raster.path_rect(&pb_bg, 4, 4, 56, 56)
+	p_bg := raster.path_builder_as_path(&pb_bg)
+
+	raster.path_builder_init(&pb_dash); defer raster.path_builder_destroy(&pb_dash)
+	raster.path_move_to(&pb_dash, 2, 10)
+	raster.path_line_to(&pb_dash, 58, 46)
+	p_dash := raster.path_builder_as_path(&pb_dash)
+
+	raster.path_builder_init(&pb_clip); defer raster.path_builder_destroy(&pb_clip)
+	raster.path_rect(&pb_clip, 8, 8, 40, 40)
+	raster.path_rect(&pb_clip, 16, 16, 20, 20)
+	p_clip := raster.path_builder_as_path(&pb_clip)
+
+	raster.path_builder_init(&pb_grp); defer raster.path_builder_destroy(&pb_grp)
+	raster.path_rect(&pb_grp, 12, 12, 36, 36)
+	p_grp := raster.path_builder_as_path(&pb_grp)
+
+	raster.path_builder_init(&pb_sm); defer raster.path_builder_destroy(&pb_sm)
+	raster.path_rect(&pb_sm, 20, 20, 28, 28)
+	p_sm := raster.path_builder_as_path(&pb_sm)
+
+	raster.path_builder_init(&pb_sh); defer raster.path_builder_destroy(&pb_sh)
+	raster.path_rect(&pb_sh, 30, 8, 26, 26)
+	p_sh := raster.path_builder_as_path(&pb_sh)
+
+	raster.path_builder_init(&pb_pat); defer raster.path_builder_destroy(&pb_pat)
+	raster.path_rect(&pb_pat, 6, 34, 24, 24)
+	p_pat := raster.path_builder_as_path(&pb_pat)
+
+	raster.path_builder_init(&pb_cell); defer raster.path_builder_destroy(&pb_cell)
+	raster.path_rect(&pb_cell, 0, 0, 4, 4)
+	p_cell := raster.path_builder_as_path(&pb_cell)
+
+	axial_fn := proc(in_vals: []f64, out_vals: []f64, ctx: rawptr) -> bool {
+		t_v := clamp(in_vals[0], 0.0, 1.0)
+		out_vals[0] = t_v
+		out_vals[1] = 0.25
+		out_vals[2] = 1.0 - t_v
+		return true
+	}
+	sh := raster.Shading_Desc{
+		shading_type = .Axial,
+		color_space  = &gfx.DEVICE_RGB_CS,
+		fn           = axial_fn,
+		coords       = {30, 8, 56, 34, 0, 0},
+		domain_1d    = {0, 1},
+		extend       = {true, true},
+	}
+
+	cell_cmds := []raster.Render_Cmd{{
+		kind  = .Fill_Path,
+		path  = p_cell,
+		rule  = .Non_Zero,
+		ctm   = gfx.MATRIX_IDENTITY,
+		color = {0.1, 0.8, 0.3, 1.0},
+	}}
+	pat := raster.Tiling_Pattern_Desc{
+		id         = 99,
+		paint_type = .Colored,
+		tiling_type = 1,
+		bbox       = {0, 0, 8, 8},
+		x_step     = 8,
+		y_step     = 8,
+		pat_matrix = gfx.MATRIX_IDENTITY,
+		cmds       = cell_cmds,
+	}
+
+	dashes := []f64{6.0, 3.0}
+	ctm_shift := gfx.Matrix_2D{1, 0, 0, 1, 2, -1}
+
+	aos_cmds := []raster.Render_Cmd{
+		// 1. Clipped Even-Odd fill inside Save/Restore
+		{kind = .Save_State},
+		{kind = .Clip_Path, path = p_clip, rule = .Even_Odd, ctm = gfx.MATRIX_IDENTITY},
+		{kind = .Fill_Path, path = p_bg, rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY, color = {0.8, 0.2, 0.1, 0.9}},
+		{kind = .Restore_State},
+		// 2. Dashed stroke with non-identity CTM
+		{
+			kind  = .Stroke_Path,
+			path  = p_dash,
+			ctm   = ctm_shift,
+			color = {0.1, 0.2, 0.9, 1.0},
+			stroke_style = {
+				line_width   = 3.0,
+				line_cap     = .Round,
+				line_join    = .Bevel,
+				dash_pattern = dashes,
+				dash_phase   = 1.5,
+			},
+		},
+		// 3. Isolated knockout transparency group
+		{kind = .Begin_Group, isolated = true, knockout = true, group_alpha = 0.65, blend_mode = .Multiply},
+		{kind = .Fill_Path, path = p_grp, rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY, color = {0.2, 0.7, 0.5, 1.0}},
+		{kind = .End_Group},
+		// 4. Alpha Soft Mask
+		{kind = .Begin_SMask, smask = gfx.Soft_Mask{kind = .Alpha}},
+		{kind = .Fill_Path, path = p_sm, rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY, color = {1, 1, 1, 0.5}},
+		{kind = .End_SMask},
+		{kind = .Fill_Path, path = p_bg, rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY, color = {0.9, 0.9, 0.1, 1.0}},
+		{kind = .Clear_SMask},
+		// 5. Type 2 Axial Shading with shape clip
+		{
+			kind                  = .Fill_Shading,
+			path                  = p_sh,
+			rule                  = .Non_Zero,
+			ctm                   = gfx.MATRIX_IDENTITY,
+			color                 = {0, 0, 0, 1},
+			shading               = &sh,
+			has_shading_shape     = true,
+			has_pattern_base_ctm  = true,
+			pattern_base_ctm      = gfx.MATRIX_IDENTITY,
+		},
+		// 6. Tiling pattern fill
+		{
+			kind                 = .Fill_Pattern,
+			path                 = p_pat,
+			rule                 = .Non_Zero,
+			ctm                  = gfx.MATRIX_IDENTITY,
+			color                = {0, 0, 0, 1},
+			pattern              = &pat,
+			has_pattern_base_ctm = true,
+			pattern_base_ctm     = gfx.MATRIX_IDENTITY,
+		},
+	}
+
+	// Build equivalent Display_Ledger
+	arena: common.Page_IR_Arena
+	testing.expect(t, common.page_ir_arena_init(&arena, 4 * 1024 * 1024) == nil)
+	defer common.page_ir_arena_destroy(&arena)
+
+	ledger: ir.Display_Ledger
+	testing.expect_value(t, ir.ledger_init(&ledger, &arena, common.Rect{0, 0, f64(W), f64(H)}, tile_height = 16, skip_tile_bucketing = true), ir.IR_Error.None)
+
+	add_ir_path :: proc(l: ^ir.Display_Ledger, verbs: []ir.Path_Verb, pts: []common.Vec2, bb: common.Rect) -> u32 {
+		id, err := ir.ledger_add_path(l, verbs, pts, bb)
+		assert(err == .None)
+		return id
+	}
+	ir_bg := add_ir_path(&ledger, []ir.Path_Verb{.Move_To, .Line_To, .Line_To, .Line_To, .Close}, []common.Vec2{{4, 4}, {60, 4}, {60, 60}, {4, 60}}, {4, 4, 60, 60})
+	ir_dash := add_ir_path(&ledger, []ir.Path_Verb{.Move_To, .Line_To}, []common.Vec2{{2, 10}, {58, 46}}, {2, 10, 58, 46})
+	ir_clip := add_ir_path(
+		&ledger,
+		[]ir.Path_Verb{.Move_To, .Line_To, .Line_To, .Line_To, .Close, .Move_To, .Line_To, .Line_To, .Line_To, .Close},
+		[]common.Vec2{{8, 8}, {48, 8}, {48, 48}, {8, 48}, {16, 16}, {36, 16}, {36, 36}, {16, 36}},
+		{8, 8, 48, 48},
+	)
+	ir_grp := add_ir_path(&ledger, []ir.Path_Verb{.Move_To, .Line_To, .Line_To, .Line_To, .Close}, []common.Vec2{{12, 12}, {48, 12}, {48, 48}, {12, 48}}, {12, 12, 48, 48})
+	ir_sm := add_ir_path(&ledger, []ir.Path_Verb{.Move_To, .Line_To, .Line_To, .Line_To, .Close}, []common.Vec2{{20, 20}, {48, 20}, {48, 48}, {20, 48}}, {20, 20, 48, 48})
+	ir_sh := add_ir_path(&ledger, []ir.Path_Verb{.Move_To, .Line_To, .Line_To, .Line_To, .Close}, []common.Vec2{{30, 8}, {56, 8}, {56, 34}, {30, 34}}, {30, 8, 56, 34})
+	ir_pat := add_ir_path(&ledger, []ir.Path_Verb{.Move_To, .Line_To, .Line_To, .Line_To, .Close}, []common.Vec2{{6, 34}, {30, 34}, {30, 58}, {6, 58}}, {6, 34, 30, 58})
+
+	cid_shift, cerr_s := ir.ledger_add_ctm(&ledger, common.Matrix{1, 0, 0, 1, 2, -1})
+	testing.expect_value(t, cerr_s, ir.IR_Error.None)
+
+	st_bg, _ := ir.ledger_add_style(&ledger, ir.Style_Input{fill_color = {0.8, 0.2, 0.1, 0.9}})
+	st_dash, _ := ir.ledger_add_style(&ledger, ir.Style_Input{
+		stroke_color = {0.1, 0.2, 0.9, 1.0},
+		line_width   = 3.0,
+		line_cap     = .Round,
+		line_join    = .Bevel,
+		dashes       = dashes,
+		dash_offset  = 1.5,
+	})
+	st_grp, _ := ir.ledger_add_style(&ledger, ir.Style_Input{fill_color = {0.2, 0.7, 0.5, 1.0}})
+	st_sm_fill, _ := ir.ledger_add_style(&ledger, ir.Style_Input{fill_color = {1, 1, 1, 0.5}})
+	st_sm_use, _ := ir.ledger_add_style(&ledger, ir.Style_Input{fill_color = {0.9, 0.9, 0.1, 1.0}})
+	st_black, _ := ir.ledger_add_style(&ledger, ir.Style_Input{fill_color = {0, 0, 0, 1}})
+
+	grp_id, _ := ir.ledger_add_group(&ledger, ir.Group_Desc{
+		isolated   = true,
+		knockout   = true,
+		alpha      = 0.65,
+		blend_mode = .Multiply,
+		bbox       = {0, 0, f64(W), f64(H)},
+	})
+	sm_id, _ := ir.ledger_add_smask(&ledger, ir.SMask_Desc{kind = .Alpha})
+	sh_id, _ := ir.ledger_add_shading_draw(&ledger, ir.Shading_Draw_Desc{
+		shading_ptr          = &sh,
+		path_id              = ir_sh,
+		has_shape            = true,
+		rule                 = .Non_Zero,
+		has_pattern_base_ctm = true,
+		pattern_base_ctm     = common.MATRIX_IDENTITY,
+	})
+	pat_id, _ := ir.ledger_add_pattern_draw(&ledger, ir.Pattern_Draw_Desc{
+		pattern_ptr  = &pat,
+		path_id      = ir_pat,
+		rule         = .Non_Zero,
+		has_base_ctm = true,
+		base_ctm     = common.MATRIX_IDENTITY,
+	})
+
+	clip_id, _ := ir.ledger_push_clip(&ledger, ir.CLIP_NONE, ir_clip, .Even_Odd, {8, 8, 48, 48})
+
+	// Emit identical sequence into ledger
+	_, _, _ = ir.ledger_emit_save_state(&ledger)
+	_, _, _ = ir.ledger_emit_clip_path(&ledger, clip_id, {8, 8, 48, 48}, ir.CTM_IDENTITY)
+	_, _, _ = ir.ledger_add_primitive(&ledger, .Path_Fill, {4, 4, 60, 60}, ir_bg, ir.CLIP_NONE, st_bg)
+	_, _, _ = ir.ledger_emit_restore_state(&ledger)
+
+	_, _, _ = ir.ledger_add_primitive(&ledger, .Path_Stroke, {0, 0, f64(W), f64(H)}, ir_dash, ir.CLIP_NONE, st_dash, ir.SEMANTIC_NONE, {}, cid_shift)
+
+	_, _, _ = ir.ledger_emit_group_begin(&ledger, grp_id)
+	_, _, _ = ir.ledger_add_primitive(&ledger, .Path_Fill, {12, 12, 48, 48}, ir_grp, ir.CLIP_NONE, st_grp)
+	_, _, _ = ir.ledger_emit_group_end(&ledger, grp_id)
+
+	_, _, _ = ir.ledger_emit_smask_begin(&ledger, sm_id)
+	_, _, _ = ir.ledger_add_primitive(&ledger, .Path_Fill, {20, 20, 48, 48}, ir_sm, ir.CLIP_NONE, st_sm_fill)
+	_, _, _ = ir.ledger_emit_smask_end(&ledger)
+	_, _, _ = ir.ledger_add_primitive(&ledger, .Path_Fill, {4, 4, 60, 60}, ir_bg, ir.CLIP_NONE, st_sm_use)
+	_, _, _ = ir.ledger_emit_smask_clear(&ledger)
+
+	_, _, _ = ir.ledger_add_primitive(&ledger, .Shading, {30, 8, 56, 34}, sh_id, ir.CLIP_NONE, st_black)
+	_, _, _ = ir.ledger_add_primitive(&ledger, .Fill_Pattern, {6, 34, 30, 58}, pat_id, ir.CLIP_NONE, st_black)
+
+	fb_aos, fb_led: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_aos, W, H), raster.Render_Error.None)
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_led, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb_aos)
+	defer raster.framebuffer_destroy(&fb_led)
+
+	cfg := raster.Band_Config{band_height = 16, thread_count = 2, clear_color = {1, 1, 1, 1}}
+	_, ea := raster.render_bands_parallel(&fb_aos, aos_cmds, cfg)
+	_, el := raster.render_ledger_parallel(&fb_led, &ledger, cfg)
+	testing.expect_value(t, ea, raster.Render_Error.None)
+	testing.expect_value(t, el, raster.Render_Error.None)
+	testing.expect(t, slice.equal(fb_aos.pixels, fb_led.pixels))
+}
+
+@(test)
+test_conformance_knockout_aislado_pattern :: proc(t: ^testing.T) {
+	W :: 64
+	H :: 64
+	pb_bg, pb_quad, pb_cell: raster.Path_Builder
+	raster.path_builder_init(&pb_bg); defer raster.path_builder_destroy(&pb_bg)
+	raster.path_rect(&pb_bg, 0, 0, 64, 64)
+	p_bg := raster.path_builder_as_path(&pb_bg)
+
+	raster.path_builder_init(&pb_quad); defer raster.path_builder_destroy(&pb_quad)
+	raster.path_rect(&pb_quad, 16, 16, 32, 32)
+	p_quad := raster.path_builder_as_path(&pb_quad)
+
+	raster.path_builder_init(&pb_cell); defer raster.path_builder_destroy(&pb_cell)
+	raster.path_rect(&pb_cell, 0, 0, 8, 8)
+	p_cell := raster.path_builder_as_path(&pb_cell)
+
+	cell_cmds := []raster.Render_Cmd{{
+		kind  = .Fill_Path,
+		path  = p_cell,
+		rule  = .Non_Zero,
+		ctm   = gfx.MATRIX_IDENTITY,
+		color = {0, 1, 0, 1},
+	}}
+	pat := raster.Tiling_Pattern_Desc{
+		id          = 171,
+		paint_type  = .Colored,
+		tiling_type = 1,
+		bbox        = {0, 0, 8, 8},
+		x_step      = 8,
+		y_step      = 8,
+		pat_matrix  = gfx.MATRIX_IDENTITY,
+		cmds        = cell_cmds,
+	}
+
+	cmds := []raster.Render_Cmd{
+		// Outer knockout group K
+		{kind = .Begin_Group, isolated = false, knockout = true, group_alpha = 1.0, blend_mode = .Normal},
+		{kind = .Fill_Path, path = p_bg, rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 1, 1}},
+		// Inner isolated group N inside knockout group K -> track_shape = true
+		{kind = .Begin_Group, isolated = true, knockout = false, group_alpha = 1.0, blend_mode = .Normal},
+		{
+			kind                 = .Fill_Pattern,
+			path                 = p_quad,
+			rule                 = .Non_Zero,
+			ctm                  = gfx.MATRIX_IDENTITY,
+			color                = {0, 0, 0, 1},
+			pattern              = &pat,
+			has_pattern_base_ctm = true,
+			pattern_base_ctm     = gfx.MATRIX_IDENTITY,
+		},
+		{kind = .End_Group},
+		{kind = .End_Group},
+	}
+
+	fb: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	_, err := raster.render_bands_parallel(&fb, cmds, raster.Band_Config{
+		band_height  = 16,
+		thread_count = 2,
+		clear_color  = {1, 1, 1, 1},
+	})
+	testing.expect_value(t, err, raster.Render_Error.None)
+
+	// Inside pattern quadrant (32, 32): must be green (not knocked-out blue)
+	in_off := (32 * W + 32) * 4
+	testing.expect(t, fb.pixels[in_off + 1] > 240 && fb.pixels[in_off + 2] < 15)
+	// Outside pattern quadrant (8, 8): must be blue
+	out_off := (8 * W + 8) * 4
+	testing.expect(t, fb.pixels[out_off + 2] > 240 && fb.pixels[out_off + 1] < 15)
+}
+
+@(test)
+test_conformance_smask_bc_luminosity_unpainted_and_empty :: proc(t: ^testing.T) {
+	W :: 64
+	H :: 64
+	pb_left, pb_full: raster.Path_Builder
+	raster.path_builder_init(&pb_left); defer raster.path_builder_destroy(&pb_left)
+	raster.path_rect(&pb_left, 0, 0, 32, 64)
+	p_left := raster.path_builder_as_path(&pb_left)
+
+	raster.path_builder_init(&pb_full); defer raster.path_builder_destroy(&pb_full)
+	raster.path_rect(&pb_full, 0, 0, 64, 64)
+	p_full := raster.path_builder_as_path(&pb_full)
+
+	sm_bc := gfx.Soft_Mask{kind = .Luminosity, has_bc = true, bc = {1, 1, 1}}
+
+	// Case A: half-painted black inside Luminosity + BC=[1,1,1]
+	cmds_half := []raster.Render_Cmd{
+		{kind = .Begin_SMask, smask = sm_bc},
+		{kind = .Fill_Path, path = p_left, rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 0, 1}},
+		{kind = .End_SMask},
+		{kind = .Fill_Path, path = p_full, rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY, color = {0, 1, 0, 1}},
+		{kind = .Clear_SMask},
+	}
+	fb_a: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_a, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb_a)
+
+	_, ea := raster.render_bands_parallel(&fb_a, cmds_half, raster.Band_Config{
+		band_height  = 16,
+		thread_count = 2,
+		clear_color  = {1, 0, 0, 1},
+	})
+	testing.expect_value(t, ea, raster.Render_Error.None)
+	// Left half (16, 32): masked by black (lum=0) -> red paper
+	l_off := (32 * W + 16) * 4
+	testing.expect(t, fb_a.pixels[l_off + 0] > 240 && fb_a.pixels[l_off + 1] < 15)
+	// Right half (48, 32): unpainted -> BC [1,1,1] (lum=1) -> green foreground
+	r_off := (32 * W + 48) * 4
+	testing.expect(t, fb_a.pixels[r_off + 1] > 240 && fb_a.pixels[r_off + 0] < 15)
+
+	// Case B: empty SMask sub-draws with BC=[1,1,1] -> full green
+	cmds_empty := []raster.Render_Cmd{
+		{kind = .Begin_SMask, smask = sm_bc},
+		{kind = .End_SMask},
+		{kind = .Fill_Path, path = p_full, rule = .Non_Zero, ctm = gfx.MATRIX_IDENTITY, color = {0, 1, 0, 1}},
+		{kind = .Clear_SMask},
+	}
+	fb_b: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb_b, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb_b)
+
+	_, eb := raster.render_bands_parallel(&fb_b, cmds_empty, raster.Band_Config{
+		band_height  = 16,
+		thread_count = 2,
+		clear_color  = {1, 0, 0, 1},
+	})
+	testing.expect_value(t, eb, raster.Render_Error.None)
+	b_off := (32 * W + 48) * 4
+	testing.expect(t, fb_b.pixels[b_off + 1] > 240 && fb_b.pixels[b_off + 0] < 15)
+}
+
+@(test)
+test_conformance_imagenes_finas_function_shading_conflate :: proc(t: ^testing.T) {
+	W :: 64
+	H :: 16
+	pb_unit: raster.Path_Builder
+	raster.path_builder_init(&pb_unit); defer raster.path_builder_destroy(&pb_unit)
+	raster.path_rect(&pb_unit, 0, 0, 1, 1)
+	u1_p := raster.path_builder_as_path(&pb_unit)
+
+	fn_green :: proc(in_vals, out_vals: []f64, _: rawptr) -> bool {
+		_ = in_vals
+		out_vals[0], out_vals[1], out_vals[2] = 0.0, 1.0, 0.0
+		return true
+	}
+	sh_fn := raster.Shading_Desc{
+		shading_type = .Function,
+		color_space  = &gfx.DEVICE_RGB_CS,
+		fn           = fn_green,
+		domain_2d    = {0, 1, 0, 1},
+		sh_matrix    = gfx.MATRIX_IDENTITY,
+	}
+
+	cmds := make([dynamic]raster.Render_Cmd, 0, 200)
+	defer delete(cmds)
+	for i in 0..<200 {
+		x0 := 10.0 + f64(i) * 0.05
+		ctm := scale_translate(0.05, 16.0, x0, 0.0)
+		append(&cmds, raster.Render_Cmd{
+			kind                 = .Fill_Shading,
+			path                 = u1_p,
+			rule                 = .Non_Zero,
+			ctm                  = ctm,
+			color                = {0, 0, 0, 1},
+			shading              = &sh_fn,
+			has_shading_shape    = true,
+			has_pattern_base_ctm = true,
+			pattern_base_ctm     = ctm,
+			blend_mode           = .Normal,
+		})
+	}
+
+	fb: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	_, err := raster.render_bands_parallel(&fb, cmds[:], raster.Band_Config{
+		band_height  = 8,
+		thread_count = 2,
+		clear_color  = {1, 0, 0, 1},
+	})
+	testing.expect_value(t, err, raster.Render_Error.None)
+
+	for px in 10..<20 {
+		off := (8 * W + px) * 4
+		testing.expect(t, fb.pixels[off + 1] == 255 && fb.pixels[off + 0] == 0)
+	}
 }
