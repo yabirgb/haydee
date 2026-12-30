@@ -1446,3 +1446,112 @@ test_cajitas_trazadas_300k_verbs_and_mascara_misma_cmyk_bc :: proc(t: ^testing.T
 	testing.expectf(t, p3_r[0] >= 65 && p3_r[0] <= 90, "CMYK BC [0 1 1 0] backdrop luminosity ~0.30 (~76), got %v", p3_r)
 }
 
+@(test)
+test_polish_mascara_cmyk_no_bc :: proc(t: ^testing.T) {
+	// 1. Exact conforme `mascara_cmyk` pattern: /SMask << /S /Luminosity /G 5 0 R >> (NO /BC!),
+	//    /Group << /S /Transparency /CS /DeviceCMYK >>, `0 0 0 0 k` (CMYK white = Y 1.0) on left, unpainted (black = Y 0.0) on right.
+	b1: Test_Pdf_Builder
+	builder_init(&b1)
+	defer builder_destroy(&b1)
+
+	sm_g := builder_add_stream(
+		&b1,
+		"/Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceCMYK >>",
+		transmute([]u8)string("0 0 0 0 k 0 0 100 200 re f"),
+	)
+	gs_m := builder_add_obj(&b1, fmt.tprintf("<< /Type /ExtGState /SMask << /S /Luminosity /G %d 0 R >> >>", sm_g))
+	cs1 := "1 0 0 rg 0 0 200 200 re f /M gs 0 0 1 rg 0 0 200 200 re f"
+	cs1_id := builder_add_stream(&b1, "", transmute([]u8)cs1)
+	data1 := build_single_page_pdf(&b1, "[0 0 200 200]", fmt.tprintf("/ExtGState << /M %d 0 R >>", gs_m), fmt.tprintf("%d 0 R", cs1_id))
+	defer delete(data1)
+
+	doc1, derr1 := pdf.open_bytes(data1)
+	testing.expect_value(t, derr1, pdf.Error.None)
+	defer pdf.close(&doc1)
+
+	fb1: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	_, rerr1 := engine.render_page_index(&doc1, 0, &fb1, opts)
+	testing.expect_value(t, rerr1, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb1)
+
+	left1 := px_rgba(&fb1, 16, 32)
+	right1 := px_rgba(&fb1, 48, 32)
+	testing.expectf(t, left1[2] >= 250 && left1[0] <= 5, "mascara_cmyk left half (0 0 0 0 k) shows blue foreground, got %v", left1)
+	testing.expectf(t, right1[0] >= 250 && right1[2] <= 5, "mascara_cmyk right half (unpainted CMYK black) shows red backdrop, got %v", right1)
+}
+
+@(test)
+test_polish_hostile_smask_ramas_forms_dag :: proc(t: ^testing.T) {
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+
+	// 2. Hostile `smask_ramas`: 14-level 2^14 nested SMask DAG must finish in milliseconds!
+	b2: Test_Pdf_Builder
+	builder_init(&b2)
+	defer builder_destroy(&b2)
+
+	niveles :: 14
+	gs_ids: [niveles]int
+	for k in 0..<niveles {
+		gs_ids[k] = builder_reserve_obj(&b2)
+		_ = builder_reserve_obj(&b2) // reserve form slot right after gs_id
+	}
+	for k in 0..<niveles {
+		ult := (k == niveles - 1)
+		f_id := gs_ids[k] + 1
+		body := "1 g 10 10 80 80 re f" if ult else "1 g /A gs 10 10 80 80 re f /A gs 10 10 80 80 re f"
+		hdr := "/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >>" if ult else fmt.tprintf(
+			"/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /A %d 0 R >> >>",
+			gs_ids[k + 1],
+		)
+		builder_set_obj(&b2, gs_ids[k], fmt.tprintf("<< /Type /ExtGState /SMask << /S /Luminosity /G %d 0 R >> >>", f_id))
+		builder_set_stream(&b2, f_id, hdr, transmute([]u8)string(body))
+	}
+	cs2 := "0 0 1 rg 0 0 100 100 re f /A gs 1 0 0 rg 10 10 80 80 re f"
+	cs2_id := builder_add_stream(&b2, "", transmute([]u8)cs2)
+	data2 := build_single_page_pdf(&b2, "[0 0 100 100]", fmt.tprintf("/ExtGState << /A %d 0 R >>", gs_ids[0]), fmt.tprintf("%d 0 R", cs2_id))
+	defer delete(data2)
+
+	doc2, derr2 := pdf.open_bytes(data2)
+	testing.expect_value(t, derr2, pdf.Error.None)
+	defer pdf.close(&doc2)
+
+	t2 := time.now()
+	fb2: raster.Framebuffer
+	_, rerr2 := engine.render_page_index(&doc2, 0, &fb2, opts)
+	testing.expect_value(t, rerr2, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb2)
+	testing.expectf(t, time.since(t2) < 2 * time.Second, "14-level 2^14 smask_ramas DAG completed fast: %v", time.since(t2))
+
+	// 3. Hostile `forms_curva` / `forms_fusion`: 15-level 10^14 full-page curve Form DAG
+	b3: Test_Pdf_Builder
+	builder_init(&b3)
+	defer builder_destroy(&b3)
+
+	cur_f := builder_add_stream(&b3, "/Subtype /Form /BBox [0 0 100 100]", transmute([]u8)string("1 0 0 rg 0 0 m 0 100 100 100 100 0 c f"))
+	for _ in 0..<14 {
+		res_f := fmt.tprintf("/XObject << /A0 %d 0 R /A1 %d 0 R /A2 %d 0 R /A3 %d 0 R /A4 %d 0 R /A5 %d 0 R /A6 %d 0 R /A7 %d 0 R /A8 %d 0 R /A9 %d 0 R >>",
+			cur_f, cur_f, cur_f, cur_f, cur_f, cur_f, cur_f, cur_f, cur_f, cur_f)
+		hdr_f := fmt.tprintf("/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Resources << %s >>", res_f)
+		cur_f = builder_add_stream(&b3, hdr_f, transmute([]u8)string("/A0 Do /A1 Do /A2 Do /A3 Do /A4 Do /A5 Do /A6 Do /A7 Do /A8 Do /A9 Do"))
+	}
+	cs3_id := builder_add_stream(&b3, "", transmute([]u8)string("/F0 Do"))
+	data3 := build_single_page_pdf(&b3, "[0 0 100 100]", fmt.tprintf("/XObject << /F0 %d 0 R >>", cur_f), fmt.tprintf("%d 0 R", cs3_id))
+	defer delete(data3)
+
+	doc3, derr3 := pdf.open_bytes(data3)
+	testing.expect_value(t, derr3, pdf.Error.None)
+	defer pdf.close(&doc3)
+
+	t3 := time.now()
+	fb3: raster.Framebuffer
+	_, rerr3 := engine.render_page_index(&doc3, 0, &fb3, opts)
+	testing.expect_value(t, rerr3, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb3)
+	testing.expectf(t, time.since(t3) < 12 * time.Second, "15-level 10^14 forms_curva DAG completed fast: %v", time.since(t3))
+}
+

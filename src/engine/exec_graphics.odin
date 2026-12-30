@@ -23,12 +23,16 @@ MAX_SAMPLED_IMG_DIM     :: 4096
 MAX_GIANT_ROW_BYTES     :: 32 * 1024 * 1024
 MAX_FORM_CACHE_BYTES    :: 8 * 1024 * 1024
 MAX_XOBJECT_INVOCATIONS    :: 2_000_000
-MAX_EXECUTED_FORM_CALLS    :: 512_000
+MAX_EXECUTED_FORM_CALLS    :: 512
+MAX_GROUPS_PER_PAGE        :: 512
+MAX_GROUP_PRIMS            :: 2_048
+MAX_NESTED_SMASK_CALLS     :: 64
 MAX_RENDER_CMDS            :: 2_000_000
 MAX_CACHED_FORM_TOKENS     :: 131_072
 MAX_TOTAL_CACHED_FORM_TOKS :: 2_000_000
-DECIMATE_PATH_THRESHOLD    :: 2_000_000
+DECIMATE_PATH_THRESHOLD    :: 250_000
 MAX_PATH_VERBS             :: 4_000_000
+MAX_CLIP_VERBS             :: 250_000
 MAX_ENGINE_ARENA_BYTES     :: 256 * 1024 * 1024
 SUBPIXEL_FORM_THRESHOLD    :: 0.5
 SMALL_FORM_CACHE_MAX_DIM   :: 64.0
@@ -224,6 +228,10 @@ Engine_Context :: struct {
 	image_cache:               map[Image_Cache_Key]Cached_Image_Entry,
 	total_xobject_invocations: int,
 	executed_form_calls:       int,
+	group_count:               int,
+	group_depth:               int,
+	group_prim_count:          int,
+	nested_smask_calls:        int,
 	next_smask_id:             u64,
 
 	// Owned heap allocations cleaned up in engine_context_destroy
@@ -2183,6 +2191,12 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 	if len(eng.active_smask_refs) >= 16 {
 		return
 	}
+	if len(eng.active_smask_refs) > 0 {
+		if eng.nested_smask_calls >= MAX_NESTED_SMASK_CALLS {
+			return
+		}
+		eng.nested_smask_calls += 1
+	}
 
 	sm := gfx.Soft_Mask{
 		kind = .Alpha if s_name == "Alpha" else .Luminosity,
@@ -2229,15 +2243,31 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict) {
 	if is_gref {
 		append(&eng.active_smask_refs, g_ref)
 	}
-	// Isolate Form XObject cycle stack while evaluating SMask /G so SMask can invoke outer Form (mascara_misma)
+	// Isolate Form XObject cycle stack and path builder while evaluating SMask /G (mascara_misma / mascara_cmyk)
 	saved_active_xo := eng.active_xobjects
 	eng.active_xobjects = make([dynamic]pdf.Obj_Ref, 0, 16, eng.allocator)
+	saved_pb := eng.path_builder
+	raster.path_builder_init(&eng.path_builder, eng.allocator)
+	saved_cur_pt := eng.cur_pt
+	saved_sub := eng.subpath_start
+	saved_has_pt := eng.has_cur_pt
+	saved_clip := eng.pending_clip
+	eng.cur_pt = {}
+	eng.subpath_start = {}
+	eng.has_cur_pt = false
+	eng.pending_clip = .None
 	g_resolved, g_owner, ok_gr := resolve_to_arena(eng, g_obj)
 	if ok_gr {
 		if g_stm, is_stm := g_resolved.(pdf.Stream_Ref); is_stm {
 			exec_form_xobject(eng, g_stm, g_owner, force_no_group = true)
 		}
 	}
+	raster.path_builder_destroy(&eng.path_builder)
+	eng.path_builder = saved_pb
+	eng.cur_pt = saved_cur_pt
+	eng.subpath_start = saved_sub
+	eng.has_cur_pt = saved_has_pt
+	eng.pending_clip = saved_clip
 	delete(eng.active_xobjects)
 	eng.active_xobjects = saved_active_xo
 	if is_gref {
@@ -2295,6 +2325,9 @@ finish_stream_exec_frame :: proc(eng: ^Engine_Context, f: ^Stream_Exec_Frame) {
 			eng.empty_forms[f.ref_key] = true
 		}
 		if f.has_group {
+			if eng.group_depth > 0 {
+				eng.group_depth -= 1
+			}
 			emit_ir_group_end(eng)
 		}
 		if f.pushed_res {
@@ -2544,6 +2577,9 @@ push_form_xobject_frame :: proc(
 	if eng.executed_form_calls >= MAX_EXECUTED_FORM_CALLS {
 		return false
 	}
+	if eng.group_depth > 0 && eng.group_prim_count >= MAX_GROUP_PRIMS {
+		return false
+	}
 
 	mat := read_matrix_2d(eng, stm.dict, "Matrix", gfx.MATRIX_IDENTITY)
 	gs_cur := gfx.gstate_current(&eng.gstate_stack)
@@ -2682,13 +2718,18 @@ push_form_xobject_frame :: proc(
 						} else if !saw_non_norm || (has_group && isolated) {
 							rgba_buf, aerr := make([]gfx.RGBA_F64, tex_w * tex_h, eng.allocator)
 							if aerr == .None {
+								has_any_alpha := false
 								for pi in 0..<(tex_w * tex_h) {
 									off := pi * 4
+									a8 := px_u8[off + 3]
+									if a8 < 255 {
+										has_any_alpha = true
+									}
 									rgba_buf[pi] = gfx.RGBA_F64{
 										f64(px_u8[off + 0]) / 255.0,
 										f64(px_u8[off + 1]) / 255.0,
 										f64(px_u8[off + 2]) / 255.0,
-										f64(px_u8[off + 3]) / 255.0,
+										f64(a8) / 255.0,
 									}
 								}
 								append(&eng.owned_img_bufs, rgba_buf)
@@ -2698,7 +2739,7 @@ push_form_xobject_frame :: proc(
 									width       = tex_w,
 									height      = tex_h,
 									rgba_pixels = rgba_buf,
-									has_alpha   = true,
+									has_alpha   = has_any_alpha,
 									interpolate = true,
 								}
 								eng.form_raster_cache[rkey] = samp
@@ -2775,6 +2816,17 @@ push_form_xobject_frame :: proc(
 	}
 
 	if has_group {
+		if eng.group_count >= MAX_GROUPS_PER_PAGE {
+			if pushed_res { pop_resources(eng) }
+			pop(&eng.base_ctm_stack)
+			pop_graphics_state(eng)
+			if track_active && owner.num != 0 && len(eng.active_xobjects) > 0 { pop(&eng.active_xobjects) }
+			if !has_replay { delete(f.record_tokens); content_stream_reader_destroy(&f.csr) }
+			free(f, eng.allocator)
+			return false
+		}
+		eng.group_count += 1
+		eng.group_depth += 1
 		ir_bb := common.Rect{dev_bb.x0, dev_bb.y0, dev_bb.x1, dev_bb.y1} if has_bb else (eng.ledger.bounds if eng.ledger != nil else common.RECT_EMPTY)
 		emit_ir_group_begin(eng, isolated, knockout, gs.alpha_fill, gs.blend_mode, ir_bb)
 		// Inside a transparency group, outer ca/BM belong to the group composite itself
@@ -4157,6 +4209,16 @@ emit_ir_path_draw :: proc(
 	}
 	m_ir := ir_to_common_mat(ctm)
 	dev_bb := common.rect_transform(m_ir, path_rect)
+	if kind == .Path_Stroke {
+		scale := max(gfx.matrix_max_scale(ctm), 1.0)
+		w := max(gs.line_width, 1.0)
+		miter := max(gs.miter_limit, 1.0)
+		margin := 0.5 * w * scale * miter + 2.0
+		dev_bb.x0 -= margin
+		dev_bb.y0 -= margin
+		dev_bb.x1 += margin
+		dev_bb.y1 += margin
+	}
 	ctm_id := ir_emit_ctm(eng, ctm)
 	flags: ir.Primitive_Flags
 	if rule == .Non_Zero {
@@ -4202,7 +4264,10 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
 	p := snapshot_current_path(eng)
 
-	if len(p.verbs) > 0 && eng.oc_hidden_depth == 0 {
+	if len(p.verbs) > 0 && eng.oc_hidden_depth == 0 && !(eng.group_depth > 0 && eng.group_prim_count >= MAX_GROUP_PRIMS) {
+		if eng.group_depth > 0 {
+			eng.group_prim_count += 1
+		}
 		semantic_sink_record_rule_from_path(eng, p, gs, do_fill, do_stroke)
 		if do_fill || do_stroke {
 			ensure_smask_synced(eng)
@@ -4246,6 +4311,15 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 	}
 
 	if eng.pending_clip != .None && len(p.verbs) > 0 {
+		if !do_fill && !do_stroke && len(p.verbs) > MAX_CLIP_VERBS {
+			// Bound pathological multi-million-point clip paths (e.g. recorte_millones) cleanly
+			clipped_verbs := make([]raster.Path_Verb, MAX_CLIP_VERBS, eng.arena_alloc)
+			copy(clipped_verbs, p.verbs[:MAX_CLIP_VERBS - 1])
+			clipped_verbs[MAX_CLIP_VERBS - 1] = .Close
+			pt_cap := min(len(p.points), MAX_CLIP_VERBS)
+			p.verbs = clipped_verbs
+			p.points = p.points[:pt_cap]
+		}
 		clip_rule := raster.Fill_Rule.Non_Zero if eng.pending_clip == .Non_Zero else raster.Fill_Rule.Even_Odd
 		if len(eng.active_patterns) == 0 {
 			clip_bb := gfx.matrix_transform_rect(gs.ctm, raster.path_compute_bbox(p))
