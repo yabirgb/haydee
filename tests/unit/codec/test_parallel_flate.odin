@@ -5,7 +5,11 @@ import "core:bytes"
 import "core:compress/deflate"
 import "core:fmt"
 import "core:mem"
+import vmem "core:mem/virtual"
 import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import codec "../../../src/codec"
@@ -506,4 +510,304 @@ test_parallel_flate_speed_benchmark :: proc(t: ^testing.T) {
 	peak_mb := f64(track.peak_memory_allocated) / (1024.0 * 1024.0)
 	fmt.eprintfln("parallel_flate bench (%d MiB out, %d bytes in, %d threads): 1T=%.2fms (%.1f MB/s) | %dT=%.2fms (%.1f MB/s, %.2fx) | peak_alloc=%.2f MiB",
 		size / (1024 * 1024), len(z_buf), cores, ms1, mbps1, cores, msn, mbpsn, mbpsn / max(mbps1, 1e-6), peak_mb)
+}
+
+@(private="file")
+_pf_maxrss_bytes :: proc() -> i64 {
+	ru: posix.rusage
+	if posix.getrusage(.SELF, &ru) != .OK {
+		return 0
+	}
+	when ODIN_OS == .Darwin {
+		return i64(ru.ru_maxrss)
+	} else {
+		return i64(ru.ru_maxrss) * 1024
+	}
+}
+
+@(private="file")
+_pf_skip_ws :: proc "contextless" (s: []u8, pos: int) -> int {
+	p := pos
+	for p < len(s) && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n') {
+		p += 1
+	}
+	return p
+}
+
+@(private="file")
+_pf_read_int :: proc(s: []u8, pos: int) -> (val: int, next_pos: int, ok: bool) {
+	p := _pf_skip_ws(s, pos)
+	start := p
+	for p < len(s) && s[p] >= '0' && s[p] <= '9' {
+		p += 1
+	}
+	if p == start {
+		return 0, pos, false
+	}
+	v, ok_p := strconv.parse_int(string(s[start:p]))
+	return v, p, ok_p
+}
+
+@(private="file")
+_pf_xref_obj_offset :: proc(pdf: []u8, target_obj: int) -> (off: int, ok: bool) {
+	if target_obj < 0 || len(pdf) < 32 {
+		return 0, false
+	}
+	tail_start := max(0, len(pdf) - 64 * 1024)
+	tail := string(pdf[tail_start:])
+	sxref_rel := strings.last_index(tail, "startxref")
+	if sxref_rel < 0 {
+		return 0, false
+	}
+	xref_off, _, ok_x := _pf_read_int(pdf, tail_start + sxref_rel + len("startxref"))
+	if !ok_x || xref_off < 0 || xref_off + 4 >= len(pdf) {
+		return 0, false
+	}
+	if string(pdf[xref_off:xref_off + 4]) != "xref" {
+		return 0, false
+	}
+	p := _pf_skip_ws(pdf, xref_off + 4)
+	for p < len(pdf) {
+		if p + 7 <= len(pdf) && string(pdf[p:p + 7]) == "trailer" {
+			break
+		}
+		first_obj, p1, ok1 := _pf_read_int(pdf, p)
+		count, p2, ok2 := _pf_read_int(pdf, p1)
+		if !ok1 || !ok2 || count < 0 {
+			break
+		}
+		p = _pf_skip_ws(pdf, p2)
+		if target_obj >= first_obj && target_obj < first_obj + count {
+			entry_off := p + (target_obj - first_obj) * 20
+			if entry_off + 18 <= len(pdf) && pdf[entry_off + 17] == 'n' {
+				v, ok_v := strconv.parse_int(string(pdf[entry_off:entry_off + 10]))
+				return v, ok_v
+			}
+			return 0, false
+		}
+		p += count * 20
+	}
+	return 0, false
+}
+
+@(private="file")
+_pf_extract_pdf_stream_by_obj :: proc(pdf: []u8, obj_num: int) -> (stm: []u8, ok: bool) {
+	off, ok_off := _pf_xref_obj_offset(pdf, obj_num)
+	if !ok_off || off < 0 || off >= len(pdf) {
+		return nil, false
+	}
+	hdr_end := min(len(pdf), off + 4096)
+	hdr := string(pdf[off:hdr_end])
+	stm_rel := strings.index(hdr, "stream")
+	if stm_rel < 0 {
+		return nil, false
+	}
+	data_start := off + stm_rel + len("stream")
+	if data_start + 1 < len(pdf) && pdf[data_start] == '\r' && pdf[data_start + 1] == '\n' {
+		data_start += 2
+	} else if data_start < len(pdf) && (pdf[data_start] == '\r' || pdf[data_start] == '\n') {
+		data_start += 1
+	}
+
+	// Parse /Length <val> or /Length <ref> 0 R directly inside object dictionary header.
+	dict_txt := hdr[:stm_rel]
+	len_rel := strings.last_index(dict_txt, "/Length")
+	if len_rel < 0 {
+		return nil, false
+	}
+	p := off + len_rel + len("/Length")
+	n1, p1, ok1 := _pf_read_int(pdf, p)
+	if !ok1 || n1 < 0 {
+		return nil, false
+	}
+	stm_len := n1
+	n2, p2, ok2 := _pf_read_int(pdf, p1)
+	if ok2 && n2 == 0 {
+		pr := _pf_skip_ws(pdf, p2)
+		if pr < len(pdf) && pdf[pr] == 'R' {
+			// Indirect /Length N 0 R
+			len_off, ok_lo := _pf_xref_obj_offset(pdf, n1)
+			if !ok_lo || len_off < 0 || len_off >= len(pdf) {
+				return nil, false
+			}
+			l_hdr := string(pdf[len_off:min(len(pdf), len_off + 256)])
+			obj_kw := strings.index(l_hdr, "obj")
+			if obj_kw < 0 {
+				return nil, false
+			}
+			val, _, ok_iv := _pf_read_int(pdf, len_off + obj_kw + len("obj"))
+			if !ok_iv || val < 0 {
+				return nil, false
+			}
+			stm_len = val
+		}
+	}
+
+	if data_start + stm_len > len(pdf) {
+		return nil, false
+	}
+	return pdf[data_start : data_start + stm_len], true
+}
+
+@(test)
+test_parallel_flate_real_corpus_malla_and_gigapixel :: proc(t: ^testing.T) {
+	MALLA_PATH :: "/tmp/pdf-arena/out/singularidad_malla.pdf"
+	GIGA_PATH  :: "/tmp/pdf-arena/out/singularidad_gigapixel.pdf"
+	if !os.exists(MALLA_PATH) || !os.exists(GIGA_PATH) {
+		return
+	}
+
+	malla_map, merr := vmem.map_file_from_path(MALLA_PATH, {.Read})
+	testing.expect_value(t, merr, vmem.Map_File_Error.None)
+	defer vmem.unmap_file(malla_map)
+
+	giga_map, gerr := vmem.map_file_from_path(GIGA_PATH, {.Read})
+	testing.expect_value(t, gerr, vmem.Map_File_Error.None)
+	defer vmem.unmap_file(giga_map)
+
+	malla_s4, ok_m4 := _pf_extract_pdf_stream_by_obj(malla_map, 4)
+	malla_s5, ok_m5 := _pf_extract_pdf_stream_by_obj(malla_map, 5)
+	giga_s4, ok_g4 := _pf_extract_pdf_stream_by_obj(giga_map, 4)
+	testing.expect(t, ok_m4 && len(malla_s4) > 50_000_000, "malla obj 4 stream extraction failed")
+	testing.expect(t, ok_m5 && len(malla_s5) > 50_000_000, "malla obj 5 stream extraction failed")
+	testing.expect(t, ok_g4 && len(giga_s4) > 2_000_000_000, "gigapixel obj 4 stream extraction failed")
+
+	// 1. Decompress both 59 MB -> 63 MB Type 5 mesh Flate streams from `singularidad_malla.pdf`.
+	Malla_Sink :: struct {
+		bytes: u64,
+		fnv:   u64,
+	}
+	malla_sink_proc :: proc(raw_ctx: rawptr, chunk: []u8) -> codec.Error {
+		ms := (^Malla_Sink)(raw_ctx)
+		ms.bytes += u64(len(chunk))
+		if len(chunk) > 0 {
+			ms.fnv ~= u64(chunk[0])
+			ms.fnv *= 1099511628211
+		}
+		return .None
+	}
+
+	cores := max(1, os.get_processor_core_count())
+	pp_malla := codec.DEFAULT_PARALLEL_FLATE_PARAMS
+	pp_malla.num_threads = cores
+
+	for stm, idx in ([2][]u8{malla_s4, malla_s5}) {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		tr_alloc := mem.tracking_allocator(&track)
+
+		ms: Malla_Sink
+		ms.fnv = 14695981039346656037
+		t0 := time.tick_now()
+		written, err := codec.decode_flate_parallel_stream(stm, 64 * 1024 * 1024, malla_sink_proc, &ms, pp_malla, tr_alloc)
+		elapsed_ms := time.duration_milliseconds(time.tick_since(t0))
+
+		testing.expect_value(t, err, codec.Error.None)
+		testing.expect_value(t, written, 63_000_000)
+		testing.expect_value(t, ms.bytes, u64(63_000_000))
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+
+		peak_mb := f64(track.peak_memory_allocated) / (1024.0 * 1024.0)
+		mem.tracking_allocator_destroy(&track)
+		mibps := (f64(written) / (1024.0 * 1024.0)) / max(elapsed_ms / 1000.0, 1e-6)
+		fmt.eprintfln("malla obj%d (%d MiB in -> %d MiB out, %dT): %.2f ms (%.1f MiB/s) | peak_heap=%.2f MiB",
+			idx + 4, len(stm) / (1024 * 1024), written / (1024 * 1024), cores, elapsed_ms, mibps, peak_mb)
+	}
+
+	// 2. Decompress `singularidad_gigapixel.pdf` (2.79 GB Flate -> 6.44 GB 46341x46341 RGB + PNG Predictor 15)
+	//    via `decode_flate_parallel_rows`, downsampling rows into a tiny 512x512 RGB buffer.
+	GIGA_COLS :: 46341
+	GIGA_ROWS :: 46341
+	GIGA_BYTES :: GIGA_COLS * GIGA_ROWS * 3
+	THUMB_DIM :: 512
+
+	pp_giga := codec.DEFAULT_PARALLEL_FLATE_PARAMS
+	pp_giga.num_threads = cores
+	pp_giga.predictor = codec.Predictor_Params{
+		predictor          = 15,
+		colors             = 3,
+		bits_per_component = 8,
+		columns            = GIGA_COLS,
+	}
+
+	when ODIN_OPTIMIZATION_MODE == .Speed && ODIN_SANITIZER_FLAGS == {} {
+		Thumb_Ctx :: struct {
+			rows_seen: int,
+			bytes:     i64,
+			thumb:     [THUMB_DIM * THUMB_DIM * 3]u8,
+		}
+		tctx := new(Thumb_Ctx)
+		defer free(tctx)
+
+		on_giga_row :: proc(raw_ctx: rawptr, row_idx: int, row: []u8) -> codec.Error {
+			tc := (^Thumb_Ctx)(raw_ctx)
+			tc.rows_seen += 1
+			tc.bytes += i64(len(row))
+			ty := (row_idx * THUMB_DIM) / GIGA_ROWS
+			if ty >= 0 && ty < THUMB_DIM && (row_idx == 0 || ((row_idx * THUMB_DIM) / GIGA_ROWS) != (((row_idx - 1) * THUMB_DIM) / GIGA_ROWS)) {
+				for tx in 0 ..< THUMB_DIM {
+					sx := (tx * GIGA_COLS) / THUMB_DIM
+					src_off := sx * 3
+					dst_off := (ty * THUMB_DIM + tx) * 3
+					tc.thumb[dst_off + 0] = row[src_off + 0]
+					tc.thumb[dst_off + 1] = row[src_off + 1]
+					tc.thumb[dst_off + 2] = row[src_off + 2]
+				}
+			}
+			return .None
+		}
+
+		tg0 := time.tick_now()
+		g_written, g_err := codec.decode_flate_parallel_rows(giga_s4, GIGA_BYTES, on_giga_row, tctx, pp_giga)
+		g_ms := time.duration_milliseconds(time.tick_since(tg0))
+		rss_mb := f64(_pf_maxrss_bytes()) / (1024.0 * 1024.0)
+
+		testing.expect_value(t, g_err, codec.Error.None)
+		testing.expect_value(t, g_written, GIGA_BYTES)
+		testing.expect_value(t, tctx.rows_seen, GIGA_ROWS)
+		testing.expect_value(t, tctx.bytes, i64(GIGA_BYTES))
+
+		in_gib := f64(len(giga_s4)) / (1024.0 * 1024.0 * 1024.0)
+		out_mib := f64(g_written) / (1024.0 * 1024.0)
+		out_mibps := out_mib / max(g_ms / 1000.0, 1e-6)
+		fmt.eprintfln("gigapixel (%dT, %.2f GiB mmap in -> %.2f GiB predicted RGB out): %.2f ms (%.1f MiB/s) | ru_maxrss=%.1f MiB",
+			cores, in_gib, out_mib / 1024.0, g_ms, out_mibps, rss_mb)
+	} else {
+		// Under ASan / non-Speed builds, verify the first 32 rows of `gigapixel` cleanly through
+		// streaming Flate + PNG Predictor 15 with strict Tracking_Allocator leak checking (<100ms).
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		tr_alloc := mem.tracking_allocator(&track)
+
+		{
+			br: bytes.Reader
+			src_io := bytes.reader_init(&br, giga_s4)
+			fl_dec: codec.Flate_Decoder
+			testing.expect_value(t, codec.flate_init(&fl_dec, src_io, 8 * 1024 * 1024, .Zlib, tr_alloc), codec.Error.None)
+			defer codec.flate_destroy(&fl_dec)
+
+			fl_cs := codec.flate_stream(&fl_dec)
+			fl_io := codec.codec_stream_as_io_reader(&fl_cs)
+			pred_dec: codec.Predictor_Decoder
+			testing.expect_value(t, codec.predictor_init(&pred_dec, fl_io, pp_giga.predictor, 8 * 1024 * 1024, tr_alloc), codec.Error.None)
+			defer codec.predictor_destroy(&pred_dec)
+
+			row_buf := make([]u8, GIGA_COLS * 3, tr_alloc)
+			defer delete(row_buf, tr_alloc)
+			for _ in 0 ..< 32 {
+				got := 0
+				for got < len(row_buf) {
+					n, _, rerr := codec.predictor_read(&pred_dec, row_buf[got:])
+					testing.expect_value(t, rerr, codec.Error.None)
+					testing.expect(t, n > 0, "expected bytes from gigapixel row prefix")
+					got += n
+				}
+			}
+		}
+
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
 }
