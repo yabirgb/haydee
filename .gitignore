@@ -1,0 +1,6 @@
+build/
+*.ppm
+out/
+vendor_test/
+*.dSYM/
+.DS_Store
