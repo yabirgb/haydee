@@ -209,12 +209,15 @@ decode_pdf_stream_via_codec :: proc(
 	if max_output_bytes < 0 {
 		return nil, false
 	}
-	raw, rerr := pdf.read_stream_raw(doc, stm, owner, context.temp_allocator)
+	// Read compressed stream on heap when large (> 256 KB) or always via context.allocator
+	// so defer delete actually releases RSS instead of leaking into a bump temp_allocator.
+	raw_alloc := context.allocator
+	raw, rerr := pdf.read_stream_raw(doc, stm, owner, raw_alloc)
 	if rerr != .None {
 		return nil, false
 	}
 	defer if len(raw) > 0 {
-		delete(raw, context.temp_allocator)
+		delete(raw, raw_alloc)
 	}
 
 	specs, ok_specs := build_codec_filters_from_dict(doc, stm.dict, context.temp_allocator, allow_jbig2_globals, owner)

@@ -955,7 +955,7 @@ exec_single_draw_cmd_soa :: proc(
 						}
 					}
 				}
-				dot_cov_zeroed^ = false
+				clear_dot_cov_after_draw(dot_cov_buf^, dot_cov_zeroed, dev_bb, band_y0_i, band_w, band_h)
 			}
 			if repeat_count > 1 && !cur_frame.surf.knockout && !alpha_is_shape && draw.blend_mode == .Normal {
 				sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
@@ -1002,7 +1002,7 @@ exec_single_draw_cmd_soa :: proc(
 					draw.blend_mode,
 				)
 			}
-			dot_cov_zeroed^ = false
+			clear_dot_cov_after_draw(dot_cov_buf^, dot_cov_zeroed, dev_bb, band_y0_i, band_w, band_h)
 		}
 
 	case .Fill_Shading:
@@ -1861,6 +1861,26 @@ render_single_band_soa :: proc(
 }
 
 @(private)
+clear_dot_cov_after_draw :: #force_inline proc "contextless" (
+	dot_cov: []f32,
+	dot_cov_zeroed: ^bool,
+	dev_bb: gfx.Rect_F64,
+	band_y0_i, band_w, band_h: int,
+) {
+	cx0 := clamp(int(math.floor(dev_bb.x0)) - 2, 0, band_w)
+	cy0 := clamp(int(math.floor(dev_bb.y0)) - band_y0_i - 2, 0, band_h)
+	cx1 := clamp(int(math.ceil(dev_bb.x1)) + 2, 0, band_w)
+	cy1 := clamp(int(math.ceil(dev_bb.y1)) - band_y0_i + 2, 0, band_h)
+	if (cx1 - cx0) * (cy1 - cy0) * 4 < band_w * band_h {
+		for r in cy0..<cy1 {
+			mem.zero_slice(dot_cov[r * band_w + cx0 : r * band_w + cx1])
+		}
+	} else {
+		dot_cov_zeroed^ = false
+	}
+}
+
+@(private)
 can_use_direct_rgba8 :: proc(
 	fb: ^Framebuffer,
 	hot: ^Hot_Cmd_SoA,
@@ -2533,7 +2553,7 @@ exec_single_draw_cmd_rgba8 :: proc(
 						}
 					}
 				}
-				dot_cov_zeroed^ = false
+				clear_dot_cov_after_draw(dot_cov_buf^, dot_cov_zeroed, dev_bb, band_y0_i, band_w, band_h)
 			}
 			composite_cov_window_rgba8(fb, band_y0_i, cov_buf, draw_win, cur_clip, draw.color, repeat_count)
 		} else {
@@ -2545,7 +2565,7 @@ exec_single_draw_cmd_rgba8 :: proc(
 					cov_buf[d_off + x] = dot_cov_buf^[b_off + x] * scale_f
 				}
 			}
-			dot_cov_zeroed^ = false
+			clear_dot_cov_after_draw(dot_cov_buf^, dot_cov_zeroed, dev_bb, band_y0_i, band_w, band_h)
 			composite_cov_window_rgba8(fb, band_y0_i, cov_buf, draw_win, cur_clip, draw.color, repeat_count)
 		}
 

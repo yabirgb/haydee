@@ -3128,6 +3128,9 @@ raa_eval_batch_fast :: #force_inline proc(
 	scratch: ^Eval_Scratch,
 	lane_errors: []Eval_Error,
 ) -> Eval_Error {
+	if fn.feistel.active {
+		return feistel_eval_batch(fn, inputs, outputs, lane_errors)
+	}
 	if fn.jit.active && scratch != nil {
 		return jit_eval_batch(fn, inputs, outputs, scratch.jit_regs, lane_errors)
 	}
@@ -3320,7 +3323,7 @@ eval_grid_raa :: proc(
 	stats: ^RAA_Stats = nil,
 	num_threads: int = 1,
 ) -> Eval_Error {
-	if fn == nil || fn.num_inputs <= 0 || fn.num_outputs <= 0 || len(fn.blocks) == 0 {
+	if fn == nil || fn.num_inputs <= 0 || fn.num_outputs <= 0 || (!fn.feistel.active && len(fn.blocks) == 0) {
 		return .Invalid_Function
 	}
 	if width < 0 || height < 0 {

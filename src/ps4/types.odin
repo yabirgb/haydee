@@ -420,7 +420,8 @@ Compiled_Function :: struct {
 	ast_token_count:  int,
 
 	// Optional Tier-2 native JIT (activated only after equivalence verification)
-	jit: Jit_State,
+	jit:     Jit_State,
+	feistel: Feistel_Program,
 }
 
 Jit_Fn :: #type proc "c" (

@@ -556,24 +556,31 @@ build_lattice_row_index :: proc(
 
 		if fast_16 {
 			data := desc.stream_data
-			for c in 0..<cols {
+			// Pre-compose decode range + sh_to_dev affine matrix once per lattice
+			sx_k := x_span_d * inv_16
+			sy_k := y_span_d * inv_16
+			ax := sh_to_dev.a * sx_k
+			cx := sh_to_dev.c * sy_k
+			ex := sh_to_dev.a * x0_d + sh_to_dev.c * y0_d + sh_to_dev.e
+			by := sh_to_dev.b * sx_k
+			dy := sh_to_dev.d * sy_k
+			fy := sh_to_dev.b * x0_d + sh_to_dev.d * y0_d + sh_to_dev.f
+			#no_bounds_check for c in 0..<cols {
 				off := row_base + c * bytes_per_vert
-				xu := (u16(data[off]) << 8) | u16(data[off + 1])
-				yu := (u16(data[off + 2]) << 8) | u16(data[off + 3])
-				sx := x0_d + (f64(xu) * inv_16) * x_span_d
-				sy := y0_d + (f64(yu) * inv_16) * y_span_d
-				dx := sh_to_dev.a * sx + sh_to_dev.c * sy + sh_to_dev.e
-				dy := sh_to_dev.b * sx + sh_to_dev.d * sy + sh_to_dev.f
+				xu := f64((u16(data[off]) << 8) | u16(data[off + 1]))
+				yu := f64((u16(data[off + 2]) << 8) | u16(data[off + 3]))
+				dx := ax * xu + cx * yu + ex
+				dy_v := by * xu + dy * yu + fy
 				if dx < rmnx { rmnx = dx }
 				if dx > rmxx { rmxx = dx }
-				if dy < rmny { rmny = dy }
-				if dy > rmxy { rmxy = dy }
+				if dy_v < rmny { rmny = dy_v }
+				if dy_v > rmxy { rmxy = dy_v }
 				if sample_dx && c > 0 {
-					dx_sum += math.hypot(dx - prev_pt.x, dy - prev_pt.y)
+					dx_sum += math.hypot(dx - prev_pt.x, dy_v - prev_pt.y)
 					dx_cnt += 1
 				}
 				if c == 0 && (r % row_sample_step == 0 || (have_prev_row && r == row_sample_step)) {
-					cur_p0 := gfx.Vec2{dx, dy}
+					cur_p0 := gfx.Vec2{dx, dy_v}
 					if have_prev_row {
 						dy_sum += math.hypot(cur_p0.x - prev_row_p0.x, cur_p0.y - prev_row_p0.y) / f64(row_sample_step)
 						dy_cnt += 1
@@ -581,7 +588,7 @@ build_lattice_row_index :: proc(
 					prev_row_p0 = cur_p0
 					have_prev_row = true
 				}
-				prev_pt = {dx, dy}
+				prev_pt = {dx, dy_v}
 			}
 		} else {
 			for c in 0..<cols {

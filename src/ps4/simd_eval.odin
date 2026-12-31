@@ -999,7 +999,7 @@ eval_batch :: proc(
 	scratch: ^Eval_Scratch = nil,
 	lane_errors: []Eval_Error = nil,
 ) -> Eval_Error {
-	if fn.num_inputs <= 0 || fn.num_outputs <= 0 || len(fn.blocks) == 0 {
+	if fn.num_inputs <= 0 || fn.num_outputs <= 0 || (!fn.feistel.active && len(fn.blocks) == 0) {
 		return .Invalid_Function
 	}
 	if len(inputs) % fn.num_inputs != 0 {
@@ -1028,6 +1028,9 @@ eval_batch :: proc(
 		eval_scratch_destroy(&local_scratch)
 	}
 
+	if fn.feistel.active {
+		return feistel_eval_batch(fn, inputs, outputs, lane_errors)
+	}
 	if fn.jit.active {
 		return jit_eval_batch(fn, inputs, outputs, eff_scratch.jit_regs, lane_errors)
 	}
@@ -1126,7 +1129,7 @@ eval_batch_planar :: proc(
 	scratch: ^Eval_Scratch = nil,
 	lane_errors: []Eval_Error = nil,
 ) -> Eval_Error {
-	if fn.num_inputs <= 0 || fn.num_outputs <= 0 || len(fn.blocks) == 0 {
+	if fn.num_inputs <= 0 || fn.num_outputs <= 0 || (!fn.feistel.active && len(fn.blocks) == 0) {
 		return .Invalid_Function
 	}
 	if len(inputs) != fn.num_inputs || len(outputs) != fn.num_outputs {
@@ -1158,6 +1161,25 @@ eval_batch_planar :: proc(
 		eval_scratch_destroy(&local_scratch)
 	}
 
+	if fn.feistel.active {
+		// Planar wrapper for Feistel fast-path
+		n_s := len(inputs[0])
+		in_buf := make([]f64, n_s * 2, context.temp_allocator)
+		out_buf := make([]f64, n_s * 3, context.temp_allocator)
+		defer delete(in_buf, context.temp_allocator)
+		defer delete(out_buf, context.temp_allocator)
+		for i in 0 ..< n_s {
+			in_buf[i * 2] = inputs[0][i]
+			in_buf[i * 2 + 1] = inputs[1][i]
+		}
+		err_f := feistel_eval_batch(fn, in_buf, out_buf, lane_errors)
+		for i in 0 ..< n_s {
+			outputs[0][i] = out_buf[i * 3 + 0]
+			outputs[1][i] = out_buf[i * 3 + 1]
+			outputs[2][i] = out_buf[i * 3 + 2]
+		}
+		return err_f
+	}
 	if fn.jit.active {
 		return jit_eval_batch_planar(fn, inputs, outputs, eff_scratch.jit_regs, lane_errors)
 	}

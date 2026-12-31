@@ -1,5 +1,6 @@
 package haydee_engine
 
+import "core:io"
 import "core:math"
 import "core:mem"
 import "core:mem/virtual"
@@ -363,6 +364,7 @@ Engine_Context :: struct {
 	owned_iccs:         [dynamic]^gfx.ICC_Profile,
 	owned_funcs:        [dynamic]^Pdf_Function,
 	owned_img_bufs:     [dynamic][]gfx.RGBA_F64,
+	owned_byte_bufs:    [dynamic][]u8,
 
 	allocator:          mem.Allocator,
 }
@@ -479,6 +481,7 @@ engine_context_init :: proc(
 	eng.owned_iccs = make([dynamic]^gfx.ICC_Profile, 0, 16, allocator)
 	eng.owned_funcs = make([dynamic]^Pdf_Function, 0, 32, allocator)
 	eng.owned_img_bufs = make([dynamic][]gfx.RGBA_F64, 0, 32, allocator)
+	eng.owned_byte_bufs = make([dynamic][]u8, 0, 16, allocator)
 
 	init_oc_properties(eng)
 	return .None
@@ -524,6 +527,10 @@ engine_context_destroy :: proc(eng: ^Engine_Context) {
 		delete(buf, alloc)
 	}
 	delete(eng.owned_img_bufs)
+	for buf in eng.owned_byte_bufs {
+		delete(buf, alloc)
+	}
+	delete(eng.owned_byte_bufs)
 
 	for _, idx_map in eng.cat_index_cache {
 		delete(idx_map)
@@ -1749,9 +1756,22 @@ parse_shading_desc :: proc(eng: ^Engine_Context, sh_obj: pdf.Object) -> (^raster
 				desc.decode = dec_arr
 			}
 		}
-		stm_bytes, ok_stm := decode_pdf_stream_via_codec(eng.doc, stm, owner, int(eng.doc.opts.max_stream_unpack), eng.arena_alloc)
-		if ok_stm {
-			desc.stream_data = stm_bytes
+		// Stream-decimate giant Type 5 lattices directly through FlateDecode to avoid
+		// materializing 100+ MB compressed + uncompressed buffers in RSS.
+		if desc.shading_type == .Lattice_Gouraud {
+			if dec_bytes, ok_dec_s := decode_giant_lattice_streaming(eng, stm, owner, desc); ok_dec_s {
+				append(&eng.owned_byte_bufs, dec_bytes)
+				desc.stream_data = dec_bytes
+			}
+		}
+		if len(desc.stream_data) == 0 {
+			// Decode mesh streams on eng.allocator (heap) instead of eng.arena_alloc (virtual.Arena)
+			// so Flate/Predictor buffer growth does not leak 2x-4x high-water marks in the arena!
+			stm_bytes, ok_stm := decode_pdf_stream_via_codec(eng.doc, stm, owner, int(eng.doc.opts.max_stream_unpack), eng.allocator)
+			if ok_stm {
+				append(&eng.owned_byte_bufs, stm_bytes)
+				desc.stream_data = stm_bytes
+			}
 		}
 	}
 
@@ -1763,6 +1783,162 @@ parse_shading_desc :: proc(eng: ^Engine_Context, sh_obj: pdf.Object) -> (^raster
 }
 
 // ---------- ExtGState / SMask / Blend Mode ----------
+
+// decode_giant_lattice_streaming streams a large Type 5 (Lattice Gouraud) shading directly
+// from the PDF file through FlateDecode one row at a time, decimating subpixel grids on the fly
+// so multi-100MB lattices never materialize full compressed + uncompressed buffers in RSS.
+@(private)
+decode_giant_lattice_streaming :: proc(
+	eng: ^Engine_Context,
+	stm: pdf.Stream_Ref,
+	owner: pdf.Obj_Ref,
+	desc: ^raster.Shading_Desc,
+) -> ([]u8, bool) {
+	if eng == nil || eng.doc == nil || eng.doc.security.enabled || desc == nil || desc.shading_type != .Lattice_Gouraud {
+		return nil, false
+	}
+	if desc.vertices_per_row < 512 || stm.data_offset < 0 {
+		return nil, false
+	}
+	length, lerr := pdf.resolve_stream_length(eng.doc, stm, owner)
+	if lerr != .None || length < 4 * 1024 * 1024 || stm.data_offset + length > eng.doc.src.size {
+		return nil, false
+	}
+	n_stream_comps := 1 if (desc.fn != nil || desc.batch_fn != nil || desc.grid_fn != nil) else gfx.color_space_num_components(desc.color_space)
+	if n_stream_comps <= 0 || n_stream_comps > gfx.MAX_COLOR_COMPONENTS {
+		return nil, false
+	}
+	bits_per_vert := u64(desc.bits_per_coord) * 2 + u64(desc.bits_per_comp) * u64(n_stream_comps)
+	if bits_per_vert == 0 || (bits_per_vert % 8) != 0 {
+		return nil, false
+	}
+	bytes_per_vert := int(bits_per_vert / 8)
+	cols := int(desc.vertices_per_row)
+	row_bytes := cols * bytes_per_vert
+	if row_bytes <= 0 || row_bytes > 4 * 1024 * 1024 {
+		return nil, false
+	}
+
+	specs, ok_specs := build_codec_filters_from_dict(eng.doc, stm.dict, context.temp_allocator, false, owner)
+	if !ok_specs {
+		return nil, false
+	}
+	defer {
+		cleanup_codec_filter_specs(specs, context.temp_allocator)
+		delete(specs, context.temp_allocator)
+	}
+	has_flate := false
+	if len(specs) == 1 {
+		if specs[0].kind != .FlateDecode || specs[0].params.flate.predictor.predictor > 1 {
+			return nil, false
+		}
+		has_flate = true
+	} else if len(specs) != 0 {
+		return nil, false
+	}
+
+	// Keep >= 1.5 vertices per pixel along the page's longest side
+	gs_cur := gfx.gstate_current(&eng.gstate_stack)
+	max_px := max(int(math.ceil(max(gs_cur.clip_bbox.x1 - gs_cur.clip_bbox.x0, gs_cur.clip_bbox.y1 - gs_cur.clip_bbox.y0))), 512)
+	stride := clamp(cols / ((max_px * 3) / 2), 1, 4)
+	if stride < 2 {
+		return nil, false
+	}
+
+	out_cols := (cols - 1) / stride + 1
+	need_last_col := ((out_cols - 1) * stride) != (cols - 1)
+	if need_last_col {
+		out_cols += 1
+	}
+
+	sw := Source_Slice_Window_Reader{src = &eng.doc.src, off = stm.data_offset, rem = length}
+	raw_io := source_window_as_io_reader(&sw)
+
+	flate_dec: codec.Flate_Decoder
+	flate_cs: codec.Codec_Stream
+	active_io := raw_io
+	if has_flate {
+		max_unp := int(eng.doc.opts.max_stream_unpack)
+		if codec.flate_init(&flate_dec, raw_io, max_unp, .Zlib, context.allocator) != .None {
+			return nil, false
+		}
+		flate_cs = codec.flate_stream(&flate_dec)
+		active_io = codec.codec_stream_as_io_reader(&flate_cs)
+	}
+	defer if has_flate {
+		codec.codec_stream_destroy(&flate_cs)
+	}
+
+	row_buf := make([]u8, row_bytes, context.allocator)
+	last_row_buf := make([]u8, row_bytes, context.allocator)
+	defer delete(row_buf, context.allocator)
+	defer delete(last_row_buf, context.allocator)
+
+	out_row_bytes := out_cols * bytes_per_vert
+	out_buf := make([dynamic]u8, 0, min(out_row_bytes * out_cols, 32 * 1024 * 1024), eng.allocator)
+
+	emit_decimated_row :: #force_inline proc(dst: ^[dynamic]u8, src_row: []u8, cols, stride, bpv: int, need_last_col: bool) {
+		old_len := len(dst^)
+		out_cols := (cols - 1) / stride + 1 + (1 if need_last_col else 0)
+		resize(dst, old_len + out_cols * bpv)
+		d := dst^[old_len:]
+		di := 0
+		#no_bounds_check for c := 0; c < cols; c += stride {
+			so := c * bpv
+			for b in 0..<bpv {
+				d[di + b] = src_row[so + b]
+			}
+			di += bpv
+		}
+		if need_last_col {
+			so := (cols - 1) * bpv
+			#no_bounds_check for b in 0..<bpv {
+				d[di + b] = src_row[so + b]
+			}
+		}
+	}
+
+	row_idx := 0
+	last_kept_row := -1
+	have_last := false
+	for {
+		got := 0
+		for got < row_bytes {
+			n, rerr := io.read(active_io, row_buf[got:])
+			if n > 0 {
+				got += n
+			}
+			if rerr != nil {
+				break
+			}
+			if n == 0 {
+				break
+			}
+		}
+		if got < row_bytes {
+			break
+		}
+		if (row_idx % stride) == 0 {
+			emit_decimated_row(&out_buf, row_buf, cols, stride, bytes_per_vert, need_last_col)
+			last_kept_row = row_idx
+		} else {
+			copy(last_row_buf, row_buf)
+			have_last = true
+		}
+		row_idx += 1
+	}
+
+	if row_idx < 2 {
+		delete(out_buf)
+		return nil, false
+	}
+	if have_last && last_kept_row != row_idx - 1 {
+		emit_decimated_row(&out_buf, last_row_buf, cols, stride, bytes_per_vert, need_last_col)
+	}
+
+	desc.vertices_per_row = u64(out_cols)
+	return out_buf[:], true
+}
 
 @(private)
 parse_blend_mode_name :: proc(name: string) -> (gfx.Blend_Mode, bool) {
