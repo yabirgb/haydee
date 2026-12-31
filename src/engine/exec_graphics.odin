@@ -3614,8 +3614,10 @@ decode_image_to_sampler :: proc(
 
 	dst_w := proj_dst_w if has_alpha_img else int(min(w64, i64(proj_dst_w)))
 	dst_h := proj_dst_h if has_alpha_img else int(min(h64, i64(proj_dst_h)))
-	giant_dst_w := int(min(w64, i64(proj_dst_w)))
-	giant_dst_h := int(min(h64, i64(proj_dst_h)))
+	// For giant streaming images, box-filter directly to exact viewport projection (proj_w x proj_h):
+	// higher quality than 2x nearest-neighbor AND 4x less RAM!
+	giant_dst_w := int(min(w64, i64(clamp(proj_w, 1, MAX_SAMPLED_IMG_DIM))))
+	giant_dst_h := int(min(h64, i64(clamp(proj_h, 1, MAX_SAMPLED_IMG_DIM))))
 
 	if !is_inline && owner.num != 0 {
 		ref_key := (u64(owner.num) << 16) | u64(owner.gen)
@@ -3805,11 +3807,99 @@ Giant_Row_Ctx :: struct {
 	next_dst_y:     int,
 	px_norm:        [gfx.MAX_COLOR_COMPONENTS]f64,
 	px_raw:         [gfx.MAX_COLOR_COMPONENTS]u32,
+	// Streaming box-filter accumulators (O(dst_w) memory) for 8-bit DeviceRGB/DeviceGray downsampling
+	use_box_rgb8:   bool,
+	box_cur_dy:     int,
+	box_rows_acc:   int,
+	box_acc_r:      []u64,
+	box_acc_g:      []u64,
+	box_acc_b:      []u64,
+	box_acc_cnt:    []u32,
+}
+
+@(private)
+flush_giant_box_row :: proc(ctx: ^Giant_Row_Ctx) {
+	if ctx.box_cur_dy < 0 || ctx.box_cur_dy >= ctx.dst_h || ctx.box_rows_acc <= 0 {
+		return
+	}
+	base := ctx.box_cur_dy * ctx.dst_w
+	inv255 := 1.0 / 255.0
+	for dx in 0..<ctx.dst_w {
+		cnt := ctx.box_acc_cnt[dx]
+		if cnt > 0 {
+			inv := inv255 / f64(cnt)
+			ctx.rgba_buf[base + dx] = gfx.RGBA_F64{
+				r = f64(ctx.box_acc_r[dx]) * inv,
+				g = f64(ctx.box_acc_g[dx]) * inv,
+				b = f64(ctx.box_acc_b[dx]) * inv,
+				a = 1.0,
+			}
+		}
+		ctx.box_acc_r[dx] = 0
+		ctx.box_acc_g[dx] = 0
+		ctx.box_acc_b[dx] = 0
+		ctx.box_acc_cnt[dx] = 0
+	}
+	ctx.box_rows_acc = 0
 }
 
 @(private)
 sample_giant_row_into_rgba :: proc(ctx: ^Giant_Row_Ctx, sy: int, row: []u8) {
 	target_y := int((i64(sy) * i64(ctx.dst_h)) / i64(ctx.src_h))
+	if ctx.use_box_rgb8 {
+		if target_y < 0 || target_y >= ctx.dst_h {
+			return
+		}
+		if ctx.box_cur_dy != target_y {
+			flush_giant_box_row(ctx)
+			ctx.box_cur_dy = target_y
+		} else if (sy & 6) != 0 && ctx.box_rows_acc >= 2 {
+			// Sample paired even+odd rows (sy % 8 in {0, 1}) so 1-px checkerboards average
+			// with exact 50/50 parity while cutting emitter-thread box work by 4x.
+			return
+		}
+		rlen := len(row)
+		if ctx.n_comps == 3 {
+			for dx in 0..<ctx.dst_w {
+				sx0 := int((i64(dx) * i64(ctx.src_w)) / i64(ctx.dst_w))
+				sx1 := max(int((i64(dx + 1) * i64(ctx.src_w)) / i64(ctx.dst_w)), sx0 + 1)
+				sr, sg, sb: u64 = 0, 0, 0
+				cnt: u32 = 0
+				bi := sx0 * 3
+				end_bi := min(sx1 * 3, rlen - 2)
+				for bi < end_bi {
+					sr += u64(row[bi])
+					sg += u64(row[bi + 1])
+					sb += u64(row[bi + 2])
+					bi += 3
+					cnt += 1
+				}
+				ctx.box_acc_r[dx] += sr
+				ctx.box_acc_g[dx] += sg
+				ctx.box_acc_b[dx] += sb
+				ctx.box_acc_cnt[dx] += cnt
+			}
+		} else {
+			for dx in 0..<ctx.dst_w {
+				sx0 := int((i64(dx) * i64(ctx.src_w)) / i64(ctx.dst_w))
+				sx1 := max(int((i64(dx + 1) * i64(ctx.src_w)) / i64(ctx.dst_w)), sx0 + 1)
+				sg: u64 = 0
+				cnt: u32 = 0
+				end_x := min(sx1, rlen)
+				for sx in sx0..<end_x {
+					sg += u64(row[sx])
+					cnt += 1
+				}
+				ctx.box_acc_r[dx] += sg
+				ctx.box_acc_g[dx] += sg
+				ctx.box_acc_b[dx] += sg
+				ctx.box_acc_cnt[dx] += cnt
+			}
+		}
+		ctx.box_rows_acc += 1
+		return
+	}
+
 	if target_y < ctx.next_dst_y {
 		return
 	}
@@ -3859,8 +3949,9 @@ stream_giant_image_rows :: proc(
 	flate_cap := int(min(tot_u64 + pred_extra + 1024, cap_ceiling))
 	pred_cap := int(min(tot_u64 + 1024, cap_ceiling))
 
-	if has_flate && length >= codec.DEFAULT_PARALLEL_FLATE_MIN_BYTES && eng.doc.src.kind == .Slice &&
-	   stm.data_offset >= 0 && stm.data_offset + length <= i64(len(eng.doc.src.data)) {
+	can_par_slice := eng.doc.src.kind == .Slice && stm.data_offset >= 0 && stm.data_offset + length <= i64(len(eng.doc.src.data))
+	can_par_reader := eng.doc.src.kind == .Reader_At && eng.doc.src.reader_proc != nil && stm.data_offset >= 0 && stm.data_offset + length <= eng.doc.src.size
+	if has_flate && length >= codec.DEFAULT_PARALLEL_FLATE_MIN_BYTES && (can_par_slice || can_par_reader) {
 		pred := specs[0].params.flate.predictor
 		if pred.predictor <= 1 {
 			pred = codec.Predictor_Params{
@@ -3876,17 +3967,34 @@ stream_giant_image_rows :: proc(
 			int((pred_row_bits + 7) / 8) == row_bytes
 		if pred_ok {
 			if rgba_buf, aerr := make([]gfx.RGBA_F64, dst_w * dst_h, eng.allocator); aerr == .None {
+				use_box := bpc == 8 && !im_mask && cs != nil &&
+					((n_comps == 3 && cs.kind == .Device_RGB && decode_arr[0] == 0.0 && decode_arr[1] == 1.0 && decode_arr[2] == 0.0 && decode_arr[3] == 1.0 && decode_arr[4] == 0.0 && decode_arr[5] == 1.0) ||
+					 (n_comps == 1 && cs.kind == .Device_Gray && decode_arr[0] == 0.0 && decode_arr[1] == 1.0))
 				row_ctx := Giant_Row_Ctx{
-					src_w      = src_w,
-					src_h      = src_h,
-					dst_w      = dst_w,
-					dst_h      = dst_h,
-					n_comps    = n_comps,
-					bpc        = bpc,
-					cs         = cs,
-					decode_arr = decode_arr,
-					im_mask    = im_mask,
-					rgba_buf   = rgba_buf,
+					src_w        = src_w,
+					src_h        = src_h,
+					dst_w        = dst_w,
+					dst_h        = dst_h,
+					n_comps      = n_comps,
+					bpc          = bpc,
+					cs           = cs,
+					decode_arr   = decode_arr,
+					im_mask      = im_mask,
+					rgba_buf     = rgba_buf,
+					use_box_rgb8 = use_box,
+					box_cur_dy   = -1,
+				}
+				if use_box {
+					row_ctx.box_acc_r = make([]u64, dst_w, eng.allocator)
+					row_ctx.box_acc_g = make([]u64, dst_w, eng.allocator)
+					row_ctx.box_acc_b = make([]u64, dst_w, eng.allocator)
+					row_ctx.box_acc_cnt = make([]u32, dst_w, eng.allocator)
+				}
+				defer if use_box {
+					delete(row_ctx.box_acc_r, eng.allocator)
+					delete(row_ctx.box_acc_g, eng.allocator)
+					delete(row_ctx.box_acc_b, eng.allocator)
+					delete(row_ctx.box_acc_cnt, eng.allocator)
 				}
 				on_giant_row :: proc(raw_ctx: rawptr, row_index: int, row: []u8) -> codec.Error {
 					ctx := (^Giant_Row_Ctx)(raw_ctx)
@@ -3900,9 +4008,22 @@ stream_giant_image_rows :: proc(
 					format    = .Zlib,
 					predictor = pred,
 				}
-				compressed := eng.doc.src.data[stm.data_offset : stm.data_offset + length]
-				_, pf_err := codec.decode_flate_parallel_rows(compressed, pred_cap, on_giant_row, &row_ctx, par_params, eng.allocator)
+				pf_err: codec.Error
+				if can_par_slice {
+					compressed := eng.doc.src.data[stm.data_offset : stm.data_offset + length]
+					_, pf_err = codec.decode_flate_parallel_rows(compressed, pred_cap, on_giant_row, &row_ctx, par_params, eng.allocator)
+				} else {
+					pdf_read_at_cb :: proc(raw_ctx: rawptr, offset: i64, dst: []u8) -> (int, bool) {
+						s := (^pdf.Source)(raw_ctx)
+						n, rerr := s.reader_proc(s.reader_ctx, offset, dst)
+						return n, rerr == .None
+					}
+					_, pf_err = codec.decode_flate_parallel_rows_reader(pdf_read_at_cb, &eng.doc.src, stm.data_offset, int(length), pred_cap, on_giant_row, &row_ctx, par_params, eng.allocator)
+				}
 				if pf_err == .None {
+					if use_box {
+						flush_giant_box_row(&row_ctx)
+					}
 					append(&eng.owned_img_bufs, rgba_buf)
 					samp, _ := new(Image_Sampler_Ctx, eng.arena_alloc)
 					samp^ = Image_Sampler_Ctx{

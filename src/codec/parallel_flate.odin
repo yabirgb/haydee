@@ -12,7 +12,7 @@ import "core:thread"
 
 DEFAULT_PARALLEL_FLATE_MIN_BYTES :: 2 * 1024 * 1024 // Dispatch parallel inflate at >= 2 MiB compressed
 DEFAULT_PARALLEL_TASK_RAW_BYTES  :: 2 * 1024 * 1024 // ~2 MiB compressed per task slice
-MAX_SPECULATIVE_TASK_OUT_BYTES   :: 8 * 1024 * 1024 // Bound speculative per-worker output RAM
+MAX_SPECULATIVE_TASK_OUT_BYTES   :: 2 * 1024 * 1024 // Bound speculative per-worker output RAM (~150 MB RSS on gigapixel)
 _STREAM_SLAB_EMIT_BYTES          :: 1 * 1024 * 1024 // Stream in 1 MiB concrete slabs when emitting/resuming
 _FLATE_WIN_SIZE                  :: 32 * 1024
 _FLATE_SYM_FLAG                  :: u16(0x8000)
@@ -37,6 +37,7 @@ DEFAULT_PARALLEL_FLATE_PARAMS :: Parallel_Flate_Params{
 
 Flate_Chunk_Sink_Proc :: #type proc(ctx: rawptr, chunk: []u8) -> Error
 Flate_Row_Sink_Proc   :: #type proc(ctx: rawptr, row_index: int, row: []u8) -> Error
+Flate_Read_At_Proc    :: #type proc(ctx: rawptr, offset: i64, dst: []u8) -> (n: int, ok: bool)
 
 // ============================================================================
 // RFC 1950 Adler32 + RFC 1951 Bit Reader & Canonical 2-Level Huffman LUT
@@ -762,6 +763,9 @@ _Flate_Task :: struct {
 	con_adler:       u32,
 	has_con_adler:   bool,
 	state:           _Inflate_State,
+	owned_raw:       []u8,
+	owned_raw_alloc: runtime.Allocator,
+	raw_byte_off:    int,
 }
 
 @(private="file")
@@ -770,6 +774,10 @@ _task_destroy :: proc(t: ^_Flate_Task) {
 	t.sym = nil
 	delete(t.con)
 	t.con = nil
+	if len(t.owned_raw) > 0 {
+		delete(t.owned_raw, t.owned_raw_alloc)
+		t.owned_raw = nil
+	}
 	_inflate_state_destroy(&t.state)
 }
 
@@ -1393,21 +1401,45 @@ _emitter_resume_inflate :: proc(
 // ============================================================================
 
 @(private="file")
+_read_at_exact :: proc(read_at: Flate_Read_At_Proc, read_ctx: rawptr, offset: i64, dst: []u8) -> (n: int, ok: bool) {
+	total := 0
+	for total < len(dst) {
+		got, rok := read_at(read_ctx, offset + i64(total), dst[total:])
+		if !rok || got <= 0 {
+			return total, total > 0
+		}
+		total += got
+	}
+	return total, true
+}
+
+@(private="file")
 _Sync_Shared :: struct {
-	raw:        []u8,
-	task_bytes: int,
-	num_tasks:  int,
-	sync_bits:  []int,
-	sync_ok:    []bool,
-	mutex:      sync.Mutex,
-	next_k:     int,
-	alloc:      runtime.Allocator,
+	raw:          []u8,
+	read_at:      Flate_Read_At_Proc,
+	read_ctx:     rawptr,
+	raw_base_off: i64,
+	raw_len:      int,
+	task_bytes:   int,
+	num_tasks:    int,
+	sync_bits:    []int,
+	sync_ok:      []bool,
+	mutex:        sync.Mutex,
+	next_k:       int,
+	alloc:        runtime.Allocator,
 }
 
 @(private="file")
 _sync_worker_proc :: proc(raw_arg: rawptr) {
 	sh := (^_Sync_Shared)(raw_arg)
-	max_total_bit := len(sh.raw) * 8
+	max_total_bit := sh.raw_len * 8
+	win_buf: []u8
+	if sh.read_at != nil {
+		win_buf = make([]u8, sh.task_bytes + 64 * 1024, sh.alloc)
+	}
+	defer if len(win_buf) > 0 {
+		delete(win_buf, sh.alloc)
+	}
 	for {
 		sync.mutex_lock(&sh.mutex)
 		k := sh.next_k
@@ -1416,11 +1448,28 @@ _sync_worker_proc :: proc(raw_arg: rawptr) {
 		if k >= sh.num_tasks {
 			return
 		}
-		s_bit := k * sh.task_bytes * 8
+		s_byte := k * sh.task_bytes
+		s_bit := s_byte * 8
 		e_bit := min((k + 1) * sh.task_bytes * 8, max_total_bit)
-		if bit, ok := _find_deflate_sync_bit(sh.raw, s_bit, e_bit, sh.alloc); ok {
-			sh.sync_bits[k] = bit
-			sh.sync_ok[k] = true
+		if sh.read_at != nil {
+			want := min(len(win_buf), sh.raw_len - s_byte)
+			if want < 6 {
+				continue
+			}
+			got, ok_r := _read_at_exact(sh.read_at, sh.read_ctx, sh.raw_base_off + i64(s_byte), win_buf[:want])
+			if !ok_r || got < 6 {
+				continue
+			}
+			local_end_bit := min(e_bit - s_bit, got * 8)
+			if bit, ok := _find_deflate_sync_bit(win_buf[:got], 0, local_end_bit, sh.alloc); ok {
+				sh.sync_bits[k] = s_bit + bit
+				sh.sync_ok[k] = true
+			}
+		} else {
+			if bit, ok := _find_deflate_sync_bit(sh.raw, s_bit, e_bit, sh.alloc); ok {
+				sh.sync_bits[k] = bit
+				sh.sync_ok[k] = true
+			}
 		}
 	}
 }
@@ -1428,6 +1477,10 @@ _sync_worker_proc :: proc(raw_arg: rawptr) {
 @(private="file")
 _Decode_Coord :: struct {
 	raw:           []u8,
+	read_at:       Flate_Read_At_Proc,
+	read_ctx:      rawptr,
+	raw_base_off:  i64,
+	raw_len:       int,
 	tasks:         []_Flate_Task,
 	max_task_out:  int,
 	compute_adler: bool,
@@ -1457,14 +1510,51 @@ _decode_worker_proc :: proc(raw_arg: rawptr) {
 		c.next_dispatch += 1
 		sync.mutex_unlock(&c.mutex)
 
-		_decode_task_speculative(&c.tasks[tidx], c.raw, c.max_task_out, c.alloc, &c.abort)
-		if c.compute_adler && c.tasks[tidx].err == .None && len(c.tasks[tidx].con) > 0 {
-			c.tasks[tidx].con_adler = _adler32_update(1, c.tasks[tidx].con[:])
-			c.tasks[tidx].has_con_adler = true
+		tk := &c.tasks[tidx]
+		if c.read_at != nil {
+			s_byte := tk.start_bit >> 3
+			e_byte := min(((tk.target_bit + 7) >> 3) + 64 * 1024, c.raw_len)
+			want := max(e_byte - s_byte, 0)
+			if want <= 0 {
+				tk.err = .Truncated_Input
+			} else {
+				buf, berr := make([]u8, want, c.alloc)
+				if berr != nil {
+					tk.err = .Allocation_Failed
+				} else {
+					got, ok_r := _read_at_exact(c.read_at, c.read_ctx, c.raw_base_off + i64(s_byte), buf)
+					if !ok_r || got <= 0 {
+						delete(buf, c.alloc)
+						tk.err = .Truncated_Input
+					} else {
+						tk.owned_raw = buf
+						tk.owned_raw_alloc = c.alloc
+						tk.raw_byte_off = s_byte
+						orig_start := tk.start_bit
+						orig_target := tk.target_bit
+						tk.start_bit = orig_start - s_byte * 8
+						tk.target_bit = min(orig_target - s_byte * 8, got * 8)
+						_decode_task_speculative(tk, buf[:got], c.max_task_out, c.alloc, &c.abort)
+						tk.start_bit = orig_start
+						tk.target_bit = orig_target
+						tk.end_bit += s_byte * 8
+						if !tk.paused {
+							delete(tk.owned_raw, tk.owned_raw_alloc)
+							tk.owned_raw = nil
+						}
+					}
+				}
+			}
+		} else {
+			_decode_task_speculative(tk, c.raw, c.max_task_out, c.alloc, &c.abort)
+		}
+		if c.compute_adler && tk.err == .None && len(tk.con) > 0 {
+			tk.con_adler = _adler32_update(1, tk.con[:])
+			tk.has_con_adler = true
 		}
 
 		sync.mutex_lock(&c.mutex)
-		c.tasks[tidx].done = true
+		tk.done = true
 		sync.cond_signal(&c.cond_emitter)
 		sync.mutex_unlock(&c.mutex)
 	}
@@ -1567,6 +1657,7 @@ decode_flate_parallel_stream :: proc(
 		if num_tasks > 1 {
 			sh := _Sync_Shared{
 				raw        = raw[:raw_stream_len],
+				raw_len    = raw_stream_len,
 				task_bytes = eff_task,
 				num_tasks  = num_tasks,
 				sync_bits  = sync_bits,
@@ -1623,11 +1714,12 @@ decode_flate_parallel_stream :: proc(
 		} else {
 			coord := _Decode_Coord{
 				raw           = raw,
+				raw_len       = len(raw),
 				tasks         = tasks[:],
 				max_task_out  = min(eff_out_cap, max_output_bytes),
 				compute_adler = is_zlib,
 				alloc         = allocator,
-				max_inflight  = min(len(tasks), eff_threads * 2),
+				max_inflight  = min(len(tasks), eff_threads),
 			}
 			nw := min(eff_threads, len(tasks))
 			workers := make([]^thread.Thread, nw, allocator)
@@ -2053,6 +2145,383 @@ decode_flate_parallel_rows :: proc(
 	defer _row_sink_destroy(&rs)
 
 	_, err = decode_flate_parallel_stream(src, raw_limit, _row_chunk_callback, &rs, params, allocator)
+	if err != .None {
+		return 0, err
+	}
+	if rs.in_fill != 0 {
+		return 0, .Truncated_Input
+	}
+	return rs.budget.written, .None
+}
+
+// Streams decompressed DEFLATE/Zlib bytes from a random-access reader (e.g. pread / os.read_at)
+// in parallel chunks without mmap'ing multi-GB files into process RSS.
+decode_flate_parallel_stream_reader :: proc(
+	read_at: Flate_Read_At_Proc,
+	read_ctx: rawptr,
+	base_off: i64,
+	src_len: int,
+	max_output_bytes: int,
+	sink: Flate_Chunk_Sink_Proc,
+	sink_ctx: rawptr,
+	params := DEFAULT_PARALLEL_FLATE_PARAMS,
+	allocator := context.allocator,
+) -> (total_written: int, err: Error) {
+	if read_at == nil || src_len <= 0 || max_output_bytes < 0 {
+		return 0, .Invalid_Options
+	}
+	hdr_buf: [6]u8
+	hdr_n := min(src_len, 6)
+	got_h, ok_h := _read_at_exact(read_at, read_ctx, base_off, hdr_buf[:hdr_n])
+	if !ok_h || got_h < min(src_len, 2) {
+		return 0, .Truncated_Input
+	}
+	is_zlib := false
+	raw_base := base_off
+	raw_len := src_len
+	if params.format != .Raw {
+		if src_len < 6 {
+			return 0, .Truncated_Input
+		}
+		cmf := hdr_buf[0]
+		flg := hdr_buf[1]
+		if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 {
+			return 0, .Corrupt_Deflate_Stream
+		}
+		if ((u16(cmf) << 8) | u16(flg)) % 31 != 0 {
+			return 0, .Corrupt_Deflate_Stream
+		}
+		if (flg & 0x20) != 0 {
+			return 0, .Corrupt_Deflate_Stream
+		}
+		is_zlib = true
+		raw_base = base_off + 2
+		raw_len = src_len - 2
+	}
+
+	em: _Concrete_Emitter
+	_emitter_init(&em, max_output_bytes, is_zlib, sink, sink_ctx, allocator) or_return
+	defer _emitter_destroy(&em)
+
+	eff_task := params.task_raw_bytes if params.task_raw_bytes > 0 else DEFAULT_PARALLEL_TASK_RAW_BYTES
+	eff_out_cap := params.max_inflight_out if params.max_inflight_out > 0 else MAX_SPECULATIVE_TASK_OUT_BYTES
+	eff_threads := params.num_threads if params.num_threads > 0 else os.get_processor_core_count()
+	if eff_threads < 1 {
+		eff_threads = 1
+	}
+
+	raw_stream_len := raw_len - 4 if is_zlib else raw_len
+	if raw_stream_len <= 0 {
+		return 0, .Truncated_Input
+	}
+	if raw_stream_len / eff_task > 8192 {
+		eff_task = max(eff_task, (raw_stream_len + 8191) / 8192)
+	}
+	num_tasks := max(1, (raw_stream_len + eff_task - 1) / eff_task)
+
+	sync_bits := make([]int, num_tasks, allocator)
+	sync_ok := make([]bool, num_tasks, allocator)
+	defer {
+		delete(sync_bits, allocator)
+		delete(sync_ok, allocator)
+	}
+	sync_bits[0] = 0
+	sync_ok[0] = true
+
+	if num_tasks > 1 {
+		sh := _Sync_Shared{
+			read_at      = read_at,
+			read_ctx     = read_ctx,
+			raw_base_off = raw_base,
+			raw_len      = raw_stream_len,
+			task_bytes   = eff_task,
+			num_tasks    = num_tasks,
+			sync_bits    = sync_bits,
+			sync_ok      = sync_ok,
+			next_k       = 1,
+			alloc        = allocator,
+		}
+		nw := min(eff_threads, num_tasks - 1)
+		sync_threads := make([]^thread.Thread, nw, allocator)
+		defer delete(sync_threads, allocator)
+		for wi in 0 ..< nw {
+			sync_threads[wi] = thread.create_and_start_with_data(&sh, _sync_worker_proc)
+		}
+		for t in sync_threads {
+			if t != nil {
+				thread.join(t)
+				thread.destroy(t)
+			}
+		}
+	}
+
+	tasks := make([dynamic]_Flate_Task, 0, num_tasks, allocator)
+	defer {
+		for &tk in tasks {
+			_task_destroy(&tk)
+		}
+		delete(tasks)
+	}
+	last_bit := -1
+	for i in 0 ..< num_tasks {
+		if sync_ok[i] && sync_bits[i] > last_bit {
+			append(&tasks, _Flate_Task{idx = len(tasks), start_bit = sync_bits[i]})
+			last_bit = sync_bits[i]
+		}
+	}
+	for i in 0 ..< len(tasks) {
+		tasks[i].target_bit = tasks[i + 1].start_bit if (i + 1 < len(tasks)) else raw_len * 8
+	}
+
+	if len(tasks) <= 1 {
+		// Fall back to small-file slice if only 1 task
+		if src_len > 64 * 1024 * 1024 {
+			return 0, .Corrupt_Deflate_Stream
+		}
+		full, ferr := make([]u8, src_len, allocator)
+		if ferr != nil {
+			return 0, .Allocation_Failed
+		}
+		defer delete(full, allocator)
+		got_f, ok_f := _read_at_exact(read_at, read_ctx, base_off, full)
+		if !ok_f || got_f < src_len {
+			return 0, .Truncated_Input
+		}
+		return decode_flate_parallel_stream(full, max_output_bytes, sink, sink_ctx, params, allocator)
+	}
+
+	coord := _Decode_Coord{
+		read_at       = read_at,
+		read_ctx      = read_ctx,
+		raw_base_off  = raw_base,
+		raw_len       = raw_len,
+		tasks         = tasks[:],
+		max_task_out  = min(eff_out_cap, max_output_bytes),
+		compute_adler = is_zlib,
+		alloc         = allocator,
+		max_inflight  = min(len(tasks), eff_threads),
+	}
+	nw := min(eff_threads, len(tasks))
+	workers := make([]^thread.Thread, nw, allocator)
+	defer {
+		sync.mutex_lock(&coord.mutex)
+		sync.atomic_store_explicit(&coord.abort, true, .Release)
+		sync.cond_broadcast(&coord.cond_worker)
+		sync.mutex_unlock(&coord.mutex)
+		for w in workers {
+			if w != nil {
+				thread.join(w)
+				thread.destroy(w)
+			}
+		}
+		delete(workers, allocator)
+	}
+	for wi in 0 ..< nw {
+		workers[wi] = thread.create_and_start_with_data(&coord, _decode_worker_proc)
+	}
+
+	resume_from_reader :: proc(
+		em: ^_Concrete_Emitter,
+		st: ^_Inflate_State,
+		read_at: Flate_Read_At_Proc,
+		read_ctx: rawptr,
+		raw_base: i64,
+		raw_len: int,
+		start_bit, target_bit: int,
+		has_existing_state: bool,
+		owned_raw: []u8,
+		owned_off: int,
+		alloc: runtime.Allocator,
+	) -> (end_bit: int, hit_fin: bool, err: Error) {
+		if has_existing_state && len(owned_raw) > 0 {
+			local_target := min(target_bit - owned_off * 8, len(owned_raw) * 8)
+			eb, hf, rerr := _emitter_resume_inflate(em, st, owned_raw, local_target, alloc)
+			return eb + owned_off * 8, hf, rerr
+		}
+		s_byte := start_bit >> 3
+		e_byte := min(((target_bit + 7) >> 3) + 64 * 1024, raw_len)
+		want := max(e_byte - s_byte, 0)
+		if want <= 0 {
+			return start_bit, false, .Truncated_Input
+		}
+		buf, berr := make([]u8, want, alloc)
+		if berr != nil {
+			return start_bit, false, .Allocation_Failed
+		}
+		defer delete(buf, alloc)
+		got, ok_r := _read_at_exact(read_at, read_ctx, raw_base + i64(s_byte), buf)
+		if !ok_r || got <= 0 {
+			return start_bit, false, .Truncated_Input
+		}
+		st.br = _br_init_at_bit(buf[:got], start_bit - s_byte * 8)
+		local_target := min(target_bit - s_byte * 8, got * 8)
+		eb, hf, rerr := _emitter_resume_inflate(em, st, buf[:got], local_target, alloc)
+		return eb + s_byte * 8, hf, rerr
+	}
+
+	stitch_bit := 0
+	stream_done := false
+	end_byte_pos := 0
+	for tidx := 0; tidx < len(tasks) && !stream_done; tidx += 1 {
+		sync.mutex_lock(&coord.mutex)
+		for !tasks[tidx].done {
+			sync.cond_wait(&coord.cond_emitter, &coord.mutex)
+		}
+		sync.mutex_unlock(&coord.mutex)
+
+		tk := &tasks[tidx]
+		if tk.start_bit < stitch_bit {
+			_task_destroy(tk)
+			sync.mutex_lock(&coord.mutex)
+			coord.emit_idx = tidx + 1
+			sync.cond_broadcast(&coord.cond_worker)
+			sync.mutex_unlock(&coord.mutex)
+			continue
+		}
+		if tk.start_bit > stitch_bit {
+			gap_st: _Inflate_State
+			defer _inflate_state_destroy(&gap_st)
+			eb, hf, gerr := resume_from_reader(&em, &gap_st, read_at, read_ctx, raw_base, raw_len, stitch_bit, tk.start_bit, false, nil, 0, allocator)
+			if gerr != .None {
+				return 0, gerr
+			}
+			stitch_bit = eb
+			if hf {
+				stream_done = true
+				end_byte_pos = (stitch_bit + 7) >> 3
+				break
+			}
+			if stitch_bit > tk.start_bit {
+				_task_destroy(tk)
+				sync.mutex_lock(&coord.mutex)
+				coord.emit_idx = tidx + 1
+				sync.cond_broadcast(&coord.cond_worker)
+				sync.mutex_unlock(&coord.mutex)
+				continue
+			}
+		}
+
+		if tk.err != .None {
+			return 0, tk.err
+		}
+
+		if len(tk.sym) > 0 {
+			_emitter_push_resolved_sym(&em, tk.sym[:]) or_return
+		}
+		if len(tk.con) > 0 {
+			_emitter_push_concrete_with_adler(&em, tk.con[:], tk.con_adler, tk.has_con_adler) or_return
+		}
+		delete(tk.sym)
+		tk.sym = nil
+		delete(tk.con)
+		tk.con = nil
+
+		paused := tk.paused
+		hit_bf := tk.hit_bfinal
+		end_b := tk.end_bit
+		target_b := tk.target_bit
+
+		if paused {
+			eb, hf, rerr := resume_from_reader(&em, &tk.state, read_at, read_ctx, raw_base, raw_len, end_b, target_b, true, tk.owned_raw, tk.raw_byte_off, allocator)
+			_task_destroy(tk)
+			sync.mutex_lock(&coord.mutex)
+			coord.emit_idx = tidx + 1
+			sync.cond_broadcast(&coord.cond_worker)
+			sync.mutex_unlock(&coord.mutex)
+			if rerr != .None {
+				return 0, rerr
+			}
+			stitch_bit = eb
+			if hf {
+				stream_done = true
+				end_byte_pos = (stitch_bit + 7) >> 3
+			}
+		} else {
+			_task_destroy(tk)
+			sync.mutex_lock(&coord.mutex)
+			coord.emit_idx = tidx + 1
+			sync.cond_broadcast(&coord.cond_worker)
+			sync.mutex_unlock(&coord.mutex)
+			stitch_bit = end_b
+			if hit_bf {
+				stream_done = true
+				end_byte_pos = (stitch_bit + 7) >> 3
+			}
+		}
+	}
+	if !stream_done && stitch_bit < raw_len * 8 {
+		tail_st: _Inflate_State
+		defer _inflate_state_destroy(&tail_st)
+		eb, hf, terr := resume_from_reader(&em, &tail_st, read_at, read_ctx, raw_base, raw_len, stitch_bit, raw_len * 8, false, nil, 0, allocator)
+		if terr != .None {
+			return 0, terr
+		}
+		if hf {
+			stream_done = true
+			end_byte_pos = (eb + 7) >> 3
+		}
+	}
+	_emitter_flush(&em) or_return
+	if !stream_done {
+		return 0, .Truncated_Input
+	}
+
+	if is_zlib {
+		if end_byte_pos + 4 > raw_len {
+			return 0, .Truncated_Input
+		}
+		trl: [4]u8
+		got_t, ok_t := _read_at_exact(read_at, read_ctx, raw_base + i64(end_byte_pos), trl[:])
+		if !ok_t || got_t < 4 {
+			return 0, .Truncated_Input
+		}
+		want_adler := (u32(trl[0]) << 24) | (u32(trl[1]) << 16) | (u32(trl[2]) << 8) | u32(trl[3])
+		if em.adler != want_adler {
+			return 0, .Checksum_Failed
+		}
+	}
+	return em.total_out, .None
+}
+
+decode_flate_parallel_rows_reader :: proc(
+	read_at: Flate_Read_At_Proc,
+	read_ctx: rawptr,
+	base_off: i64,
+	src_len: int,
+	max_output_bytes: int,
+	row_sink: Flate_Row_Sink_Proc,
+	sink_ctx: rawptr,
+	params := DEFAULT_PARALLEL_FLATE_PARAMS,
+	allocator := context.allocator,
+) -> (total_written: int, err: Error) {
+	if max_output_bytes < 0 {
+		return 0, .Invalid_Options
+	}
+	pred_p := _normalized_predictor(params.predictor)
+	_validate_predictor_params(pred_p) or_return
+	row_bytes, bpp_bytes, ok := _predictor_row_bytes(pred_p)
+	if !ok {
+		return 0, .Invalid_Predictor
+	}
+	is_png := pred_p.predictor >= 10
+	in_stride := row_bytes + 1 if is_png else row_bytes
+	raw_limit := _predictor_raw_budget(max_output_bytes, pred_p) or_return
+	b := budget_init(max_output_bytes) or_return
+
+	rs := _Row_Sink_State{
+		pred      = pred_p,
+		is_png    = is_png,
+		row_bytes = row_bytes,
+		bpp_bytes = bpp_bytes,
+		in_stride = in_stride,
+		budget    = b,
+		row_sink  = row_sink,
+		sink_ctx  = sink_ctx,
+		alloc     = allocator,
+	}
+	defer _row_sink_destroy(&rs)
+
+	_, err = decode_flate_parallel_stream_reader(read_at, read_ctx, base_off, src_len, raw_limit, _row_chunk_callback, &rs, params, allocator)
 	if err != .None {
 		return 0, err
 	}

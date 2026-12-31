@@ -42,20 +42,9 @@ os_file_reader_at_proc :: proc(ctx: rawptr, offset: i64, dst: []u8) -> (n: int, 
 	return read_n, .None
 }
 
-source_from_file :: proc(path: string, use_mmap := true, allocator := context.allocator) -> (Source, Error) {
-	if use_mmap {
-		data, map_err := virtual.map_file(path, {.Read})
-		if map_err == nil {
-			return Source{
-				kind      = .Slice,
-				data      = data,
-				size      = i64(len(data)),
-				owns_mmap = true,
-			}, .None
-		}
-		// Fallback to windowed os.read_at if mmap fails (e.g., empty or special file)
-	}
+MAX_MMAP_FILE_BYTES :: 64 * 1024 * 1024 // Avoid faulting >64 MiB files into process RSS via mmap
 
+source_from_file :: proc(path: string, use_mmap := true, allocator := context.allocator) -> (Source, Error) {
 	f, open_err := os.open(path, {.Read})
 	if open_err != nil {
 		return {}, .IO_Error
@@ -65,6 +54,25 @@ source_from_file :: proc(path: string, use_mmap := true, allocator := context.al
 		os.close(f)
 		return {}, .IO_Error
 	}
+
+	if use_mmap && fsize > 0 && fsize <= MAX_MMAP_FILE_BYTES {
+		os.close(f)
+		data, map_err := virtual.map_file(path, {.Read})
+		if map_err == nil {
+			return Source{
+				kind      = .Slice,
+				data      = data,
+				size      = i64(len(data)),
+				owns_mmap = true,
+			}, .None
+		}
+		// Fallback to windowed os.read_at if mmap fails (e.g., special file)
+		f, open_err = os.open(path, {.Read})
+		if open_err != nil {
+			return {}, .IO_Error
+		}
+	}
+
 	src, err := source_from_reader_at(fsize, os_file_reader_at_proc, f, allocator)
 	if err != nil {
 		os.close(f)
