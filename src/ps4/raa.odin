@@ -2273,6 +2273,11 @@ raa_eval_block :: proc(
 				      math.abs(a.e2) * (f64(RAA_LEAF_TILE - 1) / max(f64(st.tile_h - 1), 1.0))
 				if s4 >= 120.0 {
 					st.has_4x4_sat_trig = true
+					if st.maybe_cnt >= 3 {
+						st.bailouts += 1
+						st.last_bail_idx = cur_idx
+						return false
+					}
 				}
 			}
 			v, ok := raa_sin_cos_f64(a, false)
@@ -2286,6 +2291,11 @@ raa_eval_block :: proc(
 				      math.abs(a.e2) * (f64(RAA_LEAF_TILE - 1) / max(f64(st.tile_h - 1), 1.0))
 				if s4 >= 120.0 {
 					st.has_4x4_sat_trig = true
+					if st.maybe_cnt >= 3 {
+						st.bailouts += 1
+						st.last_bail_idx = cur_idx
+						return false
+					}
 				}
 			}
 			v, ok := raa_sin_cos_f64(a, true)
@@ -2671,11 +2681,17 @@ raa_is_prunable :: proc(fn: ^Compiled_Function) -> bool {
 	if fn == nil || fn.num_inputs != 2 || fn.num_outputs <= 0 || len(fn.blocks) == 0 {
 		return false
 	}
+	// When the ARM64 JIT has rolled a huge unrolled function (>= 10k SSA ops) into a compact
+	// L1-hot loop (<= 8 KiB) with early-exit/cycle detection, direct JIT execution is 10x+ faster than RAA.
+	if fn.jit.active && fn.jit.code_len > 0 && fn.jit.code_len <= 8192 && fn.opt_instr_count >= 10_000 {
+		return false
+	}
 	has_branch := len(fn.blocks) > 1
 	has_select := false
 	has_quantize := false
 	has_int_mix := false
 	int_mix_count := 0
+	trig_count := 0
 
 	for &ins in fn.instrs {
 		if (ins.flags & SSA_FLAG_DEAD) != 0 || ins.op == .Nop {
@@ -2686,6 +2702,13 @@ raa_is_prunable :: proc(fn: ^Compiled_Function) -> bool {
 			has_branch = true
 		case .Select:
 			has_select = true
+		case .Sin_F64, .Cos_F64:
+			trig_count += 1
+			// Iterated high-frequency trig traps (e.g. firmamento with 19k sin ops) saturate
+			// interval arithmetic on every sub-tile; bypass RAA directly to native JIT.
+			if trig_count >= 128 {
+				return false
+			}
 		case .Cvi_Real, .Trunc_Real, .Floor_Real, .Ceil_Real, .Round_Real:
 			has_quantize = true
 		case .Idiv_I32, .Mod_I32, .And_I32, .Or_I32, .Xor_I32, .Bitshift_I32,
@@ -3016,7 +3039,8 @@ raa_process_tile :: proc(
 				next_streak = no_prune_streak + 1
 			}
 
-			early_bail := st.bail_cannot_reach_thresh && st.has_4x4_sat_trig && st.bailouts > 0 && next_streak >= 1 && tw <= 16 && th <= 16
+			early_bail := (st.has_4x4_sat_trig && st.bailouts > 0) ||
+			              (st.bail_cannot_reach_thresh && st.has_4x4_sat_trig && st.bailouts > 0 && next_streak >= 1 && tw <= 16 && th <= 16)
 			if early_bail {
 				if stats != nil {
 					stats.leaf_tiles += 1

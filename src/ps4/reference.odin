@@ -1,5 +1,6 @@
 package haydee_ps4
 
+import "base:intrinsics"
 import "core:math"
 
 @(private)
@@ -71,9 +72,54 @@ ps_round_f64 :: #force_inline proc "contextless" (x: f64) -> f64 {
 	return f
 }
 
+@(rodata)
+PS_FAST_SIN_CONSTS := [17]f64{
+	1.0 / 180.0,               // [0]
+	0.5,                       // [1]
+	180.0,                     // [2]
+	math.PI / 180.0,           // [3]
+	-90.0,                     // [4]
+	1.0,                       // [5]
+	1e13,                      // [6]
+	-8.22063524662432950e-18,  // [7] c19
+	 2.81145725434552060e-15,  // [8] c17
+	-7.64716373181981641e-13,  // [9] c15
+	 1.60590438368216133e-10,  // [10] c13
+	-2.50521083854417202e-08,  // [11] c11
+	 2.75573192239858925e-06,  // [12] c9
+	-1.98412698412698413e-04,  // [13] c7
+	 8.33333333333333322e-03,  // [14] c5
+	-1.66666666666666657e-01,  // [15] c3
+	90.0,                      // [16]
+}
+
 ps_sin_f64 :: proc "contextless" (deg: f64) -> (f64, Eval_Error) {
 	if !ps_is_finite(deg) {
 		return 0, .Domain_Math_Error
+	}
+	if math.abs(deg) < 1e13 {
+		q := math.floor(intrinsics.fused_mul_add(deg, PS_FAST_SIN_CONSTS[0], PS_FAST_SIN_CONSTS[1]))
+		r_deg := deg - q * PS_FAST_SIN_CONSTS[2]
+		q_odd := (u64(i64(q)) & 1) << 63
+		if r_deg == 90.0 {
+			return transmute(f64)(transmute(u64)f64(1.0) ~ q_odd), .None
+		}
+		if r_deg == -90.0 {
+			return transmute(f64)(transmute(u64)f64(-1.0) ~ q_odd), .None
+		}
+		r := transmute(f64)(transmute(u64)(r_deg * PS_FAST_SIN_CONSTS[3]) ~ q_odd)
+		r2 := r * r
+		p := PS_FAST_SIN_CONSTS[7]
+		p = intrinsics.fused_mul_add(p, r2, PS_FAST_SIN_CONSTS[8])
+		p = intrinsics.fused_mul_add(p, r2, PS_FAST_SIN_CONSTS[9])
+		p = intrinsics.fused_mul_add(p, r2, PS_FAST_SIN_CONSTS[10])
+		p = intrinsics.fused_mul_add(p, r2, PS_FAST_SIN_CONSTS[11])
+		p = intrinsics.fused_mul_add(p, r2, PS_FAST_SIN_CONSTS[12])
+		p = intrinsics.fused_mul_add(p, r2, PS_FAST_SIN_CONSTS[13])
+		p = intrinsics.fused_mul_add(p, r2, PS_FAST_SIN_CONSTS[14])
+		p = intrinsics.fused_mul_add(p, r2, PS_FAST_SIN_CONSTS[15])
+		r3 := r * r2
+		return intrinsics.fused_mul_add(p, r3, r), .None
 	}
 	rem := math.mod(deg, 360.0)
 	if rem == 0.0 {
@@ -88,6 +134,9 @@ ps_sin_f64 :: proc "contextless" (deg: f64) -> (f64, Eval_Error) {
 ps_cos_f64 :: proc "contextless" (deg: f64) -> (f64, Eval_Error) {
 	if !ps_is_finite(deg) {
 		return 0, .Domain_Math_Error
+	}
+	if math.abs(deg) < 1e13 {
+		return ps_sin_f64(deg + 90.0)
 	}
 	rem := math.mod(deg, 360.0)
 	if rem == 0.0                    { return  1.0, .None }

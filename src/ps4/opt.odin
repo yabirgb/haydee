@@ -840,9 +840,19 @@ simplify_block :: proc(
 			if ins.a == ins.b && a_info.has_range {
 				ins^ = make_const_instr(ins.dst, val_bool(true)); set_vreg_const(&vregs[ins.dst], val_bool(true)); changed^ = true; continue
 			}
+			if a_info.has_const && !b_info.has_const {
+				ins.a, ins.b = ins.b, ins.a
+				if ins.op == .Le_F64 { ins.op = .Ge_F64 } else if ins.op == .Ge_F64 { ins.op = .Le_F64 }
+				changed^ = true
+			}
 		case .Ne_F64, .Lt_F64, .Gt_F64:
 			if ins.a == ins.b && a_info.has_range {
 				ins^ = make_const_instr(ins.dst, val_bool(false)); set_vreg_const(&vregs[ins.dst], val_bool(false)); changed^ = true; continue
+			}
+			if a_info.has_const && !b_info.has_const {
+				ins.a, ins.b = ins.b, ins.a
+				if ins.op == .Lt_F64 { ins.op = .Gt_F64 } else if ins.op == .Gt_F64 { ins.op = .Lt_F64 }
+				changed^ = true
 			}
 		case .Exp_F64:
 			if b_info.has_const && b_info.const_val.r == 0.0 && a_info.has_range {
@@ -1012,9 +1022,10 @@ update_instr_range :: proc(ins: ^SSA_Instr, vregs: []VReg_Info) {
 			di.has_range = true; di.min_val = math.log10(a.min_val); di.max_val = math.log10(a.max_val)
 		}
 	case .Sin_F64, .Cos_F64:
+		// Sin_F64/Cos_F64 trap on non-finite input, so any returned value is strictly in [-1, 1].
+		di.has_range = true; di.min_val = -1.0; di.max_val = 1.0
 		if a != nil && a.has_range {
 			ins.flags &~= SSA_FLAG_CAN_TRAP
-			di.has_range = true; di.min_val = -1.0; di.max_val = 1.0
 		}
 	case .Atan_F64:
 		if a != nil && b != nil && a.has_range && b.has_range {

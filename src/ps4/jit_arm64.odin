@@ -80,12 +80,13 @@ jit_tramp_exp :: proc "c" (base, exponent: f64, out_err: ^u32) -> f64 {
 @(private)
 jit_trampolines :: #force_inline proc "contextless" () -> Jit_Trampolines {
 	return Jit_Trampolines{
-		sin_fn  = jit_tramp_sin,
-		cos_fn  = jit_tramp_cos,
-		ln_fn   = jit_tramp_ln,
-		log_fn  = jit_tramp_log,
-		atan_fn = jit_tramp_atan,
-		exp_fn  = jit_tramp_exp,
+		sin_fn     = jit_tramp_sin,
+		cos_fn     = jit_tramp_cos,
+		ln_fn      = jit_tramp_ln,
+		log_fn     = jit_tramp_log,
+		atan_fn    = jit_tramp_atan,
+		exp_fn     = jit_tramp_exp,
+		sin_consts = raw_data(PS_FAST_SIN_CONSTS[:]),
 	}
 }
 
@@ -209,6 +210,34 @@ patch_b_imm26 :: proc(a: ^Jit_Asm, branch_idx, target_idx: u32) {
 		return
 	}
 	a.buf[branch_idx] = 0x1400_0000 | (u32(delta) & 0x03FF_FFFF)
+}
+
+@(private)
+patch_bl_imm26 :: proc(a: ^Jit_Asm, call_idx, target_idx: u32) {
+	if a.failed || call_idx >= a.len_words || target_idx > a.len_words {
+		a.failed = true
+		return
+	}
+	delta := i64(target_idx) - i64(call_idx)
+	if delta < -(1 << 25) || delta >= (1 << 25) {
+		a.failed = true
+		return
+	}
+	a.buf[call_idx] = 0x9400_0000 | (u32(delta) & 0x03FF_FFFF)
+}
+
+@(private)
+patch_bcond_imm19 :: proc(a: ^Jit_Asm, branch_idx, target_idx, cond: u32) {
+	if a.failed || branch_idx >= a.len_words || target_idx > a.len_words {
+		a.failed = true
+		return
+	}
+	delta := i64(target_idx) - i64(branch_idx)
+	if delta < -(1 << 18) || delta >= (1 << 18) {
+		a.failed = true
+		return
+	}
+	a.buf[branch_idx] = 0x5400_0000 | ((u32(delta) & 0x7_FFFF) << 5) | cond
 }
 
 @(private)
@@ -525,7 +554,11 @@ analyze_jit_slots :: proc(fn: ^Compiled_Function, allocator := context.allocator
 		case .Trunc_Real, .Floor_Real, .Ceil_Real, .Round_Real, .Neg_F64, .Abs_F64, .Sqrt_F64:
 			mark_slot_bank(banks, ins.phys_dst, .Float)
 			mark_slot_bank(banks, ins.phys_a, .Float)
-		case .Sin_F64, .Cos_F64, .Ln_F64, .Log_F64:
+		case .Sin_F64, .Cos_F64:
+			// Evaluated via zero-spill internal leaf stubs (fast_sin_stub / fast_cos_stub)
+			mark_slot_bank(banks, ins.phys_dst, .Float)
+			mark_slot_bank(banks, ins.phys_a, .Float)
+		case .Ln_F64, .Log_F64:
 			has_calls = true
 			mark_slot_bank(banks, ins.phys_dst, .Float)
 			mark_slot_bank(banks, ins.phys_a, .Float)
@@ -572,7 +605,7 @@ analyze_jit_slots :: proc(fn: ^Compiled_Function, allocator := context.allocator
 			ins := &fn.instrs[idx]
 			if (ins.flags & SSA_FLAG_DEAD) != 0 || ins.op == .Nop { continue }
 			#partial switch ins.op {
-			case .Sin_F64, .Cos_F64, .Ln_F64, .Log_F64, .Atan_F64, .Exp_F64:
+			case .Ln_F64, .Log_F64, .Atan_F64, .Exp_F64:
 				return true
 			case .If_Block:
 				if block_contains_call(fn, ins.imm0) || block_contains_call(fn, ins.imm1) {
@@ -622,7 +655,7 @@ analyze_jit_slots :: proc(fn: ^Compiled_Function, allocator := context.allocator
 			if (ins.flags & SSA_FLAG_DEAD) != 0 || ins.op == .Nop { continue }
 			is_call_op := false
 			#partial switch ins.op {
-			case .Sin_F64, .Cos_F64, .Ln_F64, .Log_F64, .Atan_F64, .Exp_F64:
+			case .Ln_F64, .Log_F64, .Atan_F64, .Exp_F64:
 				is_call_op = true
 			case .If_Block:
 				is_call_op = block_contains_call(fn, ins.imm0) || block_contains_call(fn, ins.imm1)
@@ -875,24 +908,933 @@ check_neon_eligibility :: proc(fn: ^Compiled_Function, lay: ^Jit_Slot_Layout, al
 // ---------- Scalar ARM64 JIT (FP-pinned D8..D31, Int-pinned X23..X28/X9..X15, lazy constants, magic Mod/Idiv) ----------
 
 @(private)
+Loop_Exit_Mode :: enum u8 {
+	None = 0,
+	Single_Guard,       // Single trailing If_Block(cond, then, none): else jumps to loop_exit
+	Guard_And_Trap,     // Two If_Blocks (if1: escape guard, if2: monotonic trap): if1 else & if2 then jump to loop_exit
+}
+
+@(private)
 Jit_Emit_Frame :: struct {
-	ip:          u32,
-	end_ip:      u32,
-	phase:       u8,
-	if_instr:    u32,
-	else_patch:  u32,
-	after_patch: u32,
-	skip_else:   bool,
+	ip:                u32,
+	end_ip:            u32,
+	phase:             u8,
+	if_instr:          u32,
+	else_patch:        u32,
+	after_patch:       u32,
+	skip_else:         bool,
+	is_loop:           bool,
+	loop_head:         u32,
+	exit_mode:         Loop_Exit_Mode,
+	loop_if1:          u32,
+	loop_if2:          u32,
+	loop_exit_patch1:  u32,
+	loop_exit_patch2:  u32,
+	loop_exit_patch3:  u32,
+	has_cycle_exit:    bool,
+	cycle_brent:       bool, // true when x/y are dead after loop (all periods P>=1); false when x/y live (P==1 only)
+	cycle_x_slot:      u32,
+	cycle_y_slot:      u32,
+	cycle_iter_slot:   u32,
+}
+
+@(private)
+jit_is_comm_op :: #force_inline proc "contextless" (op: SSA_Op) -> bool {
+	#partial switch op {
+	case .Add_F64, .Mul_F64, .Add_I32, .Mul_I32,
+	     .Eq_F64, .Ne_F64, .Eq_I32, .Ne_I32,
+	     .And_I32, .Or_I32, .Xor_I32, .And_Bool, .Or_Bool, .Xor_Bool:
+		return true
+	}
+	return false
+}
+
+@(private)
+jit_ssa_slice_equal :: proc(fn: ^Compiled_Function, a_start, b_start, n: u32, depth := 0) -> bool {
+	if depth > 4 { return false }
+	if a_start == b_start { return true }
+	if int(a_start + n) > len(fn.instrs) || int(b_start + n) > len(fn.instrs) { return false }
+
+	// Track local integer constants in small physical slots so Add_I32(x, +k) matches Sub_I32(x, -k).
+	const_a: [64]i32 = ---
+	has_ca:  [64]bool
+	const_b: [64]i32 = ---
+	has_cb:  [64]bool
+
+	for k in u32(0) ..< n {
+		ia := &fn.instrs[a_start + k]
+		ib := &fn.instrs[b_start + k]
+
+		if ia.op == .Const_Int && ib.op == .Const_Int && ia.phys_dst == ib.phys_dst {
+			va := ia.imm_i32
+			vb := ib.imm_i32
+			if ia.phys_dst < 64 {
+				const_a[ia.phys_dst] = va; has_ca[ia.phys_dst] = true
+				const_b[ib.phys_dst] = vb; has_cb[ib.phys_dst] = true
+			}
+			// Allow +k vs -k if immediately consumed by Add_I32 vs Sub_I32 next
+			if va != vb {
+				if !(va != min(i32) && vb == -va && k + 1 < n) {
+					return false
+				}
+				na := &fn.instrs[a_start + k + 1]
+				nb := &fn.instrs[b_start + k + 1]
+				if !((na.op == .Add_I32 && nb.op == .Sub_I32) || (na.op == .Sub_I32 && nb.op == .Add_I32)) {
+					return false
+				}
+			}
+			continue
+		}
+
+		// Handle Add_I32(x, +k) vs Sub_I32(x, -k)
+		if ((ia.op == .Add_I32 && ib.op == .Sub_I32) || (ia.op == .Sub_I32 && ib.op == .Add_I32)) &&
+		   ia.phys_dst == ib.phys_dst && ia.flags == ib.flags && ia.res_type == ib.res_type {
+			ok_add_sub := false
+			if ia.phys_a == ib.phys_a && ia.phys_b < 64 && ib.phys_b < 64 && has_ca[ia.phys_b] && has_cb[ib.phys_b] &&
+			   const_a[ia.phys_b] != min(i32) && const_a[ia.phys_b] == -const_b[ib.phys_b] {
+				ok_add_sub = true
+			} else if ia.op == .Add_I32 && ia.phys_b == ib.phys_a && ia.phys_a < 64 && ib.phys_b < 64 &&
+			          has_ca[ia.phys_a] && has_cb[ib.phys_b] && const_a[ia.phys_a] != min(i32) && const_a[ia.phys_a] == -const_b[ib.phys_b] {
+				ok_add_sub = true
+			} else if ib.op == .Add_I32 && ib.phys_b == ia.phys_a && ib.phys_a < 64 && ia.phys_b < 64 &&
+			          has_cb[ib.phys_a] && has_ca[ia.phys_b] && const_b[ib.phys_a] != min(i32) && const_b[ib.phys_a] == -const_a[ia.phys_b] {
+				ok_add_sub = true
+			}
+			if !ok_add_sub { return false }
+			if ia.phys_dst < 64 { has_ca[ia.phys_dst] = false; has_cb[ia.phys_dst] = false }
+			continue
+		}
+
+		if ia.op != ib.op || ia.flags != ib.flags || ia.res_type != ib.res_type || ia.phys_dst != ib.phys_dst {
+			return false
+		}
+		if ia.phys_dst < 64 { has_ca[ia.phys_dst] = false; has_cb[ia.phys_dst] = false }
+
+		if ia.op == .Const_Real {
+			if transmute(u64)ia.imm_f64 != transmute(u64)ib.imm_f64 { return false }
+			continue
+		}
+		if ia.op == .Const_Bool {
+			if ia.imm_bool != ib.imm_bool { return false }
+			continue
+		}
+		if ia.op == .Load_Input || ia.op == .Output_Store || ia.op == .Trap {
+			if ia.imm0 != ib.imm0 || ia.phys_a != ib.phys_a { return false }
+			continue
+		}
+		if ia.op == .If_Block {
+			if ia.phys_a != ib.phys_a || ia.extra_len != ib.extra_len { return false }
+			for m_i in 0 ..< int(ia.extra_len) {
+				if fn.phys_merge_dst[int(ia.extra_start) + m_i] != fn.phys_merge_dst[int(ib.extra_start) + m_i] ||
+				   fn.phys_merge_then[int(ia.extra_start) + m_i] != fn.phys_merge_then[int(ib.extra_start) + m_i] ||
+				   fn.phys_merge_else[int(ia.extra_start) + m_i] != fn.phys_merge_else[int(ib.extra_start) + m_i] {
+					return false
+				}
+			}
+			if (ia.imm0 == INVALID_REG) != (ib.imm0 == INVALID_REG) { return false }
+			if ia.imm0 != INVALID_REG {
+				ba := fn.blocks[ia.imm0]
+				bb := fn.blocks[ib.imm0]
+				if ba.instr_len != bb.instr_len || !jit_ssa_slice_equal(fn, ba.instr_start, bb.instr_start, ba.instr_len, depth + 1) {
+					return false
+				}
+			}
+			if (ia.imm1 == INVALID_REG) != (ib.imm1 == INVALID_REG) { return false }
+			if ia.imm1 != INVALID_REG {
+				ba := fn.blocks[ia.imm1]
+				bb := fn.blocks[ib.imm1]
+				if ba.instr_len != bb.instr_len || !jit_ssa_slice_equal(fn, ba.instr_start, bb.instr_start, ba.instr_len, depth + 1) {
+					return false
+				}
+			}
+			continue
+		}
+
+		// Regular op: compare operands (allowing commutative swap, or Sub_F64 swap right before Abs_F64)
+		if ia.phys_c != ib.phys_c { return false }
+		if ia.phys_a == ib.phys_a && ia.phys_b == ib.phys_b {
+			continue
+		}
+		if ia.phys_a == ib.phys_b && ia.phys_b == ib.phys_a {
+			if jit_is_comm_op(ia.op) {
+				continue
+			}
+			if ia.op == .Sub_F64 && k + 1 < n {
+				na := &fn.instrs[a_start + k + 1]
+				nb := &fn.instrs[b_start + k + 1]
+				if na.op == .Abs_F64 && nb.op == .Abs_F64 && na.phys_a == ia.phys_dst && nb.phys_a == ib.phys_dst {
+					continue
+				}
+			}
+		}
+		return false
+	}
+	return true
+}
+
+@(private)
+jit_block_writes_slot :: proc(fn: ^Compiled_Function, start_ip, end_ip, slot: u32) -> bool {
+	for ip in start_ip ..< end_ip {
+		ins := &fn.instrs[ip]
+		if (ins.flags & SSA_FLAG_DEAD) != 0 || ins.op == .Nop { continue }
+		if ins.op == .If_Block {
+			for m_i in 0 ..< int(ins.extra_len) {
+				if fn.phys_merge_dst[int(ins.extra_start) + m_i] == slot { return true }
+			}
+		} else if ins.phys_dst == slot {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+jit_block_reads_slot :: proc(fn: ^Compiled_Function, start_ip, end_ip, slot: u32) -> bool {
+	// Returns true iff `slot` may be read before being overwritten (live-in) in [start_ip ..< end_ip).
+	for ip in start_ip ..< end_ip {
+		ins := &fn.instrs[ip]
+		if (ins.flags & SSA_FLAG_DEAD) != 0 || ins.op == .Nop { continue }
+		if ins.phys_a == slot || ins.phys_b == slot || ins.phys_c == slot { return true }
+		if ins.op == .If_Block {
+			then_writes := false
+			else_writes := false
+			if ins.imm0 != INVALID_REG {
+				b := fn.blocks[ins.imm0]
+				if jit_block_reads_slot(fn, b.instr_start, b.instr_start + b.instr_len, slot) { return true }
+				then_writes = jit_block_writes_slot(fn, b.instr_start, b.instr_start + b.instr_len, slot)
+			}
+			if ins.imm1 != INVALID_REG {
+				b := fn.blocks[ins.imm1]
+				if jit_block_reads_slot(fn, b.instr_start, b.instr_start + b.instr_len, slot) { return true }
+				else_writes = jit_block_writes_slot(fn, b.instr_start, b.instr_start + b.instr_len, slot)
+			}
+			killed := false
+			for m_i in 0 ..< int(ins.extra_len) {
+				pt := fn.phys_merge_then[int(ins.extra_start) + m_i]
+				pe := fn.phys_merge_else[int(ins.extra_start) + m_i]
+				if pt == slot && !then_writes { return true }
+				if pe == slot && !else_writes { return true }
+				if fn.phys_merge_dst[int(ins.extra_start) + m_i] == slot {
+					killed = true
+				}
+			}
+			if killed { return false }
+		} else if ins.phys_dst == slot {
+			return false
+		}
+	}
+	return false
+}
+
+@(private)
+jit_if_is_skip_else :: proc(fn: ^Compiled_Function, if_ins: ^SSA_Instr) -> bool {
+	if if_ins.imm1 != INVALID_REG { return false }
+	ms := int(if_ins.extra_start)
+	ml := int(if_ins.extra_len)
+	for m_i in 0 ..< ml {
+		if fn.phys_merge_dst[ms + m_i] != fn.phys_merge_else[ms + m_i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+jit_detect_loop_exit :: proc(
+	fn: ^Compiled_Function,
+	ip, step_len, tail_start, root_end: u32,
+) -> (mode: Loop_Exit_Mode, if1_ip, if2_ip: u32) {
+	// Count top-level If_Blocks in [ip ..< ip + step_len]
+	if_count := 0
+	for k in u32(0) ..< step_len {
+		ins := &fn.instrs[ip + k]
+		if ins.op == .Output_Store || ins.op == .Trap { return .None, 0, 0 }
+		if ins.op == .If_Block {
+			if !jit_if_is_skip_else(fn, ins) { return .None, 0, 0 }
+			if if_count == 0 { if1_ip = ip + k }
+			else if if_count == 1 { if2_ip = ip + k }
+			else { return .None, 0, 0 }
+			if_count += 1
+		}
+	}
+
+	if if_count == 1 && if1_ip == ip + step_len - 1 {
+		// Verify all pre-if ops only write scratch slots not read before write in the step.
+		written: [64]bool
+		for k in u32(0) ..< (if1_ip - ip) {
+			ins := &fn.instrs[ip + k]
+			if ins.phys_dst >= 64 { return .None, 0, 0 }
+			written[ins.phys_dst] = true
+		}
+		// Check if any pre-if written slot is read BEFORE being written in [ip ..< if1_ip]
+		seen_w: [64]bool
+		for k in u32(0) ..< (if1_ip - ip) {
+			ins := &fn.instrs[ip + k]
+			if ins.phys_a != INVALID_REG && ins.phys_a < 64 && written[ins.phys_a] && !seen_w[ins.phys_a] { return .None, 0, 0 }
+			if ins.phys_b != INVALID_REG && ins.phys_b < 64 && written[ins.phys_b] && !seen_w[ins.phys_b] { return .None, 0, 0 }
+			if ins.phys_c != INVALID_REG && ins.phys_c < 64 && written[ins.phys_c] && !seen_w[ins.phys_c] { return .None, 0, 0 }
+			seen_w[ins.phys_dst] = true
+		}
+		// Note: when we exit on if1 FALSE, the pre-if ops HAVE ALREADY EXECUTED for the exiting
+		// iteration, so all pre-if written slots hold their exact normal values at loop_exit!
+		return .Single_Guard, if1_ip, 0
+	}
+
+	if if_count == 1 && if1_ip < ip + step_len - 1 {
+		// Guard + if-converted monotonic Select trap (e.g. firmamento):
+		//   [ip ..< if1_ip]: x*x + y*y < limit
+		//   [if1_ip]:        If_Block(cond1, then, none)
+		//   [if1_ip+1 ..< ip+step_len-1]: pure trap condition computation (e.g. sin*sin > u)
+		//   [ip+step_len-1]: Select dst=x_slot, a=cond2, b=const_C (C*C > limit), c=x_slot
+		sel_ip := ip + step_len - 1
+		sel := &fn.instrs[sel_ip]
+		if sel.op == .Select && sel.phys_dst == sel.phys_c {
+			if1 := &fn.instrs[if1_ip]
+			cond_def := INVALID_REG
+			for k in ip ..< if1_ip {
+				if fn.instrs[k].phys_dst == if1.phys_a { cond_def = k }
+			}
+			if cond_def != INVALID_REG {
+				cins := &fn.instrs[cond_def]
+				if cins.op == .Lt_F64 || cins.op == .Le_F64 {
+					limit_val := -1.0
+					has_limit := false
+					sum_def := INVALID_REG
+					for k in ip ..< cond_def {
+						ik := &fn.instrs[k]
+						if ik.phys_dst == cins.phys_b && ik.op == .Const_Real {
+							limit_val = ik.imm_f64; has_limit = true
+						}
+						if ik.phys_dst == cins.phys_a && ik.op == .Add_F64 {
+							sum_def = k
+						}
+					}
+					if has_limit && limit_val > 0.0 && sum_def != INVALID_REG {
+						sins := &fn.instrs[sum_def]
+						x_slot := INVALID_REG
+						y_slot := INVALID_REG
+						for k in ip ..< sum_def {
+							ik := &fn.instrs[k]
+							if ik.phys_dst == sins.phys_a && ik.op == .Mul_F64 && ik.phys_a == ik.phys_b {
+								x_slot = ik.phys_a
+							}
+							if ik.phys_dst == sins.phys_b && ik.op == .Mul_F64 && ik.phys_a == ik.phys_b {
+								y_slot = ik.phys_a
+							}
+						}
+						if x_slot != INVALID_REG && y_slot != INVALID_REG && x_slot != y_slot &&
+						   (sel.phys_dst == x_slot || sel.phys_dst == y_slot) {
+							// Check that sel.phys_b is a Const_Real C with C*C > limit_val defined in (if1_ip ..< sel_ip)
+							c_val := 0.0
+							has_c := false
+							for k in (if1_ip + 1) ..< sel_ip {
+								ik := &fn.instrs[k]
+								if ik.phys_dst == sel.phys_b {
+									if ik.op == .Const_Real {
+										c_val = ik.imm_f64; has_c = true
+									} else {
+										has_c = false
+									}
+								}
+							}
+							if has_c && c_val * c_val > limit_val {
+								// Allow a single trailing DCE'd final-iteration guard (e.g. iter 9999 where the
+								// trap's Select was DCE'd because x_slot/y_slot are dropped, leaving only the
+								// guard If_Block and dead trap-only Sin/Cos/Mul/Const ops writing unused slots).
+								dead_check_start := tail_start
+								for tk in tail_start ..< min(tail_start + 12, root_end) {
+									if fn.instrs[tk].op == .If_Block && jit_if_is_skip_else(fn, &fn.instrs[tk]) {
+										dead_check_start = tk + 1
+										break
+									}
+								}
+								// Skip trailing dead Sin/Cos trap checks whose results are never read after.
+								for dead_check_start < root_end {
+									di := &fn.instrs[dead_check_start]
+									if di.op == .Const_Real || di.op == .Mul_F64 || di.op == .Sin_F64 || di.op == .Cos_F64 {
+										// Only skip if this instruction writes a slot that is not x_slot/y_slot
+										// and is not live at the end of the dead-trap run.
+										if di.phys_dst != x_slot && di.phys_dst != y_slot && di.phys_dst < 32 {
+											// Peek to end of contiguous Const_Real/Mul_F64/Sin_F64/Cos_F64 run
+											run_end := dead_check_start + 1
+											for run_end < root_end {
+												ro := fn.instrs[run_end].op
+												if ro == .Const_Real || ro == .Mul_F64 || ro == .Sin_F64 || ro == .Cos_F64 {
+													run_end += 1
+												} else {
+													break
+												}
+											}
+											all_dead := true
+											for rk in dead_check_start ..< run_end {
+												rd := fn.instrs[rk].phys_dst
+												if rd == x_slot || rd == y_slot || jit_block_reads_slot(fn, run_end, root_end, rd) {
+													all_dead = false
+													break
+												}
+											}
+											if all_dead {
+												dead_check_start = run_end
+												break
+											}
+										}
+									}
+									break
+								}
+								if !jit_block_reads_slot(fn, dead_check_start, root_end, x_slot) &&
+								   !jit_block_reads_slot(fn, dead_check_start, root_end, y_slot) {
+									return .Guard_And_Trap, if1_ip, sel_ip
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if if_count == 2 && if2_ip == ip + step_len - 1 {
+		// Verify if1 condition is `x*x + y*y < limit` (or `<= limit`) with limit > 0,
+		// if2's then-block ONLY writes a constant C with C*C >= limit into x (or y),
+		// and neither x nor y (nor scratch slots) is read after the loop.
+		if1 := &fn.instrs[if1_ip]
+		if2 := &fn.instrs[if2_ip]
+		// Parse pre-if1 condition: find the Lt_F64/Le_F64 defining if1.phys_a
+		cond_def := INVALID_REG
+		for k in ip ..< if1_ip {
+			if fn.instrs[k].phys_dst == if1.phys_a { cond_def = k }
+		}
+		if cond_def == INVALID_REG { return .None, 0, 0 }
+		cins := &fn.instrs[cond_def]
+		if cins.op != .Lt_F64 && cins.op != .Le_F64 { return .None, 0, 0 }
+		// Find limit constant (cins.phys_b) and sum (cins.phys_a)
+		limit_val := -1.0
+		has_limit := false
+		sum_def := INVALID_REG
+		for k in ip ..< cond_def {
+			ik := &fn.instrs[k]
+			if ik.phys_dst == cins.phys_b && ik.op == .Const_Real {
+				limit_val = ik.imm_f64; has_limit = true
+			}
+			if ik.phys_dst == cins.phys_a && ik.op == .Add_F64 {
+				sum_def = k
+			}
+		}
+		if !has_limit || limit_val <= 0.0 || sum_def == INVALID_REG { return .None, 0, 0 }
+		sins := &fn.instrs[sum_def]
+		// Find x*x and y*y defining sins.phys_a and sins.phys_b
+		x_slot := INVALID_REG
+		y_slot := INVALID_REG
+		for k in ip ..< sum_def {
+			ik := &fn.instrs[k]
+			if ik.phys_dst == sins.phys_a && ik.op == .Mul_F64 && ik.phys_a == ik.phys_b {
+				x_slot = ik.phys_a
+			}
+			if ik.phys_dst == sins.phys_b && ik.op == .Mul_F64 && ik.phys_a == ik.phys_b {
+				y_slot = ik.phys_a
+			}
+		}
+		if x_slot == INVALID_REG || y_slot == INVALID_REG || x_slot == y_slot { return .None, 0, 0 }
+
+		// Verify if2 has a single merge target writing into x_slot or y_slot,
+		// and its then-block ONLY sets that target to a constant C with C*C >= limit_val!
+		if if2.extra_len != 1 || if2.imm0 == INVALID_REG { return .None, 0, 0 }
+		t_dst := fn.phys_merge_dst[if2.extra_start]
+		t_then := fn.phys_merge_then[if2.extra_start]
+		if t_dst != x_slot && t_dst != y_slot { return .None, 0, 0 }
+		b2 := fn.blocks[if2.imm0]
+		if b2.instr_len != 1 { return .None, 0, 0 }
+		b2_ins := &fn.instrs[b2.instr_start]
+		if b2_ins.op != .Const_Real || b2_ins.phys_dst != t_then { return .None, 0, 0 }
+		c_val := b2_ins.imm_f64
+		if !(c_val * c_val > limit_val) { return .None, 0, 0 }
+
+		// Verify x_slot and y_slot are dead after the loop (not read in [tail_start ..< root_end])
+		if jit_block_reads_slot(fn, tail_start, root_end, x_slot) ||
+		   jit_block_reads_slot(fn, tail_start, root_end, y_slot) {
+			return .None, 0, 0
+		}
+		return .Guard_And_Trap, if1_ip, if2_ip
+	}
+
+	return .None, 0, 0
+}
+
+@(private)
+Sym_Op :: enum u8 {
+	Var = 0,
+	Const_I32,
+	Const_F64,
+	Const_Bool,
+	Add_I32,
+	Sub_I32,
+	Mul_I32,
+	Add_F64,
+	Sub_F64,
+	Mul_F64,
+	Div_F64,
+	Neg_F64,
+	Abs_F64,
+	Abs_Diff_F64,
+	Sin_F64,
+	Cos_F64,
+	Lt_F64,
+	Le_F64,
+	Gt_F64,
+	Ge_F64,
+	Eq_F64,
+	Ne_F64,
+	Not_Bool,
+	Select,
+	If_Merge,
+}
+
+@(private)
+Sym_Node :: struct {
+	op:  Sym_Op,
+	a:   u16,
+	b:   u16,
+	c:   u16,
+	iv:  i32,
+	fb:  u64,
+}
+
+@(private)
+Sym_Arena :: struct {
+	nodes: [256]Sym_Node,
+	count: u16,
+}
+
+@(private)
+sym_intern :: proc "contextless" (sa: ^Sym_Arena, n: Sym_Node) -> (u16, bool) {
+	for i in u16(0) ..< sa.count {
+		if sa.nodes[i] == n {
+			return i, true
+		}
+	}
+	if int(sa.count) >= len(sa.nodes) {
+		return 0, false
+	}
+	id := sa.count
+	sa.nodes[id] = n
+	sa.count += 1
+	return id, true
+}
+
+@(private)
+sym_eval_slice :: proc(
+	fn: ^Compiled_Function,
+	start_ip, end_ip: u32,
+	sa: ^Sym_Arena,
+	env: ^[32]u16,
+	written: ^[32]bool,
+	depth := 0,
+) -> bool {
+	if depth > 2 { return false }
+	for ip in start_ip ..< end_ip {
+		ins := &fn.instrs[ip]
+		if (ins.flags & SSA_FLAG_DEAD) != 0 || ins.op == .Nop { continue }
+		if ins.op == .Output_Store || ins.op == .Trap || ins.op == .Load_Input { return false }
+
+		if ins.op == .If_Block {
+			if ins.phys_a >= 32 || ins.imm1 != INVALID_REG { return false }
+			cond_id := env[ins.phys_a]
+			then_env := env^
+			then_written: [32]bool
+			if ins.imm0 != INVALID_REG {
+				tb := fn.blocks[ins.imm0]
+				if !sym_eval_slice(fn, tb.instr_start, tb.instr_start + tb.instr_len, sa, &then_env, &then_written, depth + 1) {
+					return false
+				}
+			}
+			ms := int(ins.extra_start)
+			ml := int(ins.extra_len)
+			new_vals: [16]u16 = ---
+			if ml > len(new_vals) { return false }
+			for m_i in 0 ..< ml {
+				pd := fn.phys_merge_dst[ms + m_i]
+				pt := fn.phys_merge_then[ms + m_i]
+				pe := fn.phys_merge_else[ms + m_i]
+				if pd >= 32 || pt >= 32 || pe >= 32 { return false }
+				tv := then_env[pt]
+				ev := env[pe]
+				if tv == ev {
+					new_vals[m_i] = ev
+				} else {
+					nid, ok := sym_intern(sa, Sym_Node{op = .If_Merge, a = cond_id, b = tv, c = ev})
+					if !ok { return false }
+					new_vals[m_i] = nid
+				}
+			}
+			for m_i in 0 ..< ml {
+				pd := fn.phys_merge_dst[ms + m_i]
+				env[pd] = new_vals[m_i]
+				written[pd] = true
+			}
+			continue
+		}
+
+		if ins.phys_dst >= 32 { return false }
+		nid: u16
+		ok: bool
+		#partial switch ins.op {
+		case .Const_Int:
+			nid, ok = sym_intern(sa, Sym_Node{op = .Const_I32, iv = ins.imm_i32})
+		case .Const_Real:
+			nid, ok = sym_intern(sa, Sym_Node{op = .Const_F64, fb = transmute(u64)ins.imm_f64})
+		case .Const_Bool:
+			nid, ok = sym_intern(sa, Sym_Node{op = .Const_Bool, iv = 1 if ins.imm_bool else 0})
+		case .Add_I32:
+			if ins.phys_a >= 32 || ins.phys_b >= 32 { return false }
+			ea, eb := env[ins.phys_a], env[ins.phys_b]
+			if ea > eb { ea, eb = eb, ea }
+			nid, ok = sym_intern(sa, Sym_Node{op = .Add_I32, a = ea, b = eb})
+		case .Sub_I32:
+			if ins.phys_a >= 32 || ins.phys_b >= 32 { return false }
+			ea, eb := env[ins.phys_a], env[ins.phys_b]
+			// Canonicalize x - (-k) -> x + k
+			nb := sa.nodes[eb]
+			if nb.op == .Const_I32 && nb.iv < 0 && nb.iv > min(i32) {
+				pos_c, ok_c := sym_intern(sa, Sym_Node{op = .Const_I32, iv = -nb.iv})
+				if !ok_c { return false }
+				x0, x1 := ea, pos_c
+				if x0 > x1 { x0, x1 = x1, x0 }
+				nid, ok = sym_intern(sa, Sym_Node{op = .Add_I32, a = x0, b = x1})
+			} else {
+				nid, ok = sym_intern(sa, Sym_Node{op = .Sub_I32, a = ea, b = eb})
+			}
+		case .Mul_I32:
+			if ins.phys_a >= 32 || ins.phys_b >= 32 { return false }
+			ea, eb := env[ins.phys_a], env[ins.phys_b]
+			if ea > eb { ea, eb = eb, ea }
+			nid, ok = sym_intern(sa, Sym_Node{op = .Mul_I32, a = ea, b = eb})
+		case .Add_F64:
+			if ins.phys_a >= 32 || ins.phys_b >= 32 { return false }
+			ea, eb := env[ins.phys_a], env[ins.phys_b]
+			if ea > eb { ea, eb = eb, ea }
+			nid, ok = sym_intern(sa, Sym_Node{op = .Add_F64, a = ea, b = eb})
+		case .Sub_F64:
+			if ins.phys_a >= 32 || ins.phys_b >= 32 { return false }
+			nid, ok = sym_intern(sa, Sym_Node{op = .Sub_F64, a = env[ins.phys_a], b = env[ins.phys_b]})
+		case .Mul_F64:
+			if ins.phys_a >= 32 || ins.phys_b >= 32 { return false }
+			ea, eb := env[ins.phys_a], env[ins.phys_b]
+			if ea > eb { ea, eb = eb, ea }
+			nid, ok = sym_intern(sa, Sym_Node{op = .Mul_F64, a = ea, b = eb})
+		case .Div_F64:
+			if ins.phys_a >= 32 || ins.phys_b >= 32 { return false }
+			nid, ok = sym_intern(sa, Sym_Node{op = .Div_F64, a = env[ins.phys_a], b = env[ins.phys_b]})
+		case .Neg_F64:
+			if ins.phys_a >= 32 { return false }
+			nid, ok = sym_intern(sa, Sym_Node{op = .Neg_F64, a = env[ins.phys_a]})
+		case .Abs_F64:
+			if ins.phys_a >= 32 { return false }
+			ea := env[ins.phys_a]
+			na := sa.nodes[ea]
+			if na.op == .Neg_F64 {
+				ea = na.a
+				na = sa.nodes[ea]
+			}
+			if na.op == .Sub_F64 {
+				x0, x1 := na.a, na.b
+				if x0 > x1 { x0, x1 = x1, x0 }
+				nid, ok = sym_intern(sa, Sym_Node{op = .Abs_Diff_F64, a = x0, b = x1})
+			} else {
+				nid, ok = sym_intern(sa, Sym_Node{op = .Abs_F64, a = ea})
+			}
+		case .Sin_F64:
+			if ins.phys_a >= 32 { return false }
+			nid, ok = sym_intern(sa, Sym_Node{op = .Sin_F64, a = env[ins.phys_a]})
+		case .Cos_F64:
+			if ins.phys_a >= 32 { return false }
+			nid, ok = sym_intern(sa, Sym_Node{op = .Cos_F64, a = env[ins.phys_a]})
+		case .Lt_F64, .Le_F64, .Gt_F64, .Ge_F64, .Eq_F64, .Ne_F64:
+			if ins.phys_a >= 32 || ins.phys_b >= 32 { return false }
+			ea, eb := env[ins.phys_a], env[ins.phys_b]
+			sop: Sym_Op
+			#partial switch ins.op {
+			case .Lt_F64: sop = .Lt_F64
+			case .Le_F64: sop = .Le_F64
+			case .Gt_F64: sop = .Gt_F64
+			case .Ge_F64: sop = .Ge_F64
+			case .Eq_F64: sop = .Eq_F64; if ea > eb { ea, eb = eb, ea }
+			case .Ne_F64: sop = .Ne_F64; if ea > eb { ea, eb = eb, ea }
+			}
+			nid, ok = sym_intern(sa, Sym_Node{op = sop, a = ea, b = eb})
+		case .Not_Bool:
+			if ins.phys_a >= 32 { return false }
+			ea := env[ins.phys_a]
+			na := sa.nodes[ea]
+			flipped := false
+			#partial switch na.op {
+			case .Ge_F64: nid, ok = sym_intern(sa, Sym_Node{op = .Lt_F64, a = na.a, b = na.b}); flipped = true
+			case .Gt_F64: nid, ok = sym_intern(sa, Sym_Node{op = .Le_F64, a = na.a, b = na.b}); flipped = true
+			case .Le_F64: nid, ok = sym_intern(sa, Sym_Node{op = .Gt_F64, a = na.a, b = na.b}); flipped = true
+			case .Lt_F64: nid, ok = sym_intern(sa, Sym_Node{op = .Ge_F64, a = na.a, b = na.b}); flipped = true
+			}
+			if !flipped {
+				nid, ok = sym_intern(sa, Sym_Node{op = .Not_Bool, a = ea})
+			}
+		case .Select:
+			if ins.phys_a >= 32 || ins.phys_b >= 32 || ins.phys_c >= 32 { return false }
+			nid, ok = sym_intern(sa, Sym_Node{op = .Select, a = env[ins.phys_a], b = env[ins.phys_b], c = env[ins.phys_c]})
+		case:
+			return false
+		}
+		if !ok { return false }
+		env[ins.phys_dst] = nid
+		written[ins.phys_dst] = true
+	}
+	return true
+}
+
+@(private)
+jit_steps_sym_equal :: proc(
+	fn: ^Compiled_Function,
+	a_start, a_end, b_start, b_end: u32,
+	state_mask: u32,
+) -> bool {
+	sa: Sym_Arena
+	env_a: [32]u16 = ---
+	env_b: [32]u16 = ---
+	for s in u32(0) ..< 32 {
+		id, _ := sym_intern(&sa, Sym_Node{op = .Var, iv = i32(s)})
+		env_a[s] = id
+		env_b[s] = id
+	}
+	wa: [32]bool
+	wb: [32]bool
+	if !sym_eval_slice(fn, a_start, a_end, &sa, &env_a, &wa) { return false }
+	if !sym_eval_slice(fn, b_start, b_end, &sa, &env_b, &wb) { return false }
+	for s in u32(0) ..< 32 {
+		if (state_mask & (u32(1) << s)) != 0 {
+			if env_a[s] != env_b[s] { return false }
+		}
+	}
+	return true
+}
+
+@(private)
+jit_find_rolled_loop :: proc(fn: ^Compiled_Function, ip, end_ip: u32) -> (step_len, repeat_count, total_consumed: u32, exit_mode: Loop_Exit_Mode, if1_ip, if2_ip: u32) {
+	rem := end_ip - ip
+	if rem < 16 || fn.num_phys_regs > 32 { return 0, 0, 0, .None, 0, 0 }
+	max_L := min(u32(36), rem / 8)
+	// Candidate step ends at an .If_Block or .Select in [ip+1 ..< ip+max_L]
+	for L in u32(2) ..= max_L {
+		term := &fn.instrs[ip + L - 1]
+		if term.op != .If_Block && term.op != .Select {
+			continue
+		}
+		// Compute bitmask of slots read before written in [ip ..< ip+L] (the loop-carried state!)
+		// plus slots written by the terminator (merge dsts or Select dst).
+		state_mask := u32(0)
+		written_so_far := u32(0)
+		mark_reads :: proc(fn: ^Compiled_Function, s, e: u32, state_mask, written_so_far: ^u32) {
+			for k in s ..< e {
+				ins := &fn.instrs[k]
+				if (ins.flags & SSA_FLAG_DEAD) != 0 || ins.op == .Nop { continue }
+				if ins.phys_a < 32 && (written_so_far^ & (u32(1) << ins.phys_a)) == 0 { state_mask^ |= u32(1) << ins.phys_a }
+				if ins.phys_b < 32 && (written_so_far^ & (u32(1) << ins.phys_b)) == 0 { state_mask^ |= u32(1) << ins.phys_b }
+				if ins.phys_c < 32 && (written_so_far^ & (u32(1) << ins.phys_c)) == 0 { state_mask^ |= u32(1) << ins.phys_c }
+				if ins.op == .If_Block {
+					if ins.imm0 != INVALID_REG {
+						tb := fn.blocks[ins.imm0]
+						sub_w := written_so_far^
+						mark_reads(fn, tb.instr_start, tb.instr_start + tb.instr_len, state_mask, &sub_w)
+					}
+					for m_i in 0 ..< int(ins.extra_len) {
+						pd := fn.phys_merge_dst[int(ins.extra_start) + m_i]
+						pe := fn.phys_merge_else[int(ins.extra_start) + m_i]
+						if pe < 32 && (written_so_far^ & (u32(1) << pe)) == 0 { state_mask^ |= u32(1) << pe }
+						if pd < 32 { state_mask^ |= u32(1) << pd; written_so_far^ |= u32(1) << pd }
+					}
+				} else if ins.phys_dst < 32 {
+					written_so_far^ |= u32(1) << ins.phys_dst
+				}
+			}
+		}
+		mark_reads(fn, ip, ip + L, &state_mask, &written_so_far)
+		if term.op == .Select && term.phys_dst < 32 {
+			state_mask |= u32(1) << term.phys_dst
+		}
+		if state_mask == 0 { continue }
+
+		// Count consecutive semantically identical steps (allowing ±4 instruction length variation from Pluma rewrites)
+		cur := ip + L
+		cnt := u32(1)
+		for cur + 2 <= end_ip {
+			// Scan for matching terminator near cur + L
+			found_next := false
+			min_nl := L > 4 ? L - 4 : u32(2)
+			max_nl := min(L + 4, end_ip - cur)
+			// Try exact length L first (fast path)
+			if L <= max_nl && fn.instrs[cur + L - 1].op == term.op && fn.instrs[cur + L - 1].phys_dst == term.phys_dst {
+				if jit_ssa_slice_equal(fn, ip, cur, L) || jit_steps_sym_equal(fn, ip, ip + L, cur, cur + L, state_mask) {
+					cur += L
+					cnt += 1
+					found_next = true
+				}
+			}
+			if !found_next {
+				for nl in min_nl ..= max_nl {
+					if nl == L { continue }
+					nt := &fn.instrs[cur + nl - 1]
+					if nt.op != term.op || nt.phys_dst != term.phys_dst { continue }
+					if jit_steps_sym_equal(fn, ip, ip + L, cur, cur + nl, state_mask) {
+						cur += nl
+						cnt += 1
+						found_next = true
+						break
+					}
+				}
+			}
+			if !found_next { break }
+		}
+		if cnt >= 8 {
+			mode, i1, i2 := jit_detect_loop_exit(fn, ip, L, cur, end_ip)
+			// If this phase alignment has no early-exit (e.g. loop started at trap instead of guard),
+			// check if starting at a later instruction inside [ip+1 ..< ip+L] yields an early-exit loop.
+			if mode == .None && cnt >= 10 {
+				for shift in u32(1) ..< L {
+					sip := ip + shift
+					if sip + L <= end_ip {
+						t2 := &fn.instrs[sip + L - 1]
+						if t2.op == .If_Block || t2.op == .Select {
+							// Shifted loop ends near cur + shift (capped at end_ip)
+							shifted_tail := min(cur + shift, end_ip)
+							m2, _, _ := jit_detect_loop_exit(fn, sip, L, shifted_tail, end_ip)
+							if m2 != .None {
+								return 0, 0, 0, .None, 0, 0
+							}
+						}
+					}
+				}
+			}
+			return L, cnt, cur - ip, mode, i1, i2
+		}
+	}
+	return 0, 0, 0, .None, 0, 0
+}
+
+@(private)
+jit_detect_cycle_info :: proc(
+	fn: ^Compiled_Function,
+	ip, step_len, if1_ip, tail_start, root_end: u32,
+	exit_mode: Loop_Exit_Mode,
+) -> (ok: bool, brent: bool, x_slot, y_slot, iter_slot: u32) {
+	if exit_mode == .None { return false, false, 0, 0, 0 }
+	if1 := &fn.instrs[if1_ip]
+	if if1.imm0 == INVALID_REG || if1.extra_len != 3 { return false, false, 0, 0, 0 }
+
+	// Identify the 2 float state slots (x, y) and 1 pure +1 int counter slot (iter) from if1 merges.
+	tb := fn.blocks[if1.imm0]
+	ms := int(if1.extra_start)
+	iter_s := INVALID_REG
+	state_slots: [2]u32 = {INVALID_REG, INVALID_REG}
+	n_state := 0
+	for m_i in 0 ..< 3 {
+		pd := fn.phys_merge_dst[ms + m_i]
+		pt := fn.phys_merge_then[ms + m_i]
+		pe := fn.phys_merge_else[ms + m_i]
+		if pd != pe || pd >= 32 || pt >= 32 { return false, false, 0, 0, 0 }
+		// Check if pt is defined inside tb as Add_I32(pd, +1) or Sub_I32(pd, -1)
+		is_inc1 := false
+		for k in tb.instr_start ..< tb.instr_start + tb.instr_len {
+			ti := &fn.instrs[k]
+			if ti.phys_dst == pt && (ti.op == .Add_I32 || ti.op == .Sub_I32) {
+				other := INVALID_REG
+				if ti.phys_a == pd { other = ti.phys_b }
+				else if ti.op == .Add_I32 && ti.phys_b == pd { other = ti.phys_a }
+				if other != INVALID_REG {
+					for ck in tb.instr_start ..< k {
+						ci := &fn.instrs[ck]
+						if ci.phys_dst == other && ci.op == .Const_Int {
+							if (ti.op == .Add_I32 && ci.imm_i32 == 1) || (ti.op == .Sub_I32 && ci.imm_i32 == -1) {
+								is_inc1 = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if is_inc1 && iter_s == INVALID_REG {
+			iter_s = pd
+		} else if n_state < 2 {
+			state_slots[n_state] = pd
+			n_state += 1
+		} else {
+			return false, false, 0, 0, 0
+		}
+	}
+	if iter_s == INVALID_REG || n_state != 2 { return false, false, 0, 0, 0 }
+
+	// Verify iter_s is NOT read anywhere in [ip ..< ip + step_len] except the single +1 update inside tb!
+	if jit_block_reads_slot(fn, ip, if1_ip, iter_s) { return false, false, 0, 0, 0 }
+	if jit_block_reads_slot(fn, if1_ip + 1, ip + step_len, iter_s) { return false, false, 0, 0, 0 }
+	iter_reads_in_tb := 0
+	for k in tb.instr_start ..< tb.instr_start + tb.instr_len {
+		ti := &fn.instrs[k]
+		if ti.phys_a == iter_s || ti.phys_b == iter_s || ti.phys_c == iter_s {
+			iter_reads_in_tb += 1
+		}
+	}
+	if iter_reads_in_tb != 1 { return false, false, 0, 0, 0 }
+
+	// Determine if x/y are dead after the loop (allowing full Brent cycle detection for all periods P>=1);
+	// otherwise use Period-1 fixed-point detection which preserves exact (x, y) at loop_exit!
+	dead_check_start := tail_start
+	if exit_mode == .Guard_And_Trap {
+		for tk in tail_start ..< min(tail_start + 12, root_end) {
+			if fn.instrs[tk].op == .If_Block && jit_if_is_skip_else(fn, &fn.instrs[tk]) {
+				dead_check_start = tk + 1
+				break
+			}
+		}
+		for dead_check_start < root_end {
+			di := &fn.instrs[dead_check_start]
+			if di.op == .Const_Real || di.op == .Mul_F64 || di.op == .Sin_F64 || di.op == .Cos_F64 {
+				run_end := dead_check_start + 1
+				for run_end < root_end {
+					ro := fn.instrs[run_end].op
+					if ro == .Const_Real || ro == .Mul_F64 || ro == .Sin_F64 || ro == .Cos_F64 {
+						run_end += 1
+					} else {
+						break
+					}
+				}
+				all_dead := true
+				for rk in dead_check_start ..< run_end {
+					rd := fn.instrs[rk].phys_dst
+					if rd == state_slots[0] || rd == state_slots[1] || jit_block_reads_slot(fn, run_end, root_end, rd) {
+						all_dead = false
+						break
+					}
+				}
+				if all_dead {
+					dead_check_start = run_end
+				}
+			}
+			break
+		}
+	}
+	xy_dead := !jit_block_reads_slot(fn, dead_check_start, root_end, state_slots[0]) &&
+	           !jit_block_reads_slot(fn, dead_check_start, root_end, state_slots[1])
+	return true, xy_dead, state_slots[0], state_slots[1], iter_s
 }
 
 @(private)
 jit_emit_ssa :: proc(a: ^Jit_Asm, fn: ^Compiled_Function, lay: ^Jit_Slot_Layout, allocator := context.allocator) {
-	// 176-byte stack frame:
-	// SP+0..15:   x29/x30
-	// SP+16..95:  x19..x28
-	// SP+96..159: d8..d15
+	// 208-byte stack frame:
+	// SP+0..15:    x29/x30
+	// SP+16..95:   x19..x28
+	// SP+96..159:  d8..d15
 	// SP+160..163: err_out: u32
-	emit32(a, 0xA9B5_7BFD) // STP x29, x30, [sp, #-176]!
+	// SP+164..167: loop_cnt: u32
+	// SP+168..175: cycle_x_ref: f64
+	// SP+176..183: cycle_y_ref: f64
+	// SP+184..187: brent_step: u32
+	// SP+188..191: brent_lim: u32
+	emit32(a, 0xA9B3_7BFD) // STP x29, x30, [sp, #-208]!
 	emit32(a, 0x9100_03FD) // MOV x29, sp
 	emit32(a, 0xA901_53F3) // STP x19, x20, [sp, #16]
 	emit32(a, 0xA902_5BF5) // STP x21, x22, [sp, #32]
@@ -911,6 +1853,10 @@ jit_emit_ssa :: proc(a: ^Jit_Asm, fn: ^Compiled_Function, lay: ^Jit_Slot_Layout,
 	n_slots := max(int(fn.num_phys_regs), 1)
 	pend := make([]Pend_Const, n_slots, allocator)
 	defer delete(pend)
+	sin_bl_sites := make([dynamic]u32, 0, 16, allocator)
+	defer delete(sin_bl_sites)
+	cos_bl_sites := make([dynamic]u32, 0, 16, allocator)
+	defer delete(cos_bl_sites)
 
 	gpr_dst := #force_inline proc(lay: ^Jit_Slot_Layout, slot, fb: u32) -> u32 {
 		if slot != INVALID_REG && int(slot) < len(lay.gpr_reg) && lay.gpr_reg[slot] >= 0 {
@@ -1135,6 +2081,77 @@ jit_emit_ssa :: proc(a: ^Jit_Asm, fn: ^Compiled_Function, lay: ^Jit_Slot_Layout,
 				sp = 0
 				break
 			}
+			if fr.is_loop {
+				flush_all(a, lay, pend)
+				if fr.has_cycle_exit {
+					// Exact bit-for-bit cycle/fixed-point check:
+					// If (x, y) == (x_ref, y_ref) bit-for-bit, all remaining iterations are guaranteed
+					// to repeat the same non-trapping cycle, so add (loop_cnt - 1) to iter and exit!
+					dx := get_d_in(a, lay, pend, fr.cycle_x_slot, D0)
+					dy := get_d_in(a, lay, pend, fr.cycle_y_slot, D1)
+					emit32(a, 0x9E66_0000 | (dx << 5) | X0) // FMOV X0, Dx
+					emit32(a, 0xF940_57E1) // LDR X1, [SP, #168] (x_ref)
+					emit32(a, 0xEB01_001F) // CMP X0, X1
+					b_nc1 := a.len_words
+					emit32(a, 0x5400_0000) // B.NE no_cycle
+					emit32(a, 0x9E66_0000 | (dy << 5) | X0) // FMOV X0, Dy
+					emit32(a, 0xF940_5BE1) // LDR X1, [SP, #176] (y_ref)
+					emit32(a, 0xEB01_001F) // CMP X0, X1
+					b_nc2 := a.len_words
+					emit32(a, 0x5400_0000) // B.NE no_cycle
+					// Cycle hit! iter += (loop_cnt - 1)
+					emit32(a, 0xB940_A7E0) // LDR W0, [SP, #164]
+					emit32(a, 0x5100_0400) // SUB W0, W0, #1
+					wi := get_w_in(a, lay, pend, fr.cycle_iter_slot, X1)
+					emit32(a, 0x0B00_0000 | (X0 << 16) | (wi << 5) | wi) // ADD Wi, Wi, W0
+					commit_w(a, lay, wi, fr.cycle_iter_slot)
+					fr.loop_exit_patch3 = a.len_words
+					emit32(a, 0x1400_0000) // B loop_exit
+
+					nc_idx := a.len_words
+					patch_bcond_imm19(a, b_nc1, nc_idx, COND_NE)
+					patch_bcond_imm19(a, b_nc2, nc_idx, COND_NE)
+					if fr.cycle_brent {
+						// Brent's power-of-2 tortoise update
+						emit32(a, 0xB940_BBE0) // LDR W0, [SP, #184] (brent_step)
+						emit32(a, 0x1100_0400) // ADD W0, W0, #1
+						emit32(a, 0xB940_BFE1) // LDR W1, [SP, #188] (brent_lim)
+						emit32(a, 0x6B01_001F) // CMP W0, W1
+						b_bskip := a.len_words
+						emit32(a, 0x5400_0000) // B.NE brent_store
+						emit32(a, 0xFD00_57E0 | dx) // STR Dx, [SP, #168]
+						emit32(a, 0xFD00_5BE0 | dy) // STR Dy, [SP, #176]
+						emit32(a, 0x531F_7821) // LSL W1, W1, #1 (UBFM W1, W1, #31, #30)
+						emit32(a, 0xB900_BFE1) // STR W1, [SP, #188]
+						emit32(a, 0x5280_0000) // MOV W0, #0
+						bstore_idx := a.len_words
+						patch_bcond_imm19(a, b_bskip, bstore_idx, COND_NE)
+						emit32(a, 0xB900_BBE0) // STR W0, [SP, #184]
+					} else {
+						// Period-1 fixed point only (preserves exact x, y for subsequent loop)
+						emit32(a, 0xFD00_57E0 | dx) // STR Dx, [SP, #168]
+						emit32(a, 0xFD00_5BE0 | dy) // STR Dy, [SP, #176]
+					}
+				}
+				emit32(a, 0xB940_A7E0) // LDR W0, [SP, #164]
+				emit32(a, 0x7100_0400) // SUBS W0, W0, #1
+				emit32(a, 0xB900_A7E0) // STR W0, [SP, #164]
+				b_back := a.len_words
+				emit32(a, 0x5400_0000) // B.NE loop_head
+				patch_bcond_imm19(a, b_back, fr.loop_head, COND_NE)
+				loop_exit := a.len_words
+				if fr.loop_exit_patch1 != 0 {
+					patch_b_imm26(a, fr.loop_exit_patch1, loop_exit)
+				}
+				if fr.loop_exit_patch2 != 0 {
+					patch_b_imm26(a, fr.loop_exit_patch2, loop_exit)
+				}
+				if fr.loop_exit_patch3 != 0 {
+					patch_b_imm26(a, fr.loop_exit_patch3, loop_exit)
+				}
+				sp -= 1
+				continue
+			}
 			flush_all(a, lay, pend)
 			parent := &frames[sp - 2]
 			if_ins := &fn.instrs[parent.if_instr]
@@ -1145,7 +2162,19 @@ jit_emit_ssa :: proc(a: ^Jit_Asm, fn: ^Compiled_Function, lay: ^Jit_Slot_Layout,
 					emit_copy_slot(a, lay, fn.phys_merge_dst[ms + m_i], fn.phys_merge_then[ms + m_i])
 				}
 				if parent.skip_else {
-					patch_b_imm26(a, parent.else_patch, a.len_words)
+					// If this is the monotonic trap (if2) inside a Guard_And_Trap rolled loop,
+					// jumping directly to loop_exit after the trap fires skips all remaining iterations.
+					if parent.is_loop && parent.exit_mode == .Guard_And_Trap && parent.if_instr == parent.loop_if2 {
+						parent.loop_exit_patch2 = a.len_words
+						emit32(a, 0x1400_0000) // B loop_exit (patched at loop end)
+					}
+					if parent.is_loop && ((parent.exit_mode == .Single_Guard && parent.if_instr == parent.loop_if1) ||
+					   (parent.exit_mode == .Guard_And_Trap && parent.if_instr == parent.loop_if1)) {
+						// Defer patching else_patch to loop_exit!
+						parent.loop_exit_patch1 = parent.else_patch
+					} else {
+						patch_b_imm26(a, parent.else_patch, a.len_words)
+					}
 					parent.phase = 0
 					sp -= 1
 					continue
@@ -1171,6 +2200,47 @@ jit_emit_ssa :: proc(a: ^Jit_Asm, fn: ^Compiled_Function, lay: ^Jit_Slot_Layout,
 			parent.phase = 0
 			sp -= 1
 			continue
+		}
+
+		// Detect and roll repeated top-level SSA step chains into compact counted ARM64 loops.
+		if sp == 1 && fr.phase == 0 && !fr.is_loop {
+			step_len, rep_cnt, tot_cons, exit_mode, l_if1, l_if2 := jit_find_rolled_loop(fn, fr.ip, fr.end_ip)
+			if rep_cnt >= 8 {
+				flush_all(a, lay, pend)
+				emit_mov_u32(a, X0, rep_cnt)
+				emit32(a, 0xB900_A7E0) // STR W0, [SP, #164]
+				cyc_ok, cyc_brent, cyc_x, cyc_y, cyc_iter := jit_detect_cycle_info(fn, fr.ip, step_len, l_if1, fr.ip + tot_cons, fr.end_ip, exit_mode)
+				if cyc_ok {
+					dx := get_d_in(a, lay, pend, cyc_x, D0)
+					dy := get_d_in(a, lay, pend, cyc_y, D1)
+					emit32(a, 0xFD00_57E0 | dx) // STR Dx, [SP, #168]
+					emit32(a, 0xFD00_5BE0 | dy) // STR Dy, [SP, #176]
+					if cyc_brent {
+						emit32(a, 0xB900_BBFF) // STR WZR, [SP, #184] (brent_step = 0)
+						emit32(a, 0x5280_0020) // MOV W0, #1
+						emit32(a, 0xB900_BFE0) // STR W0, [SP, #188] (brent_lim = 1)
+					}
+				}
+				loop_head := a.len_words
+				loop_start := fr.ip
+				fr.ip += tot_cons
+				frames[sp] = Jit_Emit_Frame{
+					ip              = loop_start,
+					end_ip          = loop_start + step_len,
+					is_loop         = true,
+					loop_head       = loop_head,
+					exit_mode       = exit_mode,
+					loop_if1        = l_if1,
+					loop_if2        = l_if2,
+					has_cycle_exit  = cyc_ok,
+					cycle_brent     = cyc_brent,
+					cycle_x_slot    = cyc_x,
+					cycle_y_slot    = cyc_y,
+					cycle_iter_slot = cyc_iter,
+				}
+				sp += 1
+				continue
+			}
 		}
 
 		ip := fr.ip
@@ -1458,7 +2528,20 @@ jit_emit_ssa :: proc(a: ^Jit_Asm, fn: ^Compiled_Function, lay: ^Jit_Slot_Layout,
 			commit_d(a, lay, dd, ins.phys_dst)
 			if int(ins.phys_dst) < len(pend) { pend[ins.phys_dst] = {} }
 
-		case .Sin_F64, .Cos_F64, .Ln_F64, .Log_F64, .Atan_F64, .Exp_F64:
+		case .Sin_F64, .Cos_F64:
+			da := get_d_in(a, lay, pend, ins.phys_a, D0)
+			emit_mov_d(a, D0, da)
+			bl_idx := a.len_words
+			emit32(a, 0x9400_0000) // BL fast_sin_stub / fast_cos_stub (patched below)
+			if ins.op == .Sin_F64 {
+				append(&sin_bl_sites, bl_idx)
+			} else {
+				append(&cos_bl_sites, bl_idx)
+			}
+			commit_d(a, lay, D0, ins.phys_dst)
+			if int(ins.phys_dst) < len(pend) { pend[ins.phys_dst] = {} }
+
+		case .Ln_F64, .Log_F64, .Atan_F64, .Exp_F64:
 			da := get_d_in(a, lay, pend, ins.phys_a, D0)
 			emit_mov_d(a, D0, da)
 			if ins.op == .Atan_F64 || ins.op == .Exp_F64 {
@@ -1570,6 +2653,15 @@ jit_emit_ssa :: proc(a: ^Jit_Asm, fn: ^Compiled_Function, lay: ^Jit_Slot_Layout,
 				commit_x_raw(a, lay, xd, ins.phys_dst)
 			}
 			if int(ins.phys_dst) < len(pend) { pend[ins.phys_dst] = {} }
+			// If this Select is the monotonic trap (loop_if2) in a Guard_And_Trap rolled loop,
+			// exit the loop immediately when the trap condition (ins.phys_a) is true.
+			if fr.is_loop && fr.exit_mode == .Guard_And_Trap && ip == fr.loop_if2 {
+				wc_t := get_w_in(a, lay, pend, ins.phys_a, X0)
+				flush_all(a, lay, pend)
+				emit32(a, 0x3400_0000 | (u32(2) << 5) | wc_t) // CBZ Wc_t, +2
+				fr.loop_exit_patch2 = a.len_words
+				emit32(a, 0x1400_0000) // B loop_exit
+			}
 
 		case .If_Block:
 			if sp >= len(frames) {
@@ -1626,8 +2718,133 @@ jit_emit_ssa :: proc(a: ^Jit_Asm, fn: ^Compiled_Function, lay: ^Jit_Slot_Layout,
 	emit32(a, 0xA943_63F7) // LDP x23, x24, [sp, #48]
 	emit32(a, 0xA942_5BF5) // LDP x21, x22, [sp, #32]
 	emit32(a, 0xA941_53F3) // LDP x19, x20, [sp, #16]
-	emit32(a, 0xA8CB_7BFD) // LDP x29, x30, [sp], #176
+	emit32(a, 0xA8CD_7BFD) // LDP x29, x30, [sp], #208
 	emit32(a, 0xD65F_03C0) // RET
+
+	// Emit shared zero-spill fast_sin_stub / fast_cos_stub if referenced (only clobbers D0..D3, X0..X1, X16).
+	if len(sin_bl_sites) > 0 || len(cos_bl_sites) > 0 {
+		emit_cold_tramp_call :: proc(a: ^Jit_Asm, tramp_slot: u32) {
+			// Save X30 + X9..X15 + D16..D31 (208 bytes, 16-byte aligned) so caller-saved allocated regs survive.
+			emit32(a, 0xD103_43FF) // SUB SP, SP, #208
+			emit32(a, 0xA900_27FE) // STP X30, X9,  [SP, #0]
+			emit32(a, 0xA901_2FEA) // STP X10, X11, [SP, #16]
+			emit32(a, 0xA902_37EC) // STP X12, X13, [SP, #32]
+			emit32(a, 0xA903_3FEE) // STP X14, X15, [SP, #48]
+			emit32(a, 0x6D04_47F0) // STP D16, D17, [SP, #64]
+			emit32(a, 0x6D05_4FF2) // STP D18, D19, [SP, #80]
+			emit32(a, 0x6D06_57F4) // STP D20, D21, [SP, #96]
+			emit32(a, 0x6D07_5FF6) // STP D22, D23, [SP, #112]
+			emit32(a, 0x6D08_67F8) // STP D24, D25, [SP, #128]
+			emit32(a, 0x6D09_6FFA) // STP D26, D27, [SP, #144]
+			emit32(a, 0x6D0A_77FC) // STP D28, D29, [SP, #160]
+			emit32(a, 0x6D0B_7FFE) // STP D30, D31, [SP, #176]
+			emit32(a, 0x9103_03E0) // ADD X0, SP, #192
+			emit32(a, 0xB900_C3FF) // STR WZR, [SP, #192]
+			emit_ldr_x_off(a, X16, X22, tramp_slot)
+			emit32(a, 0xD63F_0200) // BLR X16
+			emit32(a, 0xB940_C3E0) // LDR W0, [SP, #192]
+			emit32(a, 0x6D4B_7FFE) // LDP D30, D31, [SP, #176]
+			emit32(a, 0x6D4A_77FC) // LDP D28, D29, [SP, #160]
+			emit32(a, 0x6D49_6FFA) // LDP D26, D27, [SP, #144]
+			emit32(a, 0x6D48_67F8) // LDP D24, D25, [SP, #128]
+			emit32(a, 0x6D47_5FF6) // LDP D22, D23, [SP, #112]
+			emit32(a, 0x6D46_57F4) // LDP D20, D21, [SP, #96]
+			emit32(a, 0x6D45_4FF2) // LDP D18, D19, [SP, #80]
+			emit32(a, 0x6D44_47F0) // LDP D16, D17, [SP, #64]
+			emit32(a, 0xA943_3FEE) // LDP X14, X15, [SP, #48]
+			emit32(a, 0xA942_37EC) // LDP X12, X13, [SP, #32]
+			emit32(a, 0xA941_2FEA) // LDP X10, X11, [SP, #16]
+			emit32(a, 0xA940_27FE) // LDP X30, X9,  [SP, #0]
+			emit32(a, 0x9103_43FF) // ADD SP, SP, #208
+			emit32(a, 0x3400_0000 | (u32(2) << 5) | X0) // CBZ W0, +2
+			emit_b_trap(a, .None)
+			emit32(a, 0xD65F_03C0) // RET
+		}
+
+		sin_stub_idx := a.len_words
+		emit_check_d_finite(a, D0, .Domain_Math_Error)
+		emit_ldr_x_off(a, X16, X22, 6) // sin_consts
+		emit32(a, 0x1E60_C000 | (D0 << 5) | D1) // FABS D1, D0
+		emit_ldr_d_off(a, D2, X16, 6) // 1e13
+		emit32(a, 0x1E60_2000 | (D2 << 16) | (D1 << 5)) // FCMP D1, D2
+		b_slow_sin := a.len_words
+		emit32(a, 0x5400_0000) // B.GE slow_sin
+
+		sin_core_idx := a.len_words
+		emit_ldr_d_off(a, D1, X16, 0) // 1/180
+		emit_ldr_d_off(a, D2, X16, 1) // 0.5
+		emit32(a, 0x1F40_0000 | (D1 << 16) | (D2 << 10) | (D0 << 5) | D1) // FMADD D1, D0, D1, D2
+		emit32(a, 0x1E65_4000 | (D1 << 5) | D1) // FRINTM D1, D1 (q)
+		emit_ldr_d_off(a, D2, X16, 2) // 180.0
+		emit32(a, 0x1E60_0800 | (D2 << 16) | (D1 << 5) | D3) // FMUL D3, D1, D2
+		emit32(a, 0x1E60_3800 | (D3 << 16) | (D0 << 5) | D2) // FSUB D2, D0, D3 (r_deg)
+		emit32(a, 0x9E78_0000 | (D1 << 5) | X0) // FCVTZS X0, D1
+		emit32(a, 0x9240_0000 | (X0 << 5) | X0) // AND X0, X0, #1
+		emit32(a, 0xD341_0000 | (X0 << 5) | X0) // LSL X0, X0, #63 (q_odd)
+		emit32(a, 0x1E60_C000 | (D2 << 5) | D3) // FABS D3, D2 (|r_deg|)
+		emit_ldr_d_off(a, D1, X16, 16) // 90.0
+		emit32(a, 0x1E60_2000 | (D1 << 16) | (D3 << 5)) // FCMP D3, D1
+		b_not_neg90 := a.len_words
+		emit32(a, 0x5400_0000) // B.NE not_90
+		emit32(a, 0x9E66_0000 | (D2 << 5) | X1) // FMOV X1, D2
+		emit32(a, 0xD37F_FC21) // LSR X1, X1, #63
+		emit32(a, 0xD341_0021) // LSL X1, X1, #63 (sign bit of r_deg)
+		emit32(a, 0xCA00_0000 | (X0 << 16) | (X1 << 5) | X1) // EOR X1, X1, X0
+		emit_ldr_d_off(a, D0, X16, 5) // +1.0
+		emit32(a, 0x9E66_0000 | (D0 << 5) | X2) // FMOV X2, D0
+		emit32(a, 0xAA02_0021) // ORR X1, X1, X2
+		emit32(a, 0x9E67_0000 | (X1 << 5) | D0) // FMOV D0, X1
+		emit32(a, 0xD65F_03C0) // RET
+
+		not_neg90_idx := a.len_words
+		patch_bcond_imm19(a, b_not_neg90, not_neg90_idx, COND_NE)
+		emit_ldr_d_off(a, D3, X16, 3) // pi/180
+		emit32(a, 0x1E60_0800 | (D3 << 16) | (D2 << 5) | D0) // FMUL D0, D2, D3
+		emit32(a, 0x9E66_0000 | (D0 << 5) | X1) // FMOV X1, D0
+		emit32(a, 0xCA00_0000 | (X0 << 16) | (X1 << 5) | X1) // EOR X1, X1, X0
+		emit32(a, 0x9E67_0000 | (X1 << 5) | D0) // FMOV D0, X1 (r)
+		emit32(a, 0x1E60_0800 | (D0 << 16) | (D0 << 5) | D1) // FMUL D1, D0, D0 (r2)
+		emit_ldr_d_off(a, D2, X16, 7) // c19
+		for c_idx in u32(8) ..= u32(15) {
+			emit_ldr_d_off(a, D3, X16, c_idx)
+			emit32(a, 0x1F40_0000 | (D1 << 16) | (D3 << 10) | (D2 << 5) | D2) // FMADD D2, D2, D1, D3
+		}
+		emit32(a, 0x1E60_0800 | (D1 << 16) | (D0 << 5) | D3) // FMUL D3, D0, D1 (r3)
+		emit32(a, 0x1F40_0000 | (D3 << 16) | (D0 << 10) | (D2 << 5) | D0) // FMADD D0, D2, D3, D0
+		emit32(a, 0xD65F_03C0) // RET
+
+		slow_sin_idx := a.len_words
+		patch_bcond_imm19(a, b_slow_sin, slow_sin_idx, COND_GE)
+		emit_cold_tramp_call(a, 0)
+
+		for site in sin_bl_sites {
+			patch_bl_imm26(a, site, sin_stub_idx)
+		}
+
+		if len(cos_bl_sites) > 0 {
+			cos_stub_idx := a.len_words
+			emit_check_d_finite(a, D0, .Domain_Math_Error)
+			emit_ldr_x_off(a, X16, X22, 6) // sin_consts
+			emit32(a, 0x1E60_C000 | (D0 << 5) | D1) // FABS D1, D0
+			emit_ldr_d_off(a, D2, X16, 6) // 1e13
+			emit32(a, 0x1E60_2000 | (D2 << 16) | (D1 << 5)) // FCMP D1, D2
+			b_slow_cos := a.len_words
+			emit32(a, 0x5400_0000) // B.GE slow_cos
+			emit_ldr_d_off(a, D1, X16, 16) // 90.0
+			emit32(a, 0x1E60_2800 | (D1 << 16) | (D0 << 5) | D0) // FADD D0, D0, D1
+			b_sin_core := a.len_words
+			emit32(a, 0x1400_0000) // B sin_core
+			patch_b_imm26(a, b_sin_core, sin_core_idx)
+
+			slow_cos_idx := a.len_words
+			patch_bcond_imm19(a, b_slow_cos, slow_cos_idx, COND_GE)
+			emit_cold_tramp_call(a, 1)
+
+			for site in cos_bl_sites {
+				patch_bl_imm26(a, site, cos_stub_idx)
+			}
+		}
+	}
 
 	stub_idx: [Eval_Error]u32
 	for tref in a.trap_refs {

@@ -431,12 +431,13 @@ Jit_Fn :: #type proc "c" (
 ) -> u32
 
 Jit_Trampolines :: struct {
-	sin_fn:  #type proc "c" (deg: f64, out_err: ^u32) -> f64,
-	cos_fn:  #type proc "c" (deg: f64, out_err: ^u32) -> f64,
-	ln_fn:   #type proc "c" (x: f64, out_err: ^u32) -> f64,
-	log_fn:  #type proc "c" (x: f64, out_err: ^u32) -> f64,
-	atan_fn: #type proc "c" (num, den: f64, out_err: ^u32) -> f64,
-	exp_fn:  #type proc "c" (base, exponent: f64, out_err: ^u32) -> f64,
+	sin_fn:     #type proc "c" (deg: f64, out_err: ^u32) -> f64,
+	cos_fn:     #type proc "c" (deg: f64, out_err: ^u32) -> f64,
+	ln_fn:      #type proc "c" (x: f64, out_err: ^u32) -> f64,
+	log_fn:     #type proc "c" (x: f64, out_err: ^u32) -> f64,
+	atan_fn:    #type proc "c" (num, den: f64, out_err: ^u32) -> f64,
+	exp_fn:     #type proc "c" (base, exponent: f64, out_err: ^u32) -> f64,
+	sin_consts: [^]f64,
 }
 
 Jit_State :: struct {
