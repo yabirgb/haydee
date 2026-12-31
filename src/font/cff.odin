@@ -27,9 +27,11 @@ CFF_Index :: struct {
 
 CFF_FD :: struct {
 	private_slice:  []byte,
-	local_subrs:    CFF_Index,
-	default_width:  f64,
-	nominal_width:  f64,
+	local_subrs:     CFF_Index,
+	default_width:   f64,
+	nominal_width:   f64,
+	font_matrix:     common.Matrix,
+	has_font_matrix: bool,
 }
 
 CFF_Font :: struct {
@@ -150,7 +152,10 @@ cff_parse :: proc(data: []byte, allocator := context.allocator) -> (font: CFF_Fo
 			fd_bytes, ok := _cff_index_item(&fda, i)
 			if !ok { continue }
 			fdict := _cff_parse_dict(fd_bytes) or_return
-			entry := CFF_FD{}
+			entry := CFF_FD{
+				font_matrix     = fdict.font_matrix,
+				has_font_matrix = fdict.has_font_matrix,
+			}
 			if fdict.private_size > 0 && fdict.private_off > 0 {
 				ps := subslice_u64(data, u64(fdict.private_off), u64(fdict.private_size)) or_return
 				p_parsed := _cff_parse_dict(ps) or_return
@@ -355,6 +360,7 @@ _cff_index_item :: proc "contextless" (idx: ^CFF_Index, item_i: u16) -> (slice: 
 @(private="file")
 _CFF_Dict_Vals :: struct {
 	font_matrix:     common.Matrix,
+	has_font_matrix: bool,
 	font_bbox:       common.Rect,
 	charset_off:     i64,
 	encoding_off:    i64,
@@ -437,6 +443,7 @@ _cff_parse_dict :: proc(data: []byte) -> (vals: _CFF_Dict_Vals, err: Font_Error)
 			case 0x0C07: // FontMatrix
 				if sp >= 6 {
 					vals.font_matrix = common.Matrix{stack[0], stack[1], stack[2], stack[3], stack[4], stack[5]}
+					vals.has_font_matrix = true
 				}
 			case 15: // charset
 				if sp >= 1 { vals.charset_off = i64(stack[sp - 1]) }
@@ -710,9 +717,9 @@ _t2_subr_bias :: proc "contextless" (count: u16) -> i32 {
 }
 
 @(private="file", require_results)
-_t2_fd_for_gid :: proc "contextless" (font: ^CFF_Font, gid: u16) -> (local_subrs: ^CFF_Index, def_w, nom_w: f64) {
+_t2_fd_index_for_gid :: proc "contextless" (font: ^CFF_Font, gid: u16) -> int {
 	if !font.is_cid || len(font.fd_array) == 0 {
-		return &font.local_subrs, font.default_width, font.nominal_width
+		return -1
 	}
 	fd_idx := 0
 	if font.has_fd_select && len(font.fd_select_data) > 0 {
@@ -735,6 +742,29 @@ _t2_fd_for_gid :: proc "contextless" (font: ^CFF_Font, gid: u16) -> (local_subrs
 	}
 	if fd_idx < 0 || fd_idx >= len(font.fd_array) {
 		fd_idx = 0
+	}
+	return fd_idx
+}
+
+// Returns the effective FontMatrix for `gid`, concatenating the Top DICT FontMatrix
+// with the glyph's FDArray FontMatrix when present (CFF Tech Note #5176 §18).
+@(require_results)
+cff_glyph_font_matrix :: proc "contextless" (font: ^CFF_Font, gid: u16) -> common.Matrix {
+	if font == nil {
+		return common.Matrix{0.001, 0, 0, 0.001, 0, 0}
+	}
+	fd_idx := _t2_fd_index_for_gid(font, gid)
+	if fd_idx >= 0 && font.fd_array[fd_idx].has_font_matrix {
+		return common.mat_mul(font.font_matrix, font.fd_array[fd_idx].font_matrix)
+	}
+	return font.font_matrix
+}
+
+@(private="file", require_results)
+_t2_fd_for_gid :: proc "contextless" (font: ^CFF_Font, gid: u16) -> (local_subrs: ^CFF_Index, def_w, nom_w: f64) {
+	fd_idx := _t2_fd_index_for_gid(font, gid)
+	if fd_idx < 0 {
+		return &font.local_subrs, font.default_width, font.nominal_width
 	}
 	fd := &font.fd_array[fd_idx]
 	return &fd.local_subrs, fd.default_width, fd.nominal_width
@@ -1025,11 +1055,11 @@ _t2_exec_stream :: proc(
 			vert := true
 			for i + 4 <= s.sp {
 				if vert {
-					dx3 := s.stack[i + 4] if i + 5 == s.sp else 0.0
-					_t2_rel_cubic(s, 0, s.stack[i], s.stack[i+1], s.stack[i+2], dx3, s.stack[i+3]) or_return
-				} else {
 					dy3 := s.stack[i + 4] if i + 5 == s.sp else 0.0
-					_t2_rel_cubic(s, s.stack[i], 0, s.stack[i+1], s.stack[i+2], s.stack[i+3], dy3) or_return
+					_t2_rel_cubic(s, 0, s.stack[i], s.stack[i+1], s.stack[i+2], s.stack[i+3], dy3) or_return
+				} else {
+					dx3 := s.stack[i + 4] if i + 5 == s.sp else 0.0
+					_t2_rel_cubic(s, s.stack[i], 0, s.stack[i+1], s.stack[i+2], dx3, s.stack[i+3]) or_return
 				}
 				s.in_path = true
 				i += 4
@@ -1044,11 +1074,11 @@ _t2_exec_stream :: proc(
 			horiz := true
 			for i + 4 <= s.sp {
 				if horiz {
-					dy3 := s.stack[i + 4] if i + 5 == s.sp else 0.0
-					_t2_rel_cubic(s, s.stack[i], 0, s.stack[i+1], s.stack[i+2], s.stack[i+3], dy3) or_return
-				} else {
 					dx3 := s.stack[i + 4] if i + 5 == s.sp else 0.0
-					_t2_rel_cubic(s, 0, s.stack[i], s.stack[i+1], s.stack[i+2], dx3, s.stack[i+3]) or_return
+					_t2_rel_cubic(s, s.stack[i], 0, s.stack[i+1], s.stack[i+2], dx3, s.stack[i+3]) or_return
+				} else {
+					dy3 := s.stack[i + 4] if i + 5 == s.sp else 0.0
+					_t2_rel_cubic(s, 0, s.stack[i], s.stack[i+1], s.stack[i+2], s.stack[i+3], dy3) or_return
 				}
 				s.in_path = true
 				i += 4
@@ -1237,12 +1267,12 @@ _t2_exec_stream :: proc(
 				_t2_rel_cubic(s, s.stack[6], s.stack[7], s.stack[8], s.stack[9], s.stack[10], s.stack[11]) or_return
 				s.in_path = true
 				s.sp = 0
-			case 36: // hflex1 (9 operands)
+			case 36: // hflex1 (9 operands: dx1 dy1 dx2 dy2 dx3 dx4 dx5 dy5 dx6)
 				if s.sp < 9 { return .Stack_Underflow }
-				dy1, dy2, dy4, dy5 := s.stack[1], s.stack[3], s.stack[6], s.stack[8]
-				dy6 := -(dy1 + dy2 + dy4 + dy5)
+				dy1, dy2, dy5 := s.stack[1], s.stack[3], s.stack[7]
+				dy6 := -(dy1 + dy2 + dy5)
 				_t2_rel_cubic(s, s.stack[0], dy1, s.stack[2], dy2, s.stack[4], 0) or_return
-				_t2_rel_cubic(s, s.stack[5], dy4, s.stack[7], dy5, s.stack[8], dy6) or_return
+				_t2_rel_cubic(s, s.stack[5], 0, s.stack[6], dy5, s.stack[8], dy6) or_return
 				s.in_path = true
 				s.sp = 0
 			case 37: // flex1 (11 operands)

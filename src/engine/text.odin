@@ -269,6 +269,7 @@ semantic_sink_record_image :: proc(eng: ^Engine_Context, gs: ^gfx.Graphics_State
 // Text_Engine_State tracks ISO 32000-1 §9.3–9.4 text object matrices and text clipping accumulation.
 Text_Engine_State :: struct {
 	in_text_obj:         bool,
+	in_tk_group:         bool,
 	tm:                  gfx.Matrix_2D,
 	tlm:                 gfx.Matrix_2D,
 	clip_pb:             raster.Path_Builder,
@@ -292,6 +293,7 @@ text_state_init :: proc(ts: ^Text_Engine_State, arena_alloc, std_alloc: mem.Allo
 
 text_state_reset :: proc "contextless" (ts: ^Text_Engine_State) {
 	ts.in_text_obj = false
+	ts.in_tk_group = false
 	ts.tm = gfx.MATRIX_IDENTITY
 	ts.tlm = gfx.MATRIX_IDENTITY
 	ts.has_clip_pb = false
@@ -351,8 +353,14 @@ text_exec_operator :: proc(
 
 	switch op {
 	case "BT":
-		if eng != nil && ts.has_clip_pb {
-			text_flush_clip(eng)
+		if eng != nil {
+			if ts.in_tk_group {
+				emit_ir_group_end(eng)
+				ts.in_tk_group = false
+			}
+			if ts.has_clip_pb {
+				text_flush_clip(eng)
+			}
 		}
 		ts.in_text_obj = true
 		ts.tm = gfx.MATRIX_IDENTITY
@@ -361,6 +369,10 @@ text_exec_operator :: proc(
 
 	case "ET":
 		if eng != nil {
+			if ts.in_tk_group {
+				emit_ir_group_end(eng)
+				ts.in_tk_group = false
+			}
 			text_flush_clip(eng)
 		}
 		ts.in_text_obj = false
@@ -696,6 +708,15 @@ _text_show_bytes :: proc(eng: ^Engine_Context, raw: []u8) {
 	subpixel_elide := rf.subtype != .Type3 && !has_clip && gfx.matrix_max_scale(base_t_rm) < 0.02
 	can_have_color := font.font_can_have_color_glyph(rf)
 
+	// ISO 32000-1 §9.3.8: Text Knockout (/TK true) wraps translucent/blended glyphs in a
+	// non-isolated knockout transparency group for the duration of the BT..ET text object.
+	if ts.in_text_obj && !ts.in_tk_group && gs.text_knockout &&
+	   eng.oc_hidden_depth == 0 && eng.ledger != nil && (has_fill || has_stroke) &&
+	   (gs.alpha_fill < 1.0 || gs.alpha_stroke < 1.0 || gs.blend_mode != .Normal) {
+		emit_ir_group_begin(eng, false, true, 1.0, .Normal, common.RECT_EMPTY)
+		ts.in_tk_group = true
+	}
+
 	pos := 0
 	for pos < len(raw) {
 		code, used := font.font_next_code(rf, raw[pos:])
@@ -869,7 +890,7 @@ _get_or_extract_glyph_path :: proc(
 	}
 
 	out := &eng.text_state.scratch_outline
-	ferr := font.font_extract_code_outline(rf, code, out, ppem, .Auto_Fallback, eng.fallbacks)
+	ferr := font.font_extract_code_outline(rf, code, out, ppem, .None, eng.fallbacks)
 	if ferr != .None {
 		eng.glyph_path_cache[key] = Cached_Glyph_Path{has_outline = false}
 		return {}, false
@@ -976,7 +997,7 @@ _try_emit_color_glyph :: proc(
 		out := &eng.text_state.scratch_outline
 		emitted_any := false
 		for layer in layers^ {
-			if font.font_extract_sfnt_gid_outline(sfnt_face, cff_face, has_cff, layer.gid, out, ppem, .Auto_Fallback) != .None {
+			if font.font_extract_sfnt_gid_outline(sfnt_face, cff_face, has_cff, layer.gid, out, ppem, .None) != .None {
 				continue
 			}
 			if len(out.segments) == 0 {

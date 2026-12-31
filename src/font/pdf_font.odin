@@ -2040,15 +2040,13 @@ _extract_simple_outline :: proc(
 			gid = _simple_cff_gid(rf, code)
 		}
 		cff_extract_glyph_outline(&rf.cff, gid, out) or_return
-		outline_transform(out, rf.cff.font_matrix)
-		outline_stem_darken(out, ppem)
+		outline_transform(out, cff_glyph_font_matrix(&rf.cff, gid))
 		return .None
 
 	case .CFF:
 		gid := _simple_cff_gid(rf, code)
 		cff_extract_glyph_outline(&rf.cff, gid, out) or_return
-		outline_transform(out, rf.cff.font_matrix)
-		outline_stem_darken(out, ppem)
+		outline_transform(out, cff_glyph_font_matrix(&rf.cff, gid))
 		return .None
 
 	case .Type1:
@@ -2126,8 +2124,7 @@ _extract_type0_outline :: proc(
 			}
 		}
 		cff_extract_glyph_outline(&rf.cff, gid, out) or_return
-		outline_transform(out, rf.cff.font_matrix)
-		outline_stem_darken(out, ppem)
+		outline_transform(out, cff_glyph_font_matrix(&rf.cff, gid))
 		return .None
 
 	case .CFF:
@@ -2140,8 +2137,7 @@ _extract_type0_outline :: proc(
 			gid = u16(cid)
 		}
 		cff_extract_glyph_outline(&rf.cff, gid, out) or_return
-		outline_transform(out, rf.cff.font_matrix)
-		outline_stem_darken(out, ppem)
+		outline_transform(out, cff_glyph_font_matrix(&rf.cff, gid))
 		return .None
 
 	case .Type1:
@@ -2188,8 +2184,7 @@ _extract_type0_outline :: proc(
 _extract_fallback_face_outline :: proc(face: ^Fallback_Face, gid: u16, out: ^Outline, ppem: f64) -> Font_Error {
 	if face.has_cff {
 		cff_extract_glyph_outline(&face.cff, gid, out) or_return
-		outline_transform(out, face.cff.font_matrix)
-		outline_stem_darken(out, ppem)
+		outline_transform(out, cff_glyph_font_matrix(&face.cff, gid))
 		return .None
 	}
 	sfnt_extract_glyph_outline(&face.sfnt, gid, out, ppem, .None) or_return
@@ -2384,8 +2379,7 @@ font_extract_sfnt_gid_outline :: proc(
 ) -> Font_Error {
 	if has_cff && cff_face != nil {
 		cff_extract_glyph_outline(cff_face, gid, out) or_return
-		outline_transform(out, cff_face.font_matrix)
-		outline_stem_darken(out, ppem)
+		outline_transform(out, cff_glyph_font_matrix(cff_face, gid))
 		return .None
 	}
 	if sfnt_face == nil || sfnt_face.units_per_em == 0 {

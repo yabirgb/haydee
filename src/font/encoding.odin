@@ -134,6 +134,12 @@ _single_glyph_name_to_runes :: proc(part: string, out: []rune) -> int {
 		return 1
 	}
 
+	// Standard Adobe Glyph List `afiiNNNNN` names (Cyrillic, Hebrew, Arabic, symbols).
+	if r, ok := _lookup_afii_name(part); ok {
+		out[0] = r
+		return 1
+	}
+
 	// AGL §2: `uniXXXX...` (strictly ASCII hex multiples of 4, non-surrogate).
 	if len(part) >= 7 && part[:3] == "uni" {
 		hex_part := part[3:]
@@ -260,6 +266,7 @@ CMap_Table :: struct {
 	is_identity:    bool,
 	codespaces:     [dynamic]Code_Space_Range,
 	cid_ranges:     [dynamic]CID_Range,
+	notdef_ranges:  [dynamic]CID_Range,
 	bf_ranges:      [dynamic]BF_Range,
 	cs_by_len:      [5]_Code_Space_Bucket,
 	cid_by_len:     [9]_CID_Bucket,
@@ -276,6 +283,7 @@ cmap_init_identity :: proc(cm: ^CMap_Table, vertical := false, allocator := cont
 	cm.is_identity = true
 	cm.codespaces = make([dynamic]Code_Space_Range, allocator)
 	cm.cid_ranges = make([dynamic]CID_Range, allocator)
+	cm.notdef_ranges = make([dynamic]CID_Range, allocator)
 	cm.bf_ranges = make([dynamic]BF_Range, allocator)
 	cm.bf_array_pool = make([dynamic][]u16, allocator)
 	for k in 0..<len(cm.cs_by_len) {
@@ -323,6 +331,7 @@ _cmap_init_empty :: proc(
 	cm.is_identity = is_identity
 	cm.codespaces = make([dynamic]Code_Space_Range, allocator)
 	cm.cid_ranges = make([dynamic]CID_Range, allocator)
+	cm.notdef_ranges = make([dynamic]CID_Range, allocator)
 	cm.bf_ranges = make([dynamic]BF_Range, allocator)
 	cm.bf_array_pool = make([dynamic][]u16, allocator)
 	for k in 0..<len(cm.cs_by_len) {
@@ -437,6 +446,7 @@ cmap_destroy :: proc(cm: ^CMap_Table) {
 	}
 	delete(cm.codespaces)
 	delete(cm.cid_ranges)
+	delete(cm.notdef_ranges)
 	delete(cm.bf_ranges)
 	for &b in cm.cs_by_len {
 		delete(b.items)
@@ -571,6 +581,16 @@ _cmap_parse_into :: proc(
 				_parse_cid_ranges(cm, &lex, count) or_return
 				prev_count = 0
 				continue
+			case "beginnotdefchar":
+				count := _last_u64(prev_tokens[:prev_count], 0)
+				_parse_notdef_chars(cm, &lex, count) or_return
+				prev_count = 0
+				continue
+			case "beginnotdefrange":
+				count := _last_u64(prev_tokens[:prev_count], 0)
+				_parse_notdef_ranges(cm, &lex, count) or_return
+				prev_count = 0
+				continue
 			case "beginbfchar":
 				count := _last_u64(prev_tokens[:prev_count], 0)
 				_parse_bf_chars(cm, &lex, count) or_return
@@ -654,6 +674,13 @@ cmap_next_cid :: proc "contextless" (cm: ^CMap_Table, input: []byte) -> (cid: u3
 			return r.start_cid + u32(delta), code_len, true
 		}
 		return 0, code_len, false
+	}
+	// ISO 32000-1 §9.7.6.2: fallback to notdefchar / notdefrange (constant CID, no increment).
+	for i := len(cm.notdef_ranges) - 1; i >= 0; i -= 1 {
+		nr := cm.notdef_ranges[i]
+		if int(nr.code_len) == code_len && code_val >= nr.lo && code_val <= nr.hi {
+			return nr.start_cid, code_len, true
+		}
 	}
 	return 0, code_len, false
 }
@@ -1012,6 +1039,56 @@ _parse_cid_ranges :: proc(cm: ^CMap_Table, lex: ^_CMap_Lexer, declared_count: u6
 				seq := cm.next_seq
 				cm.next_seq += 1
 				_, _ = append(&cm.cid_ranges, CID_Range{lo = lo, hi = hi, code_len = len1, start_cid = u32(t3.num), seq = seq})
+			}
+		}
+	}
+}
+
+@(private="file", require_results)
+_parse_notdef_chars :: proc(cm: ^CMap_Table, lex: ^_CMap_Lexer, declared_count: u64) -> Font_Error {
+	_ = declared_count
+	for {
+		t1 := _cmap_next_token(lex) or_return
+		if t1.kind == .EOF || (t1.kind == .Word && t1.text == "endnotdefchar") {
+			return .None
+		}
+		t2 := _cmap_next_token(lex) or_return
+		if t2.kind == .EOF || (t2.kind == .Word && t2.text == "endnotdefchar") {
+			return .None
+		}
+		if t1.kind == .Hex && t2.kind == .Number && t2.num >= 0 && t2.num <= i64(max(u32)) {
+			if code, clen, ok := _decode_hex_code_u64(t1.text); ok && len(cm.notdef_ranges) < MAX_CMAP_RANGES {
+				seq := cm.next_seq
+				cm.next_seq += 1
+				_, _ = append(&cm.notdef_ranges, CID_Range{lo = code, hi = code, code_len = clen, start_cid = u32(t2.num), seq = seq})
+			}
+		}
+	}
+}
+
+@(private="file", require_results)
+_parse_notdef_ranges :: proc(cm: ^CMap_Table, lex: ^_CMap_Lexer, declared_count: u64) -> Font_Error {
+	_ = declared_count
+	for {
+		t1 := _cmap_next_token(lex) or_return
+		if t1.kind == .EOF || (t1.kind == .Word && t1.text == "endnotdefrange") {
+			return .None
+		}
+		t2 := _cmap_next_token(lex) or_return
+		if t2.kind == .EOF || (t2.kind == .Word && t2.text == "endnotdefrange") {
+			return .None
+		}
+		t3 := _cmap_next_token(lex) or_return
+		if t3.kind == .EOF || (t3.kind == .Word && t3.text == "endnotdefrange") {
+			return .None
+		}
+		if t1.kind == .Hex && t2.kind == .Hex && t3.kind == .Number && t3.num >= 0 && t3.num <= i64(max(u32)) {
+			lo, len1, ok1 := _decode_hex_code_u64(t1.text)
+			hi, len2, ok2 := _decode_hex_code_u64(t2.text)
+			if ok1 && ok2 && len1 == len2 && lo <= hi && len(cm.notdef_ranges) < MAX_CMAP_RANGES {
+				seq := cm.next_seq
+				cm.next_seq += 1
+				_, _ = append(&cm.notdef_ranges, CID_Range{lo = lo, hi = hi, code_len = len1, start_cid = u32(t3.num), seq = seq})
 			}
 		}
 	}
@@ -1915,6 +1992,53 @@ _lookup_agl_or_dingbat :: proc "contextless" (name: string) -> (r: rune, ok: boo
 		} else {
 			hi = mid - 1
 		}
+	}
+	return 0, false
+}
+
+// Resolves standard Adobe Glyph List `afiiNNNNN` glyph names (Cyrillic, Hebrew, Arabic, common symbols).
+@(private="file", require_results)
+_lookup_afii_name :: proc "contextless" (name: string) -> (r: rune, ok: bool) {
+	if len(name) != 9 || name[:4] != "afii" {
+		return 0, false
+	}
+	num := u32(0)
+	for i in 4..<9 {
+		c := name[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		num = num * 10 + u32(c - '0')
+	}
+	switch {
+	case num >= 10017 && num <= 10022:
+		return rune(0x0410 + (num - 10017)), true // А..Е
+	case num == 10023:
+		return 0x0401, true // Ё
+	case num >= 10024 && num <= 10049:
+		return rune(0x0416 + (num - 10024)), true // Ж..Я
+	case num >= 10050 && num <= 10062:
+		// Extended Cyrillic uppercase (Ђ, Ѓ, Є, Ѕ, І, Ї, Ј, Љ, Њ, Ћ, Ќ, Ў, Џ)
+		ext_up := [13]rune{0x0402, 0x0403, 0x0404, 0x0405, 0x0406, 0x0407, 0x0408, 0x0409, 0x040A, 0x040B, 0x040C, 0x040E, 0x040F}
+		return ext_up[num - 10050], true
+	case num >= 10065 && num <= 10070:
+		return rune(0x0430 + (num - 10065)), true // а..е
+	case num == 10071:
+		return 0x0451, true // ё
+	case num >= 10072 && num <= 10097:
+		return rune(0x0436 + (num - 10072)), true // ж..я
+	case num >= 10098 && num <= 10110:
+		// Extended Cyrillic lowercase (ђ, ѓ, є, ѕ, і, ї, ј, љ, њ, ћ, ќ, ў, џ)
+		ext_lo := [13]rune{0x0452, 0x0453, 0x0454, 0x0455, 0x0456, 0x0457, 0x0458, 0x0459, 0x045A, 0x045B, 0x045C, 0x045E, 0x045F}
+		return ext_lo[num - 10098], true
+	case num == 10145:
+		return 0x0490, true // Ґ
+	case num == 10193:
+		return 0x0491, true // ґ
+	case num >= 57664 && num <= 57690:
+		return rune(0x05D0 + (num - 57664)), true // Hebrew א..ת
+	case num == 61352:
+		return 0x2116, true // №
 	}
 	return 0, false
 }
