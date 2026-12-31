@@ -82,7 +82,8 @@ Session_Image_Cache :: struct {
 	entries:          map[Image_Cache_Key]Cached_Image_Entry,
 	owned_samps:      [dynamic]^Image_Sampler_Ctx,
 	total_bytes:      int,
-	form_seen:        map[u64]int,
+	page_epoch:       u64,
+	form_last_epoch:  map[u64]u64,
 	form_entries:     map[Form_Raster_Key]^Image_Sampler_Ctx,
 	owned_form_samps: [dynamic]^Image_Sampler_Ctx,
 	form_total_bytes: int,
@@ -97,7 +98,8 @@ session_image_cache_init :: proc(c: ^Session_Image_Cache, allocator := context.a
 		allocator        = allocator,
 		entries          = make(map[Image_Cache_Key]Cached_Image_Entry, 32, allocator),
 		owned_samps      = make([dynamic]^Image_Sampler_Ctx, 0, 32, allocator),
-		form_seen        = make(map[u64]int, 16, allocator),
+		page_epoch       = 1,
+		form_last_epoch  = make(map[u64]u64, 16, allocator),
 		form_entries     = make(map[Form_Raster_Key]^Image_Sampler_Ctx, 16, allocator),
 		owned_form_samps = make([dynamic]^Image_Sampler_Ctx, 0, 16, allocator),
 	}
@@ -128,7 +130,8 @@ session_image_cache_clear :: proc(c: ^Session_Image_Cache) {
 	}
 	clear(&c.owned_form_samps)
 	clear(&c.form_entries)
-	clear(&c.form_seen)
+	clear(&c.form_last_epoch)
+	c.page_epoch = 1
 	c.form_total_bytes = 0
 }
 
@@ -142,7 +145,7 @@ session_image_cache_destroy :: proc(c: ^Session_Image_Cache) {
 	delete(c.entries)
 	delete(c.owned_form_samps)
 	delete(c.form_entries)
-	delete(c.form_seen)
+	delete(c.form_last_epoch)
 	c^ = {}
 }
 
@@ -3051,8 +3054,8 @@ push_form_xobject_frame :: proc(
 		}
 
 		// 2. Cross-Page Shared Form Raster Cache (e.g. pergamino /Al3 cenefa, headers, slide masters).
-		// On page 1 (seen == 1), execute normally (zero cold-page overhead). On page 2+ (seen >= 2),
-		// cache an exact pixel-aligned RGBA8 sprite in Session_Image_Cache and blit directly!
+		// Only activates when a Form XObject was already seen on a PREVIOUS page (page_epoch differs),
+		// so single-page documents (including hostile do_millon / grupos_diminutos) never hit this path.
 		if eng.session_image_cache != nil && len(eng.active_xobjects) == 0 &&
 		   abs(next_ctm.b) < 1e-6 && abs(next_ctm.c) < 1e-6 &&
 		   px_w >= 8.0 && px_h >= 8.0 {
@@ -3060,11 +3063,14 @@ push_form_xobject_frame :: proc(
 			tex_h := int(math.round(px_h))
 			if tex_w > 0 && tex_h > 0 && tex_w * tex_h <= 2_000_000 {
 				sc := eng.session_image_cache
-				seen := sc.form_seen[ref_key] + 1
-				sc.form_seen[ref_key] = seen
+				last_ep := sc.form_last_epoch[ref_key]
+				cross_page := last_ep != 0 && last_ep != sc.page_epoch
+				if last_ep == 0 {
+					sc.form_last_epoch[ref_key] = sc.page_epoch
+				}
 				skey := Form_Raster_Key{ref_key = ref_key, tex_w = tex_w, tex_h = tex_h, color_key = col_key}
 				cached_sess, hit_sess := sc.form_entries[skey]
-				if !hit_sess && seen >= 2 && len(sc.owned_form_samps) < SESSION_FORM_CACHE_MAX_ENTRIES {
+				if !hit_sess && cross_page && len(sc.owned_form_samps) < SESSION_FORM_CACHE_MAX_ENTRIES {
 					need_bytes := tex_w * tex_h * 4
 					if sc.form_total_bytes + need_bytes <= SESSION_FORM_CACHE_MAX_BYTES {
 						px_u8, saw_non_norm, is_empty, ok_sc := render_form_offscreen_rgba(

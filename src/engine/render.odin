@@ -70,6 +70,7 @@ session_render_page :: proc(
 		session_image_cache_clear(&s.image_cache)
 		s.last_doc = doc
 	}
+	s.image_cache.page_epoch += 1
 	return _render_page_impl(doc, page, fb, opts, &s.font_cache, &s.fallbacks, &s.image_cache, s.allocator)
 }
 
