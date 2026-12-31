@@ -443,13 +443,23 @@ lex_number_or_keyword :: proc(l: ^Lexer, start: i64, allocator := context.alloca
 	// Scan regular chars into fixed stack buffer to inspect whether it's a valid PDF number.
 	raw: [MAX_NUMBER_LEN]u8 = ---
 	raw_len := 0
+	has_dot := false
 	scan := l.pos
 	for scan < l.limit {
 		b, ok := lexer_peek_byte_at(l, scan)
 		if !ok || !is_pdf_regular(b) {
 			break
 		}
+		if b == '.' {
+			has_dot = true
+		}
 		if raw_len >= MAX_NUMBER_LEN {
+			// Real numbers with excess fractional digits (e.g. 400k-digit /Pi in filled-background):
+			// ignore trailing fractional digits beyond MAX_NUMBER_LEN since f64 precision is ~17 digits.
+			if has_dot && b >= '0' && b <= '9' {
+				scan += 1
+				continue
+			}
 			return Token{}, .Integer_Overflow
 		}
 		raw[raw_len] = b
@@ -465,6 +475,18 @@ lex_number_or_keyword :: proc(l: ^Lexer, start: i64, allocator := context.alloca
 			return Token{kind = .Int, int_val = iv, offset = start}, .None
 		}
 		return Token{kind = .Real, real_val = rv, offset = start}, .None
+	}
+	// Tolerate missing whitespace before `endobj` glued onto a number (e.g. `55endobj` in bug1011159).
+	if raw_len > 6 && s[raw_len - 6:] == "endobj" {
+		prefix := s[:raw_len - 6]
+		pkind, piv, prv, perr := parse_pdf_number(prefix)
+		if perr == .None {
+			l.pos = start + i64(raw_len - 6)
+			if pkind == .Int {
+				return Token{kind = .Int, int_val = piv, offset = start}, .None
+			}
+			return Token{kind = .Real, real_val = prv, offset = start}, .None
+		}
 	}
 	if num_err == .Integer_Overflow || num_err == .Invalid_Number {
 		// Check if it genuinely looked like a number (digits/sign/dot only) vs keyword (e.g. .notdef in PS).

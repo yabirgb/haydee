@@ -113,7 +113,15 @@ compute_page_dimensions :: proc(page: ^pdf.Page_Info, opts: Page_Render_Options)
 	raw_box := page.crop_box if page.has_explicit_crop_box || page.has_media_box else [4]f64{0, 0, 612, 792}
 	box := gfx.rect_normalize(gfx.Rect_F64{raw_box[0], raw_box[1], raw_box[2], raw_box[3]})
 	if gfx.rect_is_empty(box) {
-		return {}, false
+		if page.has_media_box {
+			mb := gfx.rect_normalize(gfx.Rect_F64{page.media_box[0], page.media_box[1], page.media_box[2], page.media_box[3]})
+			if !gfx.rect_is_empty(mb) {
+				box = mb
+			}
+		}
+		if gfx.rect_is_empty(box) {
+			box = gfx.Rect_F64{0, 0, 612, 792}
+		}
 	}
 
 	user_unit := 1.0

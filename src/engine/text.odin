@@ -1159,9 +1159,12 @@ _exec_type3_glyph :: proc(
 
 	eng.total_type3_calls += 1
 	eng.type3_depth += 1
+	saved_d1 := eng.in_type3_d1
+	eng.in_type3_d1 = false
 	append(&eng.active_type3, Type3_Active_Key{rf = rf, code = code})
 	defer {
 		pop(&eng.active_type3)
+		eng.in_type3_d1 = saved_d1
 		eng.type3_depth -= 1
 	}
 

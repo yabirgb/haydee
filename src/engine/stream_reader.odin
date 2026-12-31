@@ -304,6 +304,7 @@ csr_open_next_stream :: proc(r: ^Content_Stream_Reader) -> bool {
 					flate_cap,
 					.Zlib,
 					r.allocator,
+					ignore_checksum = true,
 				)
 				if ferr == .None {
 					r.flate_cs = codec.flate_stream(&r.flate_dec)
@@ -934,6 +935,9 @@ token_to_pdf_object :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -> 
 					val = iv
 				} else if nk == 2 {
 					val = rv
+				} else if w == "-" || w == "+" || w == "." {
+					// Degenerate zero-digit number token inside array (e.g. bug1953099 `-(e)` in TJ)
+					val = f64(0.0)
 				} else {
 					return nil, false
 				}
@@ -1193,8 +1197,10 @@ csr_read_inline_image :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -
 		return {}, false
 	}
 
-	// Single whitespace byte after ID (ISO 32000-1 §8.9.7)
+	// Single whitespace byte (or CRLF for filtered streams, e.g. bug1065245) after ID (ISO 32000-1 §8.9.7)
+	saw_cr := false
 	if ws, ok_ws := csr_peek_byte(r); ok_ws && is_pdf_ws(ws) {
+		saw_cr = (ws == '\r')
 		_, _ = csr_next_byte(r)
 	}
 
@@ -1203,6 +1209,11 @@ csr_read_inline_image :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -
 	img.dict = pdf.Dict{entries = ent_slice}
 
 	_, has_filter := pdf.dict_get(img.dict, "Filter")
+	if has_filter && saw_cr {
+		if nb, ok_nb := csr_peek_byte(r); ok_nb && nb == '\n' {
+			_, _ = csr_next_byte(r)
+		}
+	}
 	if !has_filter {
 		exp_bytes, ok_exp := inline_expected_uncompressed_bytes(r.doc, img.dict)
 		if !ok_exp {
@@ -1584,6 +1595,9 @@ csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator
 					val = iv
 				} else if nk == 2 {
 					val = rv
+				} else if w == "-" || w == "+" || w == "." {
+					// Degenerate zero-digit number token inside array (e.g. bug1953099 `-(e)` in TJ)
+					val = f64(0.0)
 				} else {
 					r.in_long_array = false
 					return {}, false, false

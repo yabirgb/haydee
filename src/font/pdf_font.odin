@@ -744,9 +744,11 @@ _resolve_simple_font :: proc(
 	// Parse bounded /Widths array (ISO 32000-1 §9.6.2, capped against `cadena_repetida`)
 	_parse_simple_widths(doc, font_dict, rf, allocator)
 
-	// Parse embedded font program (/FontFile, /FontFile2, /FontFile3)
+	// Parse embedded font program (/FontFile, /FontFile2, /FontFile3).
+	// If the embedded font stream is corrupt/unparseable, fall back to a substitute font
+	// rather than dropping all text on the page.
 	if has_fd {
-		_load_embedded_font_from_descriptor(doc, fd_dict, owner_ref, rf, allocator) or_return
+		_ = _load_embedded_font_from_descriptor(doc, fd_dict, owner_ref, rf, allocator)
 	}
 
 	if rf.embedded_kind == .None {

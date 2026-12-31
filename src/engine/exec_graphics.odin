@@ -260,6 +260,7 @@ Engine_Context :: struct {
 	active_patterns:    [dynamic]pdf.Obj_Ref,
 	active_type3:       [dynamic]Type3_Active_Key,
 	type3_depth:        int,
+	in_type3_d1:        bool,
 	total_type3_calls:  int,
 
 	path_builder:       raster.Path_Builder,
@@ -3775,7 +3776,9 @@ decode_image_to_sampler :: proc(
 			defer delete(jbmp.data, context.temp_allocator)
 			return pack_decoded_bytes_to_sampler(eng, jbmp.width, jbmp.height, 1, 1, dst_w, dst_h, jbmp.data, cs, decode_arr, im_mask, dict, owner, ctm, depth)
 		case .JPXDecode:
-			jres, jerr := codec.decode_jpx(term_src, max_buf * 2, term_spec.params.jpx, context.temp_allocator)
+			// JP2 `pclr` palettes can expand 1-comp 4-bit indexed images into 3/4-comp 8-bit RGB/RGBA.
+			jpx_budget := min(max(max_buf * 8, dec_w * dec_h * 4), 128 * 1024 * 1024)
+			jres, jerr := codec.decode_jpx(term_src, jpx_budget, term_spec.params.jpx, context.temp_allocator)
 			if jerr != .None || jres.width <= 0 || jres.height <= 0 || jres.channels < 1 || jres.channels > gfx.MAX_COLOR_COMPONENTS {
 				return nil, false, false
 			}
@@ -4975,6 +4978,17 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 		pending_form_stm: pdf.Stream_Ref
 		pending_form_owner: pdf.Obj_Ref
 
+		// ISO 32000-1 §9.6.5: inside a Type 3 glyph after `d1`, colour operators shall be ignored.
+		if eng.in_type3_d1 {
+			switch op {
+			case "g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN":
+				clear(&f.operands)
+				virtual.arena_temp_end(f.tok_mark)
+				f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
+				continue
+			}
+		}
+
 		switch op {
 		case "BX":
 			f.bx_depth += 1
@@ -5340,8 +5354,13 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 			}
 
 		// Type 3 glyph metrics declarations
-		case "d0", "d1":
-			// Consumed cleanly; CharProc inherits graphics state colors from outer text state.
+		case "d0":
+			// Colored Type 3 glyph: inherits outer colors and allows color operators.
+		case "d1":
+			// Uncolored Type 3 glyph (ISO 32000-1 §9.6.5): ignore subsequent color operators.
+			if eng.type3_depth > 0 {
+				eng.in_type3_d1 = true
+			}
 
 		// Text operators
 		case:

@@ -217,11 +217,26 @@ decode_flate_hint :: proc(input: []u8, max_output_bytes: i64, size_hint: i64, ex
 	}
 	err := deflate.decompress_zlib(&dyn, input, expected_param, opts, allocator)
 	if err != nil {
-		delete(dyn)
-		if err == compress.General_Error.Output_Too_Short {
-			return nil, .Budget_Exceeded
+		if err == compress.General_Error.Checksum_Failed && len(dyn) > 0 {
+			// Real-world PDFs frequently have corrupt Adler-32 trailers on valid DEFLATE streams.
+		} else if len(input) > 2 && (input[0] & 0x0F) == 8 && ((u16(input[0]) << 8) | u16(input[1])) % 31 == 0 {
+			// Fallback to raw DEFLATE (skips 2-byte zlib header and ignores corrupt Adler-32 / non-32K window).
+			clear(&dyn)
+			rerr := deflate.decompress_raw(&dyn, input[2:], expected_param, opts, allocator)
+			if rerr != nil {
+				delete(dyn)
+				if rerr == compress.General_Error.Output_Too_Short {
+					return nil, .Budget_Exceeded
+				}
+				return nil, .Decompress_Error
+			}
+		} else {
+			delete(dyn)
+			if err == compress.General_Error.Output_Too_Short {
+				return nil, .Budget_Exceeded
+			}
+			return nil, .Decompress_Error
 		}
-		return nil, .Decompress_Error
 	}
 	if i64(len(dyn)) > max_output_bytes {
 		delete(dyn)

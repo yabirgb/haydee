@@ -292,6 +292,7 @@ parse_single_filter_spec :: proc(
 		max_output_bytes = -1,
 	}
 	spec.params.allow_missing_eod = true
+	spec.params.flate.ignore_checksum = true
 
 	pdict: pdf.Dict
 	got_dict := false

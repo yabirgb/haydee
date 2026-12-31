@@ -81,8 +81,9 @@ LZW_Params :: struct {
 }
 
 Flate_Params :: struct {
-	format:    Flate_Format,
-	predictor: Predictor_Params,
+	format:          Flate_Format,
+	predictor:       Predictor_Params,
+	ignore_checksum: bool,
 }
 
 CCITT_Params :: struct {
@@ -569,7 +570,7 @@ decode_pipeline :: proc(
 			if pred_p.predictor > 1 {
 				raw_limit = _predictor_raw_budget(stage_limit, pred_p) or_return
 			}
-			if ferr := flate_init(&st.flate, cur_reader, raw_limit, spec.params.flate.format, allocator); ferr != .None {
+			if ferr := flate_init(&st.flate, cur_reader, raw_limit, spec.params.flate.format, allocator, spec.params.flate.ignore_checksum); ferr != .None {
 				for j in 0 ..< i {
 					if stages[j].cs.last_err != .None {
 						return nil, stages[j].cs.last_err

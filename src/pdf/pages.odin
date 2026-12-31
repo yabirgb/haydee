@@ -433,7 +433,32 @@ parse_rect_from_lexer :: proc(doc: ^Document, l: ^Lexer) -> (rect: [4]f64, err: 
 		}
 		v: f64
 		if tn.kind == .Int {
-			v = f64(tn.int_val)
+			// Check if this element is an indirect reference `N G R` (e.g. issue7872).
+			saved := l.pos
+			saved_cnt := l.token_count
+			resolved_ref := false
+			t_g, eg := lexer_next_token_stack(l, scratch[:])
+			if eg == .None && t_g.kind == .Int && t_g.int_val >= 0 && t_g.int_val <= 65535 {
+				t_r, er := lexer_next_token_stack(l, scratch[:])
+				if er == .None && t_r.kind == .Keyword && t_r.text == "R" && tn.int_val >= 0 && tn.int_val <= i64(max(u32)) {
+					ro, rerr := resolve_object(doc, Obj_Ref{num = u32(tn.int_val), gen = u16(t_g.int_val)}, context.temp_allocator)
+					if rerr != .None {
+						return {}, rerr
+					}
+					defer free_object(&ro, context.temp_allocator)
+					rv, ok_rv := obj_as_f64(ro)
+					if !ok_rv {
+						return {}, .Invalid_Page_Attribute
+					}
+					v = rv
+					resolved_ref = true
+				}
+			}
+			if !resolved_ref {
+				l.pos = saved
+				l.token_count = saved_cnt
+				v = f64(tn.int_val)
+			}
 		} else if tn.kind == .Real {
 			v = tn.real_val
 		} else {
@@ -500,7 +525,21 @@ parse_rect_obj :: proc(doc: ^Document, obj: Object) -> (rect: [4]f64, err: Error
 		return {}, .Invalid_Page_Attribute
 	}
 	for i := 0; i < 4; i += 1 {
-		v, ok := obj_as_f64(arr.items[i])
+		item := arr.items[i]
+		if iref, is_iref := item.(Obj_Ref); is_iref {
+			ro, rerr := resolve_object(doc, iref, context.temp_allocator)
+			if rerr != .None {
+				return {}, rerr
+			}
+			defer free_object(&ro, context.temp_allocator)
+			v, ok := obj_as_f64(ro)
+			if !ok || is_nan_or_inf(v) {
+				return {}, .Invalid_Page_Attribute
+			}
+			rect[i] = v
+			continue
+		}
+		v, ok := obj_as_f64(item)
 		if !ok || is_nan_or_inf(v) {
 			return {}, .Invalid_Page_Attribute
 		}

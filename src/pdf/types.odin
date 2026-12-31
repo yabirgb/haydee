@@ -393,6 +393,12 @@ XRef_Stream_Range :: struct {
 XRef_Section_Kind :: enum u8 {
 	Classic,
 	Stream,
+	Recovered,
+}
+
+Recovered_XRef_Entry :: struct {
+	obj_num: u32,
+	entry:   XRef_Entry,
 }
 
 XRef_Section :: struct {
@@ -404,6 +410,8 @@ XRef_Section :: struct {
 	stm_data:    []u8,
 	w:           [3]u8,
 	stride:      int,
+	// For Recovered full-file scan (sorted by obj_num)
+	recovered:   []Recovered_XRef_Entry,
 	// Companion /XRefStm index into doc.xref_sections (-1 if none)
 	xref_stm_idx: int,
 }

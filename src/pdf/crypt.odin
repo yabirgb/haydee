@@ -188,14 +188,14 @@ crypt_init_from_dict :: proc(
 		return {}, .Invalid_Encryption_Dict
 	}
 	p_val, ok_p := dict_get_int(encrypt_dict, "P")
-	if !ok_p || p_val < i64(min(i32)) || p_val > i64(max(i32)) {
+	if !ok_p || p_val < i64(min(i32)) || p_val > i64(max(u32)) {
 		return {}, .Invalid_Encryption_Dict
 	}
 
 	sh.enabled = true
 	sh.v = i32(v_val)
 	sh.r = i32(r_val)
-	sh.p = i32(p_val)
+	sh.p = i32(u32(p_val)) if p_val > i64(max(i32)) else i32(p_val)
 	sh.encrypt_metadata = true
 	if em, ok_em := dict_get_bool(encrypt_dict, "EncryptMetadata"); ok_em {
 		sh.encrypt_metadata = em

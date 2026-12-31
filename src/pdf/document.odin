@@ -99,12 +99,26 @@ open_internal :: proc(doc: ^Document) -> (Document, Error) {
 	doc.pdf_minor = minor
 
 	startxref_off, sx_err := find_startxref(&doc.src)
+	xref_failed_err: Error = .None
 	if sx_err != .None {
-		return {}, sx_err
+		xref_failed_err = sx_err
+	} else if xref_err := load_xref_chain(doc, startxref_off); xref_err != .None {
+		xref_failed_err = xref_err
 	}
 
-	if xref_err := load_xref_chain(doc, startxref_off); xref_err != .None {
-		return {}, xref_err
+	used_recovery := false
+	if xref_failed_err != .None {
+		// Only attempt full-file scan recovery for structural/corrupt XRef errors
+		// (not intentional loop/depth/overlap/budget limits).
+		can_recover := xref_failed_err == .Invalid_StartXRef ||
+		               xref_failed_err == .Invalid_XRef ||
+		               xref_failed_err == .Decompress_Error ||
+		               xref_failed_err == .Stream_Out_Of_Bounds ||
+		               xref_failed_err == .Unexpected_EOF
+		if !can_recover || !recover_xref_from_scan(doc) {
+			return {}, xref_failed_err
+		}
+		used_recovery = true
 	}
 
 	if init_err := init_security_from_trailer(doc); init_err != .None {
@@ -119,24 +133,33 @@ open_internal :: proc(doc: ^Document) -> (Document, Error) {
 	// Resolve /Root catalog -> /Pages root ref and /Count in O(1) memory!
 	root_ref, has_root := dict_get_ref(doc.trailer, "Root")
 	if !has_root {
-		return {}, .Invalid_Catalog
+		return {}, xref_failed_err if used_recovery else .Invalid_Catalog
 	}
 	doc.root_ref = root_ref
 
 	active: [MAX_INDIRECT_DEPTH]Obj_Ref
 	cat_obj, cat_err := resolve_object_internal(doc, root_ref, active[:0], context.temp_allocator)
 	if cat_err != .None {
-		return {}, cat_err
+		if !used_recovery && recover_xref_from_scan(doc) {
+			used_recovery = true
+			if rr, hr := dict_get_ref(doc.trailer, "Root"); hr {
+				doc.root_ref = rr
+				cat_obj, cat_err = resolve_object_internal(doc, rr, active[:0], context.temp_allocator)
+			}
+		}
+		if cat_err != .None {
+			return {}, xref_failed_err if (used_recovery && xref_failed_err != .None) else cat_err
+		}
 	}
 	defer free_object(&cat_obj, context.temp_allocator)
 
 	cat_dict, cat_is_dict := cat_obj.(Dict)
 	if !cat_is_dict {
-		return {}, .Invalid_Catalog
+		return {}, xref_failed_err if (used_recovery && xref_failed_err != .None) else .Invalid_Catalog
 	}
 	pages_ref, has_pages := dict_get_ref(cat_dict, "Pages")
 	if !has_pages {
-		return {}, .Invalid_Catalog
+		return {}, xref_failed_err if (used_recovery && xref_failed_err != .None) else .Invalid_Catalog
 	}
 	doc.pages_root = pages_ref
 
@@ -209,6 +232,13 @@ init_security_from_trailer :: proc(doc: ^Document) -> Error {
 		return sh_err
 	}
 	doc.security = sh
+
+	if sh.stm_method == .None && sh.str_method == .None {
+		// Document content/strings are unencrypted (e.g. /StmF /Identity, /StrF /Identity, /AuthEvent /EFOpen):
+		// ISO 32000-1 §7.6.1 permits opening without authentication.
+		doc.security.enabled = false
+		return .None
+	}
 
 	auth_ok, auth_err := crypt_authenticate(&doc.security, doc.opts.password)
 	if auth_err != .None {

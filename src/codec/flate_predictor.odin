@@ -22,6 +22,7 @@ Flate_Decoder :: struct {
 	budget:           Output_Budget,
 	format:           Flate_Format,
 	allocator:        runtime.Allocator,
+	ignore_checksum:  bool,
 	initialized:      bool,
 	eof:              bool,
 	deflate_done:     bool,
@@ -37,16 +38,18 @@ flate_init :: proc(
 	max_output_bytes: int,
 	format := Flate_Format.Zlib,
 	allocator := context.allocator,
+	ignore_checksum := false,
 ) -> Error {
 	if d == nil {
 		return .Invalid_Options
 	}
 	b := budget_init(max_output_bytes) or_return
 	d^ = {
-		src       = src,
-		budget    = b,
-		format    = format,
-		allocator = allocator,
+		src             = src,
+		budget          = b,
+		format          = format,
+		allocator       = allocator,
+		ignore_checksum = ignore_checksum,
 	}
 
 	z_ctx, cerr := compress.init_context_from_stream(src, allocator = allocator)
@@ -201,7 +204,12 @@ flate_read :: proc(d: ^Flate_Decoder, dst: []u8) -> (written: int, eof: bool, er
 				d.eof = true
 				return written, true, .None
 			}
-			return written, false, _map_deflate_err(rerr)
+			merr := _map_deflate_err(rerr)
+			if merr == .Checksum_Failed && d.ignore_checksum {
+				d.eof = true
+				return written, true, .None
+			}
+			return written, false, merr
 		}
 		if n == 0 && want > 0 {
 			// Avoid spinning if reader_read produced 0 bytes without EOF or error.
@@ -236,7 +244,7 @@ decode_flate :: proc(
 
 	if pred_p.predictor <= 1 {
 		d: Flate_Decoder
-		flate_init(&d, reader, max_output_bytes, params.format, allocator) or_return
+		flate_init(&d, reader, max_output_bytes, params.format, allocator, params.ignore_checksum) or_return
 		cs := flate_stream(&d)
 		defer codec_stream_destroy(&cs)
 		return decode_stream_to_bytes(&cs, max_output_bytes, min(len(src) * 4, 64 * 1024), allocator)
@@ -244,7 +252,7 @@ decode_flate :: proc(
 
 	raw_limit := _predictor_raw_budget(max_output_bytes, pred_p) or_return
 	d: Flate_Decoder
-	flate_init(&d, reader, raw_limit, params.format, allocator) or_return
+	flate_init(&d, reader, raw_limit, params.format, allocator, params.ignore_checksum) or_return
 	flate_cs := flate_stream(&d)
 	defer codec_stream_destroy(&flate_cs)
 
