@@ -749,14 +749,23 @@ stroke_polyline_segments :: proc(
 		return
 	}
 
-	// Build non-degenerate segments
+	// Build non-degenerate segments (stack-allocated for small polylines like rectangles/quads
+	// to avoid leaking millions of temp_allocator slices in giant multi-subpath strokes like abismo).
 	Segment :: struct {
 		p0, p1: gfx.Vec2,
 		u:      gfx.Vec2, // unit tangent
 		n:      gfx.Vec2, // left normal (-u.y, u.x)
 	}
-	segs := make([dynamic]Segment, 0, seg_count, context.temp_allocator)
-	defer delete(segs)
+	segs_stack: [32]Segment
+	segs_heap: [dynamic]Segment
+	use_heap_segs := seg_count > len(segs_stack)
+	if use_heap_segs {
+		segs_heap = make([dynamic]Segment, 0, seg_count, context.allocator)
+	}
+	defer if use_heap_segs {
+		delete(segs_heap)
+	}
+	n_segs_stack := 0
 
 	for i in 0..<seg_count {
 		a := pts[i]
@@ -770,13 +779,20 @@ stroke_polyline_segments :: proc(
 		inv_l := 1.0 / len_ab
 		ux := dx * inv_l
 		uy := dy * inv_l
-		append(&segs, Segment{
+		seg := Segment{
 			p0 = a,
 			p1 = b,
 			u  = gfx.Vec2{ux, uy},
 			n  = gfx.Vec2{-uy, ux},
-		})
+		}
+		if use_heap_segs {
+			append(&segs_heap, seg)
+		} else {
+			segs_stack[n_segs_stack] = seg
+			n_segs_stack += 1
+		}
 	}
+	segs := segs_heap[:] if use_heap_segs else segs_stack[:n_segs_stack]
 
 	if len(segs) == 0 {
 		// Degenerate zero-length subpath -> round cap produces disk per ISO 8.5.3.2
@@ -1214,7 +1230,8 @@ flatten_stroke_with_dot_cov :: proc(
 		return gfx.matrix_transform_point(m, p) if dev else p
 	}
 
-	sub_pts := make([dynamic]gfx.Vec2, 0, 64, context.temp_allocator)
+	sub_pts_alloc := context.allocator if len(path.verbs) >= 16_384 else context.temp_allocator
+	sub_pts := make([dynamic]gfx.Vec2, 0, 64, sub_pts_alloc)
 	defer delete(sub_pts)
 	has_seg_or_close := false
 

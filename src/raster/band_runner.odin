@@ -2487,6 +2487,21 @@ render_soa_parallel :: proc(
 	if n_threads <= 0 {
 		n_threads = clamp(os.get_processor_core_count(), 1, 16)
 	}
+	// Cap concurrency on extreme single-path edge counts (e.g. ovillo 1M+ edges, abismo 4M-verb grid)
+	// to bound per-worker peak RSS.
+	if cfg.thread_count <= 0 && n_threads > 2 {
+		max_verbs := 0
+		for &d in cold.draws {
+			if len(d.path.verbs) > max_verbs {
+				max_verbs = len(d.path.verbs)
+			}
+		}
+		if max_verbs >= 2_000_000 {
+			n_threads = min(n_threads, 2)
+		} else if max_verbs >= 100_000 {
+			n_threads = min(n_threads, 4)
+		}
+	}
 	n_threads = min(n_threads, total_bands)
 
 	pat_cache: Pattern_Measure_Cache

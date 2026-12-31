@@ -358,7 +358,7 @@ sort_dense_crossings_radix :: proc(s: #soa[]Dense_Crossing, tmp_buf: ^#soa[dynam
 
 @(private)
 eval_subscanline_1d_fast :: proc(
-	dense_edges: #soa[]Dense_Edge,
+	dense_edges: #soa[]Row_Active_Edge,
 	y_sub: f64,
 	weight: f64,
 	rule: Fill_Rule,
@@ -370,6 +370,9 @@ eval_subscanline_1d_fast :: proc(
 	radix_tmp: ^#soa[dynamic]Dense_Crossing,
 	px_meta: []int, // length 5 * vw + 1: offsets[vw+1], cursors[vw], pos[vw], neg[vw], net[vw]
 ) {
+	if cap(crossings) < len(dense_edges) {
+		reserve(crossings, len(dense_edges))
+	}
 	resize(crossings, len(dense_edges))
 	cross_buf := crossings[:]
 	n_cross := 0
@@ -520,7 +523,6 @@ rasterize_dense_row_fallback :: proc(
 	vw: int,
 	scratch: ^Scanline_Scratch,
 	out_cov: []f32,
-	dense_edges: ^#soa[dynamic]Dense_Edge,
 	crossings: ^#soa[dynamic]Dense_Crossing,
 	sorted: ^#soa[dynamic]Dense_Crossing,
 	radix_tmp: ^#soa[dynamic]Dense_Crossing,
@@ -531,19 +533,8 @@ rasterize_dense_row_fallback :: proc(
 	mem.zero_slice(acc)
 
 	n_re := len(row_edges)
-	resize(dense_edges, n_re)
-	re_x0 := row_edges.x0[:n_re]
 	re_y0 := row_edges.y0[:n_re]
 	re_y1 := row_edges.y1[:n_re]
-	re_sl := row_edges.slope[:n_re]
-	re_dr := row_edges.dir[:n_re]
-	for ri in 0..<n_re {
-		dense_edges.x0[ri] = re_x0[ri]
-		dense_edges.y0[ri] = re_y0[ri]
-		dense_edges.y1[ri] = re_y1[ri]
-		dense_edges.slope[ri] = re_sl[ri]
-		dense_edges.dir[ri] = re_dr[ri]
-	}
 
 	if n_re <= DENSE_EXACT_EDGE_THRESHOLD {
 		clear(ys)
@@ -568,7 +559,7 @@ rasterize_dense_row_fallback :: proc(
 			cur_y := ys[i]
 			slab_h := cur_y - prev_y
 			if slab_h > 1e-13 {
-				eval_subscanline_1d_fast(dense_edges[:], 0.5 * (prev_y + cur_y), slab_h, rule, vx0, vw, acc, crossings, sorted, radix_tmp, offsets)
+				eval_subscanline_1d_fast(row_edges, 0.5 * (prev_y + cur_y), slab_h, rule, vx0, vw, acc, crossings, sorted, radix_tmp, offsets)
 				prev_y = cur_y
 			}
 		}
@@ -576,7 +567,7 @@ rasterize_dense_row_fallback :: proc(
 		w := 1.0 / f64(DENSE_SUBSCANLINES)
 		for s in 0..<DENSE_SUBSCANLINES {
 			y_sub := row_y0 + (f64(s) + 0.5) * w
-			eval_subscanline_1d_fast(dense_edges[:], y_sub, w, rule, vx0, vw, acc, crossings, sorted, radix_tmp, offsets)
+			eval_subscanline_1d_fast(row_edges, y_sub, w, rule, vx0, vw, acc, crossings, sorted, radix_tmp, offsets)
 		}
 	}
 
@@ -921,22 +912,32 @@ rasterize_band_edges_window :: proc(
 
 	use_aet := len(edges) > 64 && vh > 1
 
-	row_edges := &scratch.row_edges
+	// Avoid growing scratch.row_edges inside the worker's virtual.Arena on extreme paths (e.g. ovillo 1M edges).
+	use_heap_re := len(edges) > 4096
+	heap_row_edges: #soa[dynamic]Row_Active_Edge
+	if use_heap_re {
+		heap_row_edges = make(#soa[dynamic]Row_Active_Edge, 0, min(len(edges), 16384), context.allocator)
+	}
+	defer if use_heap_re {
+		delete(heap_row_edges)
+	}
+	row_edges := &heap_row_edges if use_heap_re else &scratch.row_edges
 	clear(row_edges)
 
 	dense_inited := false
-	dense_edges: #soa[dynamic]Dense_Edge
 	dense_crossings: #soa[dynamic]Dense_Crossing
 	dense_sorted: #soa[dynamic]Dense_Crossing
 	radix_tmp: #soa[dynamic]Dense_Crossing
 	dense_offsets: []int
 	dense_ys: [dynamic]f64
+	// For huge edge counts (>4096), allocate dense scratch on heap so virtual.Arena
+	// does not retain 2x doubling high-water marks across workers.
+	dense_alloc := context.allocator if len(edges) > 4096 else context.temp_allocator
 	defer if dense_inited {
-		delete(dense_edges)
 		delete(dense_crossings)
 		delete(dense_sorted)
 		delete(radix_tmp)
-		delete(dense_offsets, context.temp_allocator)
+		delete(dense_offsets, dense_alloc)
 		delete(dense_ys)
 	}
 
@@ -1121,15 +1122,14 @@ rasterize_band_edges_window :: proc(
 				}
 			} else {
 				if !dense_inited {
-					dense_edges = make(#soa[dynamic]Dense_Edge, 0, 0, context.temp_allocator)
-					dense_crossings = make(#soa[dynamic]Dense_Crossing, 0, 128, context.temp_allocator)
-					dense_sorted = make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
-					radix_tmp = make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
-					dense_offsets = make([]int, 5 * vw + 1, context.temp_allocator)
-					dense_ys = make([dynamic]f64, 0, 96, context.temp_allocator)
+					dense_crossings = make(#soa[dynamic]Dense_Crossing, 0, min(max(n_re, 128), len(edges)), dense_alloc)
+					dense_sorted = make(#soa[dynamic]Dense_Crossing, 0, 0, dense_alloc)
+					radix_tmp = make(#soa[dynamic]Dense_Crossing, 0, 0, dense_alloc)
+					dense_offsets = make([]int, 5 * vw + 1, dense_alloc)
+					dense_ys = make([dynamic]f64, 0, 96, dense_alloc)
 					dense_inited = true
 				}
-				rasterize_dense_row_fallback(row_edges[:], row_y0, row_y1, rule, vx0 + dense_x0, dense_x1 - dense_x0, scratch, row_out[dense_x0:dense_x1], &dense_edges, &dense_crossings, &dense_sorted, &radix_tmp, dense_offsets, &dense_ys)
+				rasterize_dense_row_fallback(row_edges[:], row_y0, row_y1, rule, vx0 + dense_x0, dense_x1 - dense_x0, scratch, row_out[dense_x0:dense_x1], &dense_crossings, &dense_sorted, &radix_tmp, dense_offsets, &dense_ys)
 			}
 			}
 		}

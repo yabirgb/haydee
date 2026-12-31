@@ -2118,7 +2118,7 @@ engine_maybe_flush_ledger :: proc(eng: ^Engine_Context) {
 	if len(eng.eng_frames) > 0 && eng.eng_frames[len(eng.eng_frames) - 1].smask_id != 0 {
 		return
 	}
-	if eng.ledger.prim_count < 1_500_000 && common.page_ir_arena_used(eng.ledger.arena) < 128 * mem.Megabyte {
+	if eng.ledger.prim_count < 200_000 && common.page_ir_arena_used(eng.ledger.arena) < 24 * mem.Megabyte {
 		return
 	}
 	_ = eng.flush_fn(eng.flush_ctx)
@@ -4789,7 +4789,12 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 		emit_ir_clip_cmd(eng, p, ir.Fill_Rule(clip_rule), gs.flatness, gs.ctm)
 	}
 
-	raster.path_builder_reset(&eng.path_builder)
+	if cap(eng.path_builder.points) > 65_536 {
+		raster.path_builder_destroy(&eng.path_builder)
+		raster.path_builder_init(&eng.path_builder, eng.allocator)
+	} else {
+		raster.path_builder_reset(&eng.path_builder)
+	}
 	eng.has_cur_pt = false
 	eng.pending_clip = .None
 }

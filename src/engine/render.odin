@@ -450,6 +450,7 @@ _render_page_impl :: proc(
 		fc.flushed_any = true
 
 		common.page_ir_arena_reset(fc.ir_arena)
+		common.page_ir_arena_trim(fc.ir_arena, 4 * mem.Megabyte)
 		if ir.ledger_init(fc.ledger, fc.ir_arena, fc.page_bounds, fc.band_h, skip_tile_bucketing = true) != .None {
 			return false
 		}
