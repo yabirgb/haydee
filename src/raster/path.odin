@@ -226,7 +226,7 @@ flatten_quad_band :: proc(
 		depth:   u8,
 	}
 	tol_sq := tol * tol
-	stack: [MAX_BEZIER_DEPTH + 1]Item
+	stack: [MAX_BEZIER_DEPTH + 1]Item = ---
 	sp := 1
 	stack[0] = Item{p0, p1, p2, 0}
 
@@ -269,7 +269,7 @@ flatten_cubic_band :: proc(
 		depth:      u8,
 	}
 	tol_sq := tol * tol
-	stack: [MAX_BEZIER_DEPTH + 1]Item
+	stack: [MAX_BEZIER_DEPTH + 1]Item = ---
 	sp := 1
 	stack[0] = Item{p0, p1, p2, p3, 0}
 

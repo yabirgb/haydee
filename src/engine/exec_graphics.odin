@@ -4775,7 +4775,17 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 			}
 
 			if eff_stroke {
-				emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, gs, gs.ctm)
+				// Split giant multi-subpath opaque un-dashed strokes (e.g. abismo manzanas(9/10))
+				// into compact subpath chunks with tight bboxes so each band only flattens local
+				// geometry, worker concurrency stays high, and peak RSS stays bounded.
+				if !do_fill && eng.pending_clip == .None && eng.group_depth == 0 &&
+				   len(p.verbs) > 32_768 && gs.alpha_stroke >= 1.0 - 1e-6 &&
+				   gs.blend_mode == .Normal && !gs.alpha_is_shape && !ef.has_smask &&
+				   len(gfx.gstate_dash_slice(gs)) == 0 {
+					emit_chunked_stroke_path(eng, p, gs, gs.ctm)
+				} else {
+					emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, gs, gs.ctm)
+				}
 			}
 			if need_knockout_group {
 				emit_ir_group_end(eng)
@@ -4816,6 +4826,48 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 	}
 	eng.has_cur_pt = false
 	eng.pending_clip = .None
+}
+
+@(private)
+emit_chunked_stroke_path :: proc(eng: ^Engine_Context, p: raster.Path, gs: ^gfx.Graphics_State, ctm: gfx.Matrix_2D) {
+	CHUNK_VERBS :: 8192
+	n_verbs := len(p.verbs)
+	v_start := 0
+	pt_start := 0
+	v_idx := 0
+	pt_idx := 0
+
+	for v_idx < n_verbs {
+		v := p.verbs[v_idx]
+		if v == .Move_To && v_idx > v_start && (v_idx - v_start) >= CHUNK_VERBS {
+			sub_p := raster.Path{
+				verbs  = p.verbs[v_start:v_idx],
+				points = p.points[pt_start:pt_idx],
+			}
+			emit_ir_path_draw(eng, sub_p, .Path_Stroke, .Non_Zero, gs, ctm)
+			v_start = v_idx
+			pt_start = pt_idx
+		}
+		switch v {
+		case .Move_To, .Line_To: pt_idx += 1
+		case .Quad_To:           pt_idx += 2
+		case .Cubic_To:          pt_idx += 3
+		case .Close:
+		}
+		if pt_idx > len(p.points) {
+			pt_idx = len(p.points)
+			break
+		}
+		v_idx += 1
+	}
+
+	if v_idx > v_start {
+		sub_p := raster.Path{
+			verbs  = p.verbs[v_start:v_idx],
+			points = p.points[pt_start:pt_idx],
+		}
+		emit_ir_path_draw(eng, sub_p, .Path_Stroke, .Non_Zero, gs, ctm)
+	}
 }
 
 // ---------- Main Content Stream Execution Loop ----------
@@ -4907,10 +4959,173 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 		return 0, false
 	}
 
+	@(static, rodata)
+	FAST_POW10_F64 := [16]f64{
+		1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+		1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+	}
+
 	for len(frames^) > 0 {
 		f := frames[len(frames^) - 1]
+
+		// Hot inline fast path: parses numbers, simple /Names, simple unescaped (Strings),
+		// and 1-/2-byte operators directly from f.csr.cur_buf without calling
+		// content_stream_next_token or allocating in eng.tok_arena.
+		inline_op_len := 0
+		if !f.has_replay && !f.recording && !f.csr.in_long_array &&
+		   len(f.csr.pushback) == 0 && !f.csr.pending_sep && f.csr.cur_pos < f.csr.cur_len {
+			src := f.csr.cur_buf
+			pos := f.csr.cur_pos
+			lim := f.csr.cur_len
+			if cap(f.operands) < MAX_OPERAND_STACK {
+				reserve(&f.operands, MAX_OPERAND_STACK)
+			}
+			#no_bounds_check for pos < lim {
+				// Skip ASCII whitespace
+				for pos < lim {
+					c := src[pos]
+					if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+						pos += 1
+					} else {
+						break
+					}
+				}
+				if pos >= lim {
+					break
+				}
+				b0 := src[pos]
+				if (b0 >= '0' && b0 <= '9') || b0 == '-' || b0 == '+' || b0 == '.' {
+					// Scan number token inside current buffer; bail out to slow path if it hits buffer end
+					start := pos
+					neg := false
+					if b0 == '-' {
+						neg = true
+						pos += 1
+					} else if b0 == '+' {
+						pos += 1
+					}
+					mant: u64 = 0
+					total_dig := 0
+					frac_dig := 0
+					seen_dot := false
+					ok_num := true
+					for pos < lim {
+						ch := src[pos]
+						if ch >= '0' && ch <= '9' {
+							if total_dig >= 15 {
+								ok_num = false
+								break
+							}
+							mant = mant * 10 + u64(ch - '0')
+							total_dig += 1
+							if seen_dot {
+								frac_dig += 1
+							}
+							pos += 1
+						} else if ch == '.' && !seen_dot {
+							seen_dot = true
+							pos += 1
+						} else if PDF_CHAR_CLASS[ch] != 0 {
+							break
+						} else {
+							ok_num = false
+							break
+						}
+					}
+					if !ok_num || total_dig == 0 || pos >= lim || frac_dig > 15 || f.csr.token_count >= MAX_CONTENT_TOKENS {
+						pos = start
+						break
+					}
+					f.csr.token_count += 1
+					if len(f.operands) < MAX_OPERAND_STACK {
+						if !seen_dot {
+							iv := -i64(mant) if neg else i64(mant)
+							append(&f.operands, Content_Token{kind = .Int, int_val = iv})
+						} else {
+							rv := f64(mant) / FAST_POW10_F64[frac_dig]
+							append(&f.operands, Content_Token{kind = .Real, real_val = (-rv if neg else rv)})
+						}
+					}
+					continue
+				}
+				if b0 == '/' {
+					// Zero-copy simple /Name (no '#' hex escapes, terminates before lim)
+					nstart := pos + 1
+					npos := nstart
+					has_hash := false
+					for npos < lim && PDF_CHAR_CLASS[src[npos]] == 0 {
+						if src[npos] == '#' {
+							has_hash = true
+							break
+						}
+						npos += 1
+					}
+					if has_hash || npos >= lim || f.csr.token_count >= MAX_CONTENT_TOKENS {
+						break
+					}
+					pos = npos
+					f.csr.token_count += 1
+					if len(f.operands) < MAX_OPERAND_STACK {
+						append(&f.operands, Content_Token{kind = .Name, text = string(src[nstart:npos])})
+					}
+					continue
+				}
+				if b0 == '(' {
+					// Zero-copy simple unescaped literal string (no '\', '(', '\r', terminates before lim)
+					sstart := pos + 1
+					spos := sstart
+					simple_str := true
+					for spos < lim {
+						ch := src[spos]
+						if ch == ')' {
+							break
+						}
+						if ch == '\\' || ch == '(' || ch == '\r' {
+							simple_str = false
+							break
+						}
+						spos += 1
+					}
+					if !simple_str || spos >= lim || f.csr.token_count >= MAX_CONTENT_TOKENS {
+						break
+					}
+					pos = spos + 1
+					f.csr.token_count += 1
+					if len(f.operands) < MAX_OPERAND_STACK {
+						append(&f.operands, Content_Token{kind = .String, str_bytes = src[sstart:spos]})
+					}
+					continue
+				}
+				// Check for 1-byte or 2-byte operator word (must terminate before lim)
+				if PDF_CHAR_CLASS[b0] == 0 && f.csr.token_count < MAX_CONTENT_TOKENS {
+					if pos + 1 < lim && PDF_CHAR_CLASS[src[pos + 1]] != 0 {
+						f.csr.kw_scratch[0] = b0
+						inline_op_len = 1
+						pos += 1
+						f.csr.token_count += 1
+						break
+					}
+					if pos + 2 < lim && PDF_CHAR_CLASS[src[pos + 1]] == 0 && PDF_CHAR_CLASS[src[pos + 2]] != 0 {
+						b1 := src[pos + 1]
+						if !(b0 == 'B' && b1 == 'I') {
+							f.csr.kw_scratch[0] = b0
+							f.csr.kw_scratch[1] = b1
+							inline_op_len = 2
+							pos += 2
+							f.csr.token_count += 1
+							break
+						}
+					}
+				}
+				break
+			}
+			f.csr.cur_pos = pos
+		}
+
 		tok: Content_Token
-		if f.has_replay {
+		if inline_op_len > 0 {
+			tok = Content_Token{kind = .Keyword, text = string(f.csr.kw_scratch[:inline_op_len])}
+		} else if f.has_replay {
 			if f.replay_idx >= len(f.replay_tokens) {
 				tok = Content_Token{kind = .EOF}
 			} else {
@@ -5085,6 +5300,83 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 				handled_fast = false
 			}
 			if handled_fast {
+				clear(&f.operands)
+				if f.tok_arena_dirty {
+					virtual.arena_temp_end(f.tok_mark)
+					f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
+					f.tok_arena_dirty = false
+				}
+				continue
+			}
+		} else if len(op) == 2 && !eng.in_type3_d1 {
+			op2 := u16(op[0]) | (u16(op[1]) << 8)
+			handled_fast2 := true
+			switch op2 {
+			case u16('r') | (u16('e') << 8): // re
+				if n_ops >= 4 {
+					x, ok0 := tok_num(operands[n_ops - 4])
+					y, ok1 := tok_num(operands[n_ops - 3])
+					w, ok2 := tok_num(operands[n_ops - 2])
+					h, ok3 := tok_num(operands[n_ops - 1])
+					if ok0 && ok1 && ok2 && ok3 {
+						if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+							raster.path_rect(&eng.path_builder, x, y, w, h)
+						}
+						eng.cur_pt = {x, y}
+						eng.subpath_start = {x, y}
+						eng.has_cur_pt = true
+					}
+				}
+			case u16('r') | (u16('g') << 8): // rg
+				if n_ops >= 3 {
+					r, ok0 := tok_num(operands[n_ops - 3])
+					g, ok1 := tok_num(operands[n_ops - 2])
+					b, ok2 := tok_num(operands[n_ops - 1])
+					if ok0 && ok1 && ok2 {
+						ef.fill_is_pattern = false
+						cs, _, _ := resolve_device_cs(eng, "DefaultRGB", &gfx.DEVICE_RGB_CS, true, 0)
+						gfx.gstate_set_fill_cs(gs, cs)
+						gfx.gstate_set_fill_color(gs, []f64{r, g, b})
+					}
+				}
+			case u16('R') | (u16('G') << 8): // RG
+				if n_ops >= 3 {
+					r, ok0 := tok_num(operands[n_ops - 3])
+					g, ok1 := tok_num(operands[n_ops - 2])
+					b, ok2 := tok_num(operands[n_ops - 1])
+					if ok0 && ok1 && ok2 {
+						ef.stroke_is_pattern = false
+						cs, _, _ := resolve_device_cs(eng, "DefaultRGB", &gfx.DEVICE_RGB_CS, true, 0)
+						gfx.gstate_set_stroke_cs(gs, cs)
+						gfx.gstate_set_stroke_color(gs, []f64{r, g, b})
+					}
+				}
+			case u16('f') | (u16('*') << 8): // f*
+				paint_current_path(eng, true, .Even_Odd, false)
+			case u16('c') | (u16('m') << 8): // cm
+				if n_ops >= 6 {
+					a, ok0 := tok_num(operands[n_ops - 6])
+					b, ok1 := tok_num(operands[n_ops - 5])
+					c, ok2 := tok_num(operands[n_ops - 4])
+					d, ok3 := tok_num(operands[n_ops - 3])
+					e, ok4 := tok_num(operands[n_ops - 2])
+					fv, ok5 := tok_num(operands[n_ops - 1])
+					if ok0 && ok1 && ok2 && ok3 && ok4 && ok5 {
+						_ = gfx.gstate_concat_ctm(gs, gfx.Matrix_2D{a, b, c, d, e, fv})
+					}
+				}
+			case u16('B') | (u16('T') << 8),
+			     u16('E') | (u16('T') << 8),
+			     u16('T') | (u16('f') << 8),
+			     u16('T') | (u16('d') << 8),
+			     u16('T') | (u16('m') << 8),
+			     u16('T') | (u16('j') << 8),
+			     u16('T') | (u16('J') << 8):
+				_ = text_exec_operator(&eng.text_state, gs, op, operands, eng)
+			case:
+				handled_fast2 = false
+			}
+			if handled_fast2 {
 				clear(&f.operands)
 				if f.tok_arena_dirty {
 					virtual.arena_temp_end(f.tok_mark)

@@ -64,15 +64,16 @@ ir_path_materialize :: proc(
 	l: ^ir.Display_Ledger,
 	path_id: u32,
 	cache: []Path,
+	bb_cache: []gfx.Rect_F64,
 	has_cache: []bool,
 	alloc: mem.Allocator,
-) -> Path {
+) -> (Path, gfx.Rect_F64) {
 	if int(path_id) < len(cache) && has_cache[path_id] {
-		return cache[path_id]
+		return cache[path_id], bb_cache[path_id]
 	}
 	pd, ok := ir.ledger_get_path(l, path_id)
 	if !ok || pd.verb_count == 0 {
-		return {}
+		return {}, gfx.RECT_EMPTY
 	}
 	#assert(size_of(Path_Verb) == size_of(ir.Path_Verb))
 	#assert(u8(Path_Verb.Move_To) == u8(ir.Path_Verb.Move_To))
@@ -82,16 +83,28 @@ ir_path_materialize :: proc(
 	#assert(u8(Path_Verb.Close) == u8(ir.Path_Verb.Close))
 	#assert(size_of(gfx.Vec2) == size_of(common.Vec2))
 	#assert(offset_of(gfx.Vec2, x) == 0 && offset_of(gfx.Vec2, y) == size_of(f64))
-	verbs := make([]Path_Verb, pd.verb_count, alloc)
-	pts := make([]gfx.Vec2, pd.point_count, alloc)
-	_ = ir.ledger_copy_path_verbs(l, pd.verb_offset, transmute([]ir.Path_Verb)verbs)
-	_ = ir.ledger_copy_path_points(l, pd.point_offset, transmute([]common.Vec2)pts)
+	verbs: []Path_Verb
+	if sv, ok_sv := ir.ledger_get_path_verbs_slice(l, pd.verb_offset, pd.verb_count); ok_sv {
+		verbs = transmute([]Path_Verb)sv
+	} else {
+		verbs = make([]Path_Verb, pd.verb_count, alloc)
+		_ = ir.ledger_copy_path_verbs(l, pd.verb_offset, transmute([]ir.Path_Verb)verbs)
+	}
+	pts: []gfx.Vec2
+	if sp, ok_sp := ir.ledger_get_path_points_slice(l, pd.point_offset, pd.point_count); ok_sp {
+		pts = transmute([]gfx.Vec2)sp
+	} else {
+		pts = make([]gfx.Vec2, pd.point_count, alloc)
+		_ = ir.ledger_copy_path_points(l, pd.point_offset, transmute([]common.Vec2)pts)
+	}
 	out := Path{verbs = verbs, points = pts}
+	lbb := gfx.Rect_F64{pd.bbox.x0, pd.bbox.y0, pd.bbox.x1, pd.bbox.y1}
 	if int(path_id) < len(cache) {
 		cache[path_id] = out
+		bb_cache[path_id] = lbb
 		has_cache[path_id] = true
 	}
-	return out
+	return out, lbb
 }
 
 @(private)
@@ -147,6 +160,7 @@ ledger_to_soa :: proc(
 	}
 
 	path_cache := make([]Path, l.path_count, arena_alloc)
+	path_bb_cache := make([]gfx.Rect_F64, l.path_count, arena_alloc)
 	path_cached := make([]bool, l.path_count, arena_alloc)
 	dash_cache := make([][]f64, l.style_count, arena_alloc)
 	dash_cached := make([]bool, l.style_count, arena_alloc)
@@ -194,15 +208,32 @@ ledger_to_soa :: proc(
 		switch view.kind {
 		case .Path_Fill, .Path_Stroke, .Path_Fill_Stroke:
 			st, _ := ir.ledger_get_style(l, view.style_id)
-			path := ir_path_materialize(l, view.payload_id, path_cache, path_cached, arena_alloc)
+			path, local_bb := ir_path_materialize(l, view.payload_id, path_cache, path_bb_cache, path_cached, arena_alloc)
 			bm := ir_blend_to_gfx(st.blend_mode)
 			ais := st.alpha_is_shape || (.Alpha_Is_Shape in view.flags)
 			rule: Fill_Rule = .Non_Zero if (.Non_Zero_Fill in view.flags) else .Even_Odd
 
 			if view.kind == .Path_Fill || view.kind == .Path_Fill_Stroke {
 				col := gfx.RGBA_F64{f64(st.fill_color[0]), f64(st.fill_color[1]), f64(st.fill_color[2]), f64(st.fill_color[3])}
-				tmp_cmd := Render_Cmd{kind = .Fill_Path, path = path, rule = rule, color = col, blend_mode = bm}
-				dbb, is_r, unb := compute_cmd_bbox_for_ctm(tmp_cmd, eff_ctm)
+				dbb := gfx.RECT_EMPTY
+				is_r := false
+				if len(path.points) > 0 && local_bb.x1 > local_bb.x0 && local_bb.y1 > local_bb.y0 {
+					if r, ok_r := is_axis_aligned_rect_path(path, eff_ctm); ok_r {
+						dbb = r
+						is_r = true
+					} else {
+						c0 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y0})
+						c1 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y0})
+						c2 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y1})
+						c3 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y1})
+						dbb = gfx.Rect_F64{
+							min(min(c0.x, c1.x), min(c2.x, c3.x)),
+							min(min(c0.y, c1.y), min(c2.y, c3.y)),
+							max(max(c0.x, c1.x), max(c2.x, c3.x)),
+							max(max(c0.y, c1.y), max(c2.y, c3.y)),
+						}
+					}
+				}
 				f: u8 = 0
 				if is_r {
 					f |= hot_flag_bit(.Is_Rect)
@@ -210,7 +241,6 @@ ledger_to_soa :: proc(
 						f |= hot_flag_bit(.Is_Opaque_Rect)
 					}
 				}
-				if unb { f |= hot_flag_bit(.Is_Unbounded) }
 				if ais { f |= hot_flag_bit(.Alpha_Is_Shape) }
 
 				pid := u32(len(draws_dyn))
@@ -234,8 +264,27 @@ ledger_to_soa :: proc(
 					dash_pattern = dashes,
 					dash_phase   = st.dash_offset,
 				}
-				tmp_cmd := Render_Cmd{kind = .Stroke_Path, path = path, stroke_style = ss, color = col, blend_mode = bm}
-				dbb, _, _ := compute_cmd_bbox_for_ctm(tmp_cmd, eff_ctm)
+				dbb := gfx.RECT_EMPTY
+				if len(path.points) > 0 && local_bb.x1 >= local_bb.x0 && local_bb.y1 >= local_bb.y0 {
+					c0 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y0})
+					c1 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y0})
+					c2 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y1})
+					c3 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y1})
+					dbb = gfx.Rect_F64{
+						min(min(c0.x, c1.x), min(c2.x, c3.x)),
+						min(min(c0.y, c1.y), min(c2.y, c3.y)),
+						max(max(c0.x, c1.x), max(c2.x, c3.x)),
+						max(max(c0.y, c1.y), max(c2.y, c3.y)),
+					}
+					scale := gfx.matrix_max_scale(eff_ctm)
+					dev_w := max(ss.line_width * scale, 1.0)
+					miter := max(ss.miter_limit, 1.0) if ss.line_join == .Miter else (1.5 if ss.line_cap == .Square else 1.0)
+					margin := 0.5 * dev_w * miter + 2.0
+					dbb.x0 -= margin
+					dbb.y0 -= margin
+					dbb.x1 += margin
+					dbb.y1 += margin
+				}
 				f: u8 = hot_flag_bit(.Alpha_Is_Shape) if ais else 0
 				pid := u32(len(draws_dyn))
 				append(&draws_dyn, Cold_Draw_Payload{
@@ -255,7 +304,7 @@ ledger_to_soa :: proc(
 			}
 			c_ctm_id := cn.ctm_id if int(cn.ctm_id) < len(ctms) else 0
 			c_ctm := ctms[c_ctm_id]
-			path := ir_path_materialize(l, cn.path_id, path_cache, path_cached, arena_alloc)
+			path, _ := ir_path_materialize(l, cn.path_id, path_cache, path_bb_cache, path_cached, arena_alloc)
 			rule := ir_rule_to_raster(cn.rule)
 			tmp_cmd := Render_Cmd{kind = .Clip_Path, path = path, rule = rule}
 			dbb, is_r, _ := compute_cmd_bbox_for_ctm(tmp_cmd, c_ctm)
@@ -330,7 +379,10 @@ ledger_to_soa :: proc(
 			has_shape := sd.has_shape || (.Has_Shading_Shape in view.flags)
 			has_pbc := sd.has_pattern_base_ctm || (.Has_Pattern_Base_CTM in view.flags)
 			ais := st.alpha_is_shape || (.Alpha_Is_Shape in view.flags)
-			path := ir_path_materialize(l, sd.path_id, path_cache, path_cached, arena_alloc) if has_shape else Path{}
+			path: Path
+			if has_shape {
+				path, _ = ir_path_materialize(l, sd.path_id, path_cache, path_bb_cache, path_cached, arena_alloc)
+			}
 			rule := ir_rule_to_raster(sd.rule)
 			col := gfx.RGBA_F64{f64(st.fill_color[0]), f64(st.fill_color[1]), f64(st.fill_color[2]), f64(st.fill_color[3])}
 			bm := ir_blend_to_gfx(st.blend_mode)
@@ -370,7 +422,7 @@ ledger_to_soa :: proc(
 			}
 			st, _ := ir.ledger_get_style(l, view.style_id)
 			pat_ptr := (^Tiling_Pattern_Desc)(pd.pattern_ptr)
-			path := ir_path_materialize(l, pd.path_id, path_cache, path_cached, arena_alloc)
+			path, _ := ir_path_materialize(l, pd.path_id, path_cache, path_bb_cache, path_cached, arena_alloc)
 			rule := ir_rule_to_raster(pd.rule)
 			has_pbc := pd.has_base_ctm || (.Has_Pattern_Base_CTM in view.flags)
 			ais := st.alpha_is_shape || (.Alpha_Is_Shape in view.flags)

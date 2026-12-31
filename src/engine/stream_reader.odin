@@ -447,7 +447,7 @@ csr_next_byte :: proc(r: ^Content_Stream_Reader) -> (u8, bool) {
 	return b, true
 }
 
-@(private="file", rodata)
+@(private, rodata)
 PDF_CHAR_CLASS := [256]u8{
 	0    = 1, '\t' = 1, '\n' = 1, '\f' = 1, '\r' = 1, ' ' = 1,
 	'('  = 2, ')'  = 2, '<'  = 2, '>'  = 2, '['  = 2, ']' = 2,
@@ -1571,9 +1571,24 @@ csr_read_inline_image :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -
 // (typically a per-page or command arena).
 @(private)
 csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -> (arr: pdf.Array, more: bool, ok: bool) {
-	items := make([dynamic]pdf.Object, 0, 16, context.temp_allocator)
-	defer delete(items)
-	word_buf: [512]u8
+	stack_items: [16]pdf.Object = ---
+	n_stack := 0
+	items: [dynamic]pdf.Object
+	use_dyn := false
+	push_item :: #force_inline proc(stack: ^[16]pdf.Object, n: ^int, dyn: ^[dynamic]pdf.Object, use_dyn: ^bool, val: pdf.Object, alloc: mem.Allocator) {
+		if !use_dyn^ && n^ < len(stack) {
+			stack[n^] = val
+			n^ += 1
+		} else {
+			if !use_dyn^ {
+				dyn^ = make([dynamic]pdf.Object, 0, 32, alloc)
+				append(dyn, ..stack[:n^])
+				use_dyn^ = true
+			}
+			append(dyn, val)
+		}
+	}
+	word_buf: [512]u8 = ---
 
 	for {
 		csr_skip_ws_and_comments(r)
@@ -1582,17 +1597,24 @@ csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator
 			r.in_long_array = false
 			return {}, false, false
 		}
+		cur_len := len(items) if use_dyn else n_stack
 		if b == ']' {
 			_, _ = csr_next_byte(r)
 			r.in_long_array = false
-			out := make([]pdf.Object, len(items), alloc)
-			copy(out, items[:])
+			if use_dyn {
+				return pdf.Array{items = items[:]}, false, true
+			}
+			out := make([]pdf.Object, n_stack, alloc)
+			copy(out, stack_items[:n_stack])
 			return pdf.Array{items = out}, false, true
 		}
-		if len(items) >= MAX_ARRAY_CHUNK {
+		if cur_len >= MAX_ARRAY_CHUNK {
 			r.in_long_array = true
-			out := make([]pdf.Object, len(items), alloc)
-			copy(out, items[:])
+			if use_dyn {
+				return pdf.Array{items = items[:]}, true, true
+			}
+			out := make([]pdf.Object, n_stack, alloc)
+			copy(out, stack_items[:n_stack])
 			return pdf.Array{items = out}, true, true
 		}
 
@@ -1603,7 +1625,7 @@ csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator
 				r.in_long_array = false
 				return {}, false, false
 			}
-			append(&items, sub_obj)
+			push_item(&stack_items, &n_stack, &items, &use_dyn, sub_obj, alloc)
 		case '/':
 			_, _ = csr_next_byte(r)
 			nm, ok_nm := csr_read_name(r, alloc)
@@ -1611,7 +1633,7 @@ csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator
 				r.in_long_array = false
 				return {}, false, false
 			}
-			append(&items, pdf.Object(pdf.Name(nm)))
+			push_item(&stack_items, &n_stack, &items, &use_dyn, pdf.Object(pdf.Name(nm)), alloc)
 		case '(':
 			_, _ = csr_next_byte(r)
 			sbytes, ok_s := csr_read_literal_string(r, alloc)
@@ -1619,7 +1641,7 @@ csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator
 				r.in_long_array = false
 				return {}, false, false
 			}
-			append(&items, pdf.Object(pdf.Pdf_String{bytes = sbytes, is_hex = false}))
+			push_item(&stack_items, &n_stack, &items, &use_dyn, pdf.Object(pdf.Pdf_String{bytes = sbytes, is_hex = false}), alloc)
 		case '>', ')', '{', '}':
 			r.in_long_array = false
 			return {}, false, false
@@ -1631,13 +1653,8 @@ csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator
 				return {}, false, false
 			}
 			val: pdf.Object
-			if w == "true" {
-				val = true
-			} else if w == "false" {
-				val = false
-			} else if w == "null" {
-				val = nil
-			} else {
+			b0 := w[0]
+			if (b0 >= '0' && b0 <= '9') || b0 == '-' || b0 == '+' || b0 == '.' {
 				iv, rv, nk := csr_parse_word_number(w, has_dot)
 				if nk == 1 {
 					val = iv
@@ -1650,8 +1667,17 @@ csr_read_top_array_chunk :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator
 					r.in_long_array = false
 					return {}, false, false
 				}
+			} else if w == "true" {
+				val = true
+			} else if w == "false" {
+				val = false
+			} else if w == "null" {
+				val = nil
+			} else {
+				r.in_long_array = false
+				return {}, false, false
 			}
-			append(&items, val)
+			push_item(&stack_items, &n_stack, &items, &use_dyn, val, alloc)
 		}
 	}
 }
@@ -1729,31 +1755,61 @@ content_stream_next_token :: proc(
 		return Content_Token{kind = .Error}
 
 	case:
-		word_buf: [512]u8
-		wn, has_dot := csr_read_bare_word_buf(r, &word_buf)
-		w := string(word_buf[:wn])
-		if w == "BI" {
-			ii, ok_ii := csr_read_inline_image(r, alloc)
-			if !ok_ii {
-				return Content_Token{kind = .Error}
+		w: string
+		has_dot := false
+		word_buf: [512]u8 = ---
+		if len(r.pushback) == 0 && !r.pending_sep && r.cur_pos < r.cur_len {
+			src := r.cur_buf
+			pos := r.cur_pos
+			lim := r.cur_len
+			start := pos
+			#no_bounds_check for pos < lim && PDF_CHAR_CLASS[src[pos]] == 0 {
+				if src[pos] == '.' {
+					has_dot = true
+				}
+				pos += 1
 			}
-			return Content_Token{kind = .Inline_Image, inline_image = ii}
+			if pos < lim {
+				r.cur_pos = pos
+				w = string(src[start:pos])
+			} else {
+				wn: int
+				wn, has_dot = csr_read_bare_word_buf(r, &word_buf)
+				w = string(word_buf[:wn])
+			}
+		} else {
+			wn: int
+			wn, has_dot = csr_read_bare_word_buf(r, &word_buf)
+			w = string(word_buf[:wn])
 		}
-		if w == "true" {
-			return Content_Token{kind = .Bool, bool_val = true}
-		}
-		if w == "false" {
-			return Content_Token{kind = .Bool, bool_val = false}
-		}
-		if w == "null" {
-			return Content_Token{kind = .Null}
-		}
-		iv, rv, nk := csr_parse_word_number(w, has_dot)
-		if nk == 1 {
-			return Content_Token{kind = .Int, int_val = iv}
-		}
-		if nk == 2 {
-			return Content_Token{kind = .Real, real_val = rv}
+		if len(w) > 0 {
+			b0 := w[0]
+			if (b0 >= '0' && b0 <= '9') || b0 == '-' || b0 == '+' || b0 == '.' {
+				iv, rv, nk := csr_parse_word_number(w, has_dot)
+				if nk == 1 {
+					return Content_Token{kind = .Int, int_val = iv}
+				}
+				if nk == 2 {
+					return Content_Token{kind = .Real, real_val = rv}
+				}
+			} else {
+				if len(w) == 2 && w[0] == 'B' && w[1] == 'I' {
+					ii, ok_ii := csr_read_inline_image(r, alloc)
+					if !ok_ii {
+						return Content_Token{kind = .Error}
+					}
+					return Content_Token{kind = .Inline_Image, inline_image = ii}
+				}
+				if len(w) == 4 && w == "true" {
+					return Content_Token{kind = .Bool, bool_val = true}
+				}
+				if len(w) == 5 && w == "false" {
+					return Content_Token{kind = .Bool, bool_val = false}
+				}
+				if len(w) == 4 && w == "null" {
+					return Content_Token{kind = .Null}
+				}
+			}
 		}
 		if len(w) <= len(r.kw_scratch) {
 			copy(r.kw_scratch[:len(w)], w)

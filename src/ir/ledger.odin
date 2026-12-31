@@ -686,6 +686,20 @@ ledger_copy_path_points :: proc "contextless" (l: ^Display_Ledger, offset: u32, 
 	return _paged_copy_out(&l.points, offset, dst)
 }
 
+ledger_get_path_verbs_slice :: proc "contextless" (l: ^Display_Ledger, offset, count: u32) -> (s: []Path_Verb, ok: bool) {
+	if l == nil || count == 0 {
+		return nil, count == 0
+	}
+	return _paged_contiguous_slice(&l.verbs, offset, count)
+}
+
+ledger_get_path_points_slice :: proc "contextless" (l: ^Display_Ledger, offset, count: u32) -> (s: []common.Vec2, ok: bool) {
+	if l == nil || count == 0 {
+		return nil, count == 0
+	}
+	return _paged_contiguous_slice(&l.points, offset, count)
+}
+
 // -----------------------------------------------------------------------------
 // Clip Table (O(1) BBox intersection + iterative parent chains)
 // -----------------------------------------------------------------------------
@@ -1593,6 +1607,22 @@ _paged_append_slice :: proc(arr: ^Paged_Array($T, $CAP), vals: []T, alloc: mem.A
 	}
 	arr.count = next_idx
 	return .None
+}
+
+@(private="file")
+_paged_contiguous_slice :: proc "contextless" (arr: ^Paged_Array($T, $CAP), offset, count: u32) -> (s: []T, ok: bool) {
+	if count == 0 {
+		return nil, true
+	}
+	if offset >= arr.count || u64(offset) + u64(count) > u64(arr.count) {
+		return nil, false
+	}
+	block_idx := int(offset / u32(CAP))
+	slot := int(offset % u32(CAP))
+	if slot + int(count) > CAP {
+		return nil, false
+	}
+	return arr.blocks[block_idx].items[slot : slot + int(count)], true
 }
 
 @(private="file")

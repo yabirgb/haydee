@@ -843,7 +843,7 @@ exec_single_draw_cmd_soa :: proc(
 				y1 = max(ey1 - inset, 0.5 * (ey0 + ey1)) + band_y0,
 			}
 			subpixel_conflate_prepare_bbox(conflate, core_bb, &cur_frame.surf, cur_frame.win)
-			rasterize_band_edges_window(edges^[:], .Non_Zero, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, cov_scale)
+			rasterize_band_edges_window(edges^[:], .Non_Zero, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, cov_scale, micro_hairline = (dev_width < 0.05))
 			subpixel_conflate_add_cov_window(conflate, cov_buf, draw_win, cur_clip, cur_smask, eff_color)
 			return
 		}
@@ -851,7 +851,7 @@ exec_single_draw_cmd_soa :: proc(
 			subpixel_conflate_flush(conflate, &cur_frame.surf, cur_frame.win)
 		}
 		if len(edges^) > 0 {
-			rasterize_band_edges_window(edges^[:], .Non_Zero, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, cov_scale)
+			rasterize_band_edges_window(edges^[:], .Non_Zero, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, cov_scale, micro_hairline = (dev_width > 0.0 && dev_width < 0.05))
 			if has_dots {
 				scale_f := f32(gfx.clamp01(cov_scale))
 				for row in draw_win.y0..<draw_win.y1 {
@@ -2254,8 +2254,9 @@ exec_single_draw_cmd_rgba8 :: proc(
 			return
 		}
 		dw := draw_win.x1 - draw_win.x0
+		dev_width := draw.stroke_style.line_width * gfx.matrix_max_scale(eff_ctm)
 		if len(edges^) > 0 {
-			rasterize_band_edges_window(edges^[:], .Non_Zero, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, cov_scale)
+			rasterize_band_edges_window(edges^[:], .Non_Zero, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, cov_scale, micro_hairline = (dev_width > 0.0 && dev_width < 0.05))
 			if has_dots {
 				scale_f := f32(gfx.clamp01(cov_scale))
 				for row in draw_win.y0..<draw_win.y1 {

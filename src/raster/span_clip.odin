@@ -48,6 +48,10 @@ Band_Clip_State :: struct {
 	generation:        u64,
 	has_exact_rect:    bool,
 	exact_rect:        gfx.Rect_F64,
+	cached_bbox_valid: bool,
+	cached_bbox_gen:   u64,
+	cached_bbox_ok:    bool,
+	cached_bbox:       [4]f64,
 
 	// Ping-pong flat buffers of size band_h * band_w each, allocated lazily on first clip
 	buf_a:             []Clip_Span,
@@ -104,6 +108,7 @@ band_clip_reset :: proc(cs: ^Band_Clip_State) {
 	cs.generation = 0
 	cs.has_exact_rect = false
 	cs.exact_rect = {}
+	cs.cached_bbox_valid = false
 	clear(&cs.save_stack)
 	clear(&cs.snapshot_spans)
 	clear(&cs.snapshot_lens)
@@ -278,6 +283,7 @@ band_clip_restore :: proc(cs: ^Band_Clip_State) -> bool {
 		resize(&cs.snapshot_lens, snap.lens_offset)
 	}
 	cs.generation = snap.generation
+	cs.cached_bbox_valid = false
 	return true
 }
 
@@ -324,6 +330,9 @@ band_clip_active_bbox :: proc(cs: ^Band_Clip_State) -> (bx0, by0, bx1, by1: f64,
 		}
 		return cs.exact_rect.x0, cs.exact_rect.y0, cs.exact_rect.x1, cs.exact_rect.y1, true
 	}
+	if cs.cached_bbox_valid && cs.cached_bbox_gen == cs.generation {
+		return cs.cached_bbox[0], cs.cached_bbox[1], cs.cached_bbox[2], cs.cached_bbox[3], cs.cached_bbox_ok
+	}
 	min_x := i32(cs.band_w)
 	max_x := i32(0)
 	min_r := cs.band_h
@@ -338,10 +347,16 @@ band_clip_active_bbox :: proc(cs: ^Band_Clip_State) -> (bx0, by0, bx1, by1: f64,
 		if row[0].x0 < min_x { min_x = row[0].x0 }
 		if row[len(row) - 1].x1 > max_x { max_x = row[len(row) - 1].x1 }
 	}
+	cs.cached_bbox_valid = true
+	cs.cached_bbox_gen = cs.generation
 	if max_r < min_r || max_x <= min_x {
+		cs.cached_bbox_ok = false
+		cs.cached_bbox = {}
 		return 0, 0, 0, 0, false
 	}
-	return f64(min_x), f64(min_r), f64(max_x), f64(max_r + 1), true
+	cs.cached_bbox_ok = true
+	cs.cached_bbox = {f64(min_x), f64(min_r), f64(max_x), f64(max_r + 1)}
+	return cs.cached_bbox[0], cs.cached_bbox[1], cs.cached_bbox[2], cs.cached_bbox[3], true
 }
 
 @(private)

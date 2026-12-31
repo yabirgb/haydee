@@ -398,7 +398,7 @@ eval_subscanline_1d_fast :: proc(
 	de_x0 := dense_edges.x0[:n_de]
 	de_sl := dense_edges.slope[:n_de]
 	de_dr := dense_edges.dir[:n_de]
-	for di in 0..<n_de {
+	#no_bounds_check for di in 0..<n_de {
 		y0v := de_y0[di]
 		if y0v <= y_sub && y_sub < de_y1[di] {
 			xc := de_x0[di] + (y_sub - y0v) * de_sl[di]
@@ -406,7 +406,8 @@ eval_subscanline_1d_fast :: proc(
 			if xc <= x_lo {
 				w_left += int(d_i8)
 			} else if xc < x_hi {
-				lpx := clamp(int(xc - x_lo), 0, vw - 1)
+				lpx := int(xc - x_lo)
+				if lpx < 0 { lpx = 0 } else if lpx >= vw { lpx = vw - 1 }
 				counts[lpx] += 1
 				d := int(d_i8)
 				net_dir[lpx] += d
@@ -425,7 +426,7 @@ eval_subscanline_1d_fast :: proc(
 	if n_cross == 0 {
 		filled := (w_left != 0) if rule == .Non_Zero else ((abs(w_left) & 1) != 0)
 		if filled {
-			for lpx in 0..<vw {
+			#no_bounds_check for lpx in 0..<vw {
 				out_cov[lpx] += weight
 			}
 		}
@@ -433,7 +434,7 @@ eval_subscanline_1d_fast :: proc(
 	}
 
 	acc_off := 0
-	for lpx in 0..<vw {
+	#no_bounds_check for lpx in 0..<vw {
 		cnt := counts[lpx]
 		offsets[lpx] = acc_off
 		acc_off += cnt
@@ -443,9 +444,10 @@ eval_subscanline_1d_fast :: proc(
 
 	resize(sorted, n_cross)
 	sorted_buf := sorted[:]
-	for i in 0..<n_cross {
+	#no_bounds_check for i in 0..<n_cross {
 		cx := cross_buf.x[i]
-		lpx := clamp(int(cx - x_lo), 0, vw - 1)
+		lpx := int(cx - x_lo)
+		if lpx < 0 { lpx = 0 } else if lpx >= vw { lpx = vw - 1 }
 		idx := cursors[lpx]
 		cursors[lpx] = idx + 1
 		sorted_buf.x[idx] = cx
@@ -668,8 +670,8 @@ refine_single_dense_pixel :: proc(
 	px_hi := px_lo + 1.0
 
 	LOCAL_STACK_CAP :: 64
-	local_stack: [LOCAL_STACK_CAP]Dense_Edge
-	left_stack:  [LOCAL_STACK_CAP]Dense_Edge
+	local_stack: [LOCAL_STACK_CAP]Dense_Edge = ---
+	left_stack:  [LOCAL_STACK_CAP]Dense_Edge = ---
 	n_local := 0
 	n_left := 0
 	local_dyn: [dynamic]Dense_Edge
@@ -748,12 +750,102 @@ refine_single_dense_pixel :: proc(
 					return analytic_cov, true
 				}
 			}
+		} else if base_w_left == 0 && len(local_slice) >= 3 && len(local_slice) <= 16 {
+			// Case C (Exact Green's Theorem fast-accept for simple monotone polygons, e.g. rotated
+			// rectangles and convex/star-shaped polygons): if all +1 edges have pairwise-disjoint
+			// y-intervals, all -1 edges have pairwise-disjoint y-intervals, every overlapping (+1,-1)
+			// pair stays on the same side (no crossing), and the dominant-sign chain covers the
+			// opposite chain's y-intervals, then W(x,y) is strictly in {0,+1} or {0,-1} everywhere
+			// in the pixel -> analytic_cov is 100% mathematically exact.
+			n_loc := len(local_slice)
+			ok_mono := true
+			n_pos := 0
+			n_neg := 0
+			pos_y0, pos_y1 := max(f64), -max(f64)
+			neg_y0, neg_y1 := max(f64), -max(f64)
+			pos_dy := 0.0
+			neg_dy := 0.0
+			for i in 0..<n_loc {
+				ei := local_slice[i]
+				if ei.dir > 0 {
+					n_pos += 1
+					if ei.y0 < pos_y0 { pos_y0 = ei.y0 }
+					if ei.y1 > pos_y1 { pos_y1 = ei.y1 }
+					pos_dy += ei.y1 - ei.y0
+				} else {
+					n_neg += 1
+					if ei.y0 < neg_y0 { neg_y0 = ei.y0 }
+					if ei.y1 > neg_y1 { neg_y1 = ei.y1 }
+					neg_dy += ei.y1 - ei.y0
+				}
+			}
+			// Check pairwise y-disjointness within same-sign chains
+			for i in 0..<n_loc {
+				ei := local_slice[i]
+				for j in (i + 1)..<n_loc {
+					ej := local_slice[j]
+					if ei.dir == ej.dir {
+						if ei.y0 < ej.y1 - 1e-12 && ej.y0 < ei.y1 - 1e-12 {
+							ok_mono = false
+							break
+						}
+					}
+				}
+				if !ok_mono { break }
+			}
+			if ok_mono {
+				if n_pos == 0 || n_neg == 0 {
+					// Single monotone chain with base_w_left == 0: W strictly in {0, dir}
+					return analytic_cov, true
+				}
+				// Both +1 and -1 chains present: check consistent side & coverage
+				side := 0 // -1 means +1 is left of -1 (W in {0,+1}); +1 means -1 is left of +1 (W in {0,-1})
+				for i in 0..<n_loc {
+					ei := local_slice[i]
+					if ei.dir <= 0 { continue }
+					for j in 0..<n_loc {
+						ej := local_slice[j]
+						if ej.dir >= 0 { continue }
+						oy0 := max(ei.y0, ej.y0)
+						oy1 := min(ei.y1, ej.y1)
+						if oy1 <= oy0 + 1e-12 { continue }
+						d0 := (ei.x0 + (oy0 - ei.y0) * ei.slope) - (ej.x0 + (oy0 - ej.y0) * ej.slope)
+						d1 := (ei.x0 + (oy1 - ei.y0) * ei.slope) - (ej.x0 + (oy1 - ej.y0) * ej.slope)
+						if d0 <= 1e-12 && d1 <= 1e-12 {
+							if side == 1 { ok_mono = false; break }
+							side = -1
+						} else if d0 >= -1e-12 && d1 >= -1e-12 {
+							if side == -1 { ok_mono = false; break }
+							side = 1
+						} else {
+							ok_mono = false
+							break
+						}
+					}
+					if !ok_mono { break }
+				}
+				if ok_mono && side != 0 {
+					// Verify the leading chain is gap-free and spans the trailing chain's y-range
+					// so no y-slab has only a trailing edge (which would flip W's sign).
+					if side == -1 {
+						pos_contiguous := abs((pos_y1 - pos_y0) - pos_dy) <= 1e-9
+						if pos_contiguous && pos_y0 <= neg_y0 + 1e-9 && pos_y1 >= neg_y1 - 1e-9 {
+							return analytic_cov, true
+						}
+					} else {
+						neg_contiguous := abs((neg_y1 - neg_y0) - neg_dy) <= 1e-9
+						if neg_contiguous && neg_y0 <= pos_y0 + 1e-9 && neg_y1 >= pos_y1 - 1e-9 {
+							return analytic_cov, true
+						}
+					}
+				}
+			}
 		}
 	}
 
 	// Evaluate exact pixel coverage using stack crossing buffers when small
-	cross_x_stack: [LOCAL_STACK_CAP]f64
-	cross_d_stack: [LOCAL_STACK_CAP]i8
+	cross_x_stack: [LOCAL_STACK_CAP]f64 = ---
+	cross_d_stack: [LOCAL_STACK_CAP]i8 = ---
 	cross_x: []f64
 	cross_d: []i8
 	if len(local_slice) <= LOCAL_STACK_CAP {
@@ -793,7 +885,7 @@ refine_single_dense_pixel :: proc(
 		}
 
 		PIXEL_UNIFORM_SUBS :: 4
-		ys_stack: [PIXEL_UNIFORM_SUBS + 2 + 16]f64
+		ys_stack: [PIXEL_UNIFORM_SUBS + 2 + 16]f64 = ---
 		ny := 0
 		ys_stack[ny] = row_y0; ny += 1
 		ys_stack[ny] = row_y1; ny += 1
@@ -853,6 +945,7 @@ rasterize_band_edges_window :: proc(
 	scratch: ^Scanline_Scratch,
 	out_cov: []f32,
 	cov_scale := 1.0,
+	micro_hairline := false,
 ) {
 	vw := vx1 - vx0
 	vh := vy1 - vy0
@@ -941,11 +1034,25 @@ rasterize_band_edges_window :: proc(
 		delete(dense_ys)
 	}
 
+	bucket_head_stack: [64]int = ---
+	edge_next_stack:   [512]int = ---
 	bucket_head: []int
 	edge_next: []int
+	bucket_head_heap := false
+	edge_next_heap := false
 	if use_aet {
-		bucket_head = make([]int, vh, context.temp_allocator)
-		edge_next = make([]int, len(edges), context.temp_allocator)
+		if vh <= len(bucket_head_stack) {
+			bucket_head = bucket_head_stack[:vh]
+		} else {
+			bucket_head = make([]int, vh, context.temp_allocator)
+			bucket_head_heap = true
+		}
+		if len(edges) <= len(edge_next_stack) {
+			edge_next = edge_next_stack[:len(edges)]
+		} else {
+			edge_next = make([]int, len(edges), context.temp_allocator)
+			edge_next_heap = true
+		}
 		for &bh in bucket_head {
 			bh = -1
 		}
@@ -960,9 +1067,9 @@ rasterize_band_edges_window :: proc(
 			bucket_head[r0] = ei
 		}
 	}
-	defer if use_aet {
-		delete(bucket_head, context.temp_allocator)
-		delete(edge_next, context.temp_allocator)
+	defer {
+		if bucket_head_heap { delete(bucket_head, context.temp_allocator) }
+		if edge_next_heap   { delete(edge_next, context.temp_allocator) }
 	}
 
 	for row in vy0..<vy1 {
@@ -1071,18 +1178,23 @@ rasterize_band_edges_window :: proc(
 
 		if row_has_dense {
 			dense_count := 0
+			max_cross := u16(0)
 			dense_x0 := vw
 			dense_x1 := 0
 			for lpx in 0..<vw {
 				if scratch.crossings[lpx] >= 2 && scratch.needs_dense[lpx] {
 					dense_count += 1
+					if scratch.crossings[lpx] > max_cross { max_cross = scratch.crossings[lpx] }
 					if lpx < dense_x0 { dense_x0 = lpx }
 					dense_x1 = lpx + 1
 				}
 			}
-			if dense_count > 0 {
+			// For micro-hairline strokes (< 0.05 px wide) with sparse crossings per pixel (<= 16),
+			// exact trapezoidal analytic coverage is strictly more accurate than 16-subscanline
+			// sampling (whose 0.0625 px spacing aliases hairlines) while avoiding dense fallback.
+			if dense_count > 0 && !(micro_hairline && rule == .Non_Zero && max_cross <= 16) {
 			if dense_count <= 32 && n_re <= 256 {
-				clipped_buf: [256]Clipped_Row_Edge
+				clipped_buf: [256]Clipped_Row_Edge = ---
 				n_clipped := 0
 				dx1_world := f64(vx0 + dense_x1)
 				for ri in 0..<n_re {
