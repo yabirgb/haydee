@@ -11,7 +11,7 @@ import pdf "pdf"
 import raster "raster"
 
 HAYDEE_NAME    :: "Haydee"
-HAYDEE_VERSION :: "0.2.0"
+HAYDEE_VERSION :: "0.3.0"
 
 MAX_LADO_PX       :: 65535
 PPM_CHUNK_BYTES   :: 256 * 1024

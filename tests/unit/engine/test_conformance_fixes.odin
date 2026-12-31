@@ -1696,3 +1696,94 @@ test_smask_uses_gs_time_ctm :: proc(t: ^testing.T) {
 	testing.expectf(t, right_px[0] >= 250 && right_px[2] <= 5, "Right half outside gs-time SMask must stay red, got %v", right_px)
 }
 
+@(test)
+test_subpixel_height_tiling_pattern_mosaico_bajo :: proc(t: ^testing.T) {
+	// Regression test for mosaico_bajo: a wide, very low tiling pattern (BBox [0 0 50 0.2],
+	// XStep 50, YStep 0.2, TilingType 1) must cover the left half of each 50pt column with
+	// full opacity and no background leakage across subpixel (<1px) and near-1px (>1px) scales.
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	pat_id := builder_add_stream(
+		&b,
+		"/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 50 0.2] /XStep 50 /YStep 0.2 /Resources << >>",
+		transmute([]u8)string("0.8 0.2 0.8 rg 0 0 25 0.2 re f"),
+	)
+	cs := "0 1 0 rg 0 0 200 200 re f /Pattern cs /P scn 0 0 200 200 re f 0.8 0.2 0.8 rg 25 0 25 200 re 75 0 25 200 re 125 0 25 200 re 175 0 25 200 re f"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+	data := build_single_page_pdf(&b, "[0 0 200 200]", fmt.tprintf("/Pattern << /P %d 0 R >>", pat_id), fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	// Test subpixel (400 -> h_px=0.4, 992 -> h_px=0.992 with 32px tail band) and near-1px (1008 -> h_px=1.008)
+	for side in ([3]int{400, 992, 1008}) {
+		fb: raster.Framebuffer
+		opts := engine.DEFAULT_RENDER_OPTIONS
+		opts.width_px = side
+		opts.height_px = side
+		_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+		testing.expect_value(t, rerr, engine.Engine_Error.None)
+
+		// Sample pattern-filled column (x=5% of width) in top, middle, and bottom (tail band) rows
+		px_x := side / 20
+		for row in ([3]int{side / 8, side / 2, side - 8}) {
+			c := px_rgba(&fb, px_x, row)
+			testing.expectf(t, c[0] >= 200 && c[0] <= 208 && c[1] >= 48 && c[1] <= 55 && c[2] >= 200 && c[2] <= 208,
+				"mosaico_bajo at side=%d (%d,%d) must be solid purple (~204,51,204), got %v", side, px_x, row, c)
+		}
+		raster.framebuffer_destroy(&fb)
+	}
+}
+
+@(test)
+test_large_smask_does_not_flush_streaming_ledger :: proc(t: ^testing.T) {
+	// Regression test for pages 359/383: an SMask /G form with >120K primitives exceeds the
+	// 24MB streaming IR arena threshold. engine_maybe_flush_ledger must NOT flush while
+	// Begin_SMask is open (smask_depth > 0), otherwise the SMask is dropped and remaining
+	// black mask geometry leaks directly onto the page.
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// Build a /G stream with 130,000 tiny `0 g` rectangles covering [0..100] x [0..100]
+	// (enough to exceed 24MB in the IR arena if streaming flush were erroneously allowed).
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, "0 g\n0 0 100 100 re f\n")
+	for _ in 0..<130_000 {
+		strings.write_string(&sb, "10 10 2 2 re f\n")
+	}
+	sm_form := builder_add_stream(
+		&b,
+		"/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray /I true >>",
+		transmute([]u8)strings.to_string(sb),
+	)
+	gs_id := builder_add_obj(&b, fmt.tprintf("<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /BC [1] /G %d 0 R >> >>", sm_form))
+
+	// Light blue backdrop, then dark red shape masked out to 0 by the luminosity SMask.
+	cs := "0.8 0.85 0.95 rg 0 0 100 100 re f q /M0 gs 0.9 0.05 0.05 rg 0 0 100 100 re f Q"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", fmt.tprintf("/ExtGState << /M0 %d 0 R >>", gs_id), fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 64
+	opts.height_px = 64
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	// Center pixel must remain the light-blue backdrop (~204, 217, 242), neither black nor red.
+	c := px_rgba(&fb, 32, 32)
+	testing.expectf(t, c[0] >= 198 && c[0] <= 210 && c[1] >= 211 && c[1] <= 223 && c[2] >= 236 && c[2] <= 248,
+		"Large luminosity SMask must mask out red without leaking black mask geometry, got %v", c)
+}
+

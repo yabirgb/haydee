@@ -360,6 +360,7 @@ Engine_Context :: struct {
 	group_count:               int,
 	group_depth:               int,
 	group_prim_count:          int,
+	smask_depth:               int,
 	nested_smask_calls:        int,
 	next_smask_id:             u64,
 
@@ -2306,7 +2307,7 @@ emit_ir_clip_cmd :: proc(eng: ^Engine_Context, p: raster.Path, rule: ir.Fill_Rul
 	if next_clip, cerr := ir.ledger_push_clip(eng.ledger, cur_clip, path_id, rule, dev_bb, ctm_id, flatness); cerr == .None {
 		eng.ir_clip_stack[len(eng.ir_clip_stack) - 1] = next_clip
 		_, _, _ = ir.ledger_emit_clip_path(eng.ledger, next_clip, dev_bb, ctm_id)
-		if eng.flush_fn != nil && len(eng.active_patterns) == 0 && len(eng.saved_clips) < 64 {
+		if eng.flush_fn != nil && len(eng.active_patterns) == 0 && eng.smask_depth == 0 && len(eng.saved_clips) < 64 {
 			c_verbs := make([]raster.Path_Verb, len(p.verbs), eng.arena_alloc)
 			c_pts   := make([]gfx.Vec2, len(p.points), eng.arena_alloc)
 			copy(c_verbs, p.verbs)
@@ -2327,7 +2328,7 @@ engine_maybe_flush_ledger :: proc(eng: ^Engine_Context) {
 	if eng.flush_fn == nil || eng.ledger == nil || eng.ledger.arena == nil {
 		return
 	}
-	if eng.group_depth > 0 || len(eng.active_patterns) > 0 || eng.text_state.in_tk_group || len(eng.saved_clips) > 32 {
+	if eng.group_depth > 0 || eng.smask_depth > 0 || len(eng.active_patterns) > 0 || eng.text_state.in_tk_group || len(eng.saved_clips) > 32 {
 		return
 	}
 	if len(eng.eng_frames) > 0 && eng.eng_frames[len(eng.eng_frames) - 1].smask_id != 0 {
@@ -2373,7 +2374,11 @@ emit_ir_smask_cmd :: proc(eng: ^Engine_Context, kind: ir.Primitive_Kind, sm: gfx
 		_, _, _ = ir.ledger_emit_smask_clear(eng.ledger)
 	case .End_SMask:
 		_, _, _ = ir.ledger_emit_smask_end(eng.ledger)
+		if eng.smask_depth > 0 {
+			eng.smask_depth -= 1
+		}
 	case .Begin_SMask:
+		eng.smask_depth += 1
 		if sm_id, serr := ir.ledger_add_smask(eng.ledger, ir.SMask_Desc{
 			kind         = .Alpha if sm.kind == .Alpha else .Luminosity,
 			has_bc       = sm.has_bc,

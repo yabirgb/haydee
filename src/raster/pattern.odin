@@ -599,11 +599,13 @@ render_pattern_fill_onto_surface :: proc(
 	w_px := math.hypot(vx.x, vx.y)
 	h_px := math.hypot(vy.x, vy.y)
 
-	// 1D strip-collapsed periodic pattern rendering (only for strongly anisotropic 1D strips, e.g. mosaico_estrecho)
+	// 1D strip-collapsed periodic pattern rendering for non-overlapping subpixel-step 1D strips (e.g. mosaico_estrecho, mosaico_bajo)
 	axis_aligned_pat := abs(pat_to_dev.b) <= 1e-9 && abs(pat_to_dev.c) <= 1e-9
-	collapse_x := axis_aligned_pat && w_px < 0.25 && h_px >= 1.0 && nx_f > 64.0 && ny_f <= f64(MAX_PATTERN_TILES_PER_BAND) &&
+	collapse_x := axis_aligned_pat && w_px < 1.0 && h_px >= 1.0 &&
+	              abs(iy_min_f) <= 1e15 && abs(iy_max_f) <= 1e15 && ny_f <= f64(MAX_PATTERN_TILES_PER_BAND) &&
 	              ((bbox.x1 - bbox.x0) * abs(pat_to_dev.a)) <= w_px + 1e-6 && abs(pat_to_dev.a) > 1e-18
-	collapse_y := axis_aligned_pat && h_px < 0.25 && w_px >= 1.0 && ny_f > 64.0 && nx_f <= f64(MAX_PATTERN_TILES_PER_BAND) &&
+	collapse_y := axis_aligned_pat && h_px < 1.0 && w_px >= 1.0 &&
+	              abs(ix_min_f) <= 1e15 && abs(ix_max_f) <= 1e15 && nx_f <= f64(MAX_PATTERN_TILES_PER_BAND) &&
 	              ((bbox.y1 - bbox.y0) * abs(pat_to_dev.d)) <= h_px + 1e-6 && abs(pat_to_dev.d) > 1e-18
 
 	both_subpixel_dense := (w_px < 1.0 && h_px < 1.0 && nx_f * ny_f > 256.0)
@@ -763,7 +765,9 @@ render_pattern_fill_onto_surface :: proc(
 		}
 	}
 
-	// Fast canonical tile blit for non-overlapping, integer-step, non-nested tiling patterns
+	// Fast canonical tile blit for non-overlapping, integer-step, non-nested tiling patterns.
+	// Per ISO 32000-1 §8.7.3.1 (Table 75), TilingType 1 permits snapping a near-1px step to 1 device pixel
+	// to avoid subpixel tile-boundary seams when cell height/width is ~1 device pixel.
 	has_nested_pat := false
 	for pc in pat.cmds {
 		if pc.kind == .Fill_Pattern {
@@ -777,17 +781,35 @@ render_pattern_fill_onto_surface :: proc(
 	step_y_dev := sy * pat_to_dev.d
 	int_sx := int(math.round(abs(step_x_dev)))
 	int_sy := int(math.round(abs(step_y_dev)))
+	snap_x_ok := abs(abs(step_x_dev) - f64(int_sx)) <= 1e-5 || (int_sx == 1 && abs(abs(step_x_dev) - 1.0) <= 0.05)
+	snap_y_ok := abs(abs(step_y_dev) - f64(int_sy)) <= 1e-5 || (int_sy == 1 && abs(abs(step_y_dev) - 1.0) <= 0.05)
 	if pat.tiling_type == 1 && !has_nested_pat && !gfx.rect_is_empty(cell0_dev) &&
 	   abs(pat_to_dev.b) <= 1e-9 && abs(pat_to_dev.c) <= 1e-9 &&
 	   int_sx >= 1 && int_sy >= 1 && int_sx <= 256 && int_sy <= 256 &&
-	   abs(abs(step_x_dev) - f64(int_sx)) <= 1e-5 && abs(abs(step_y_dev) - f64(int_sy)) <= 1e-5 &&
+	   snap_x_ok && snap_y_ok &&
 	   (cell0_dev.x1 - cell0_dev.x0) <= abs(step_x_dev) + 1e-5 &&
 	   (cell0_dev.y1 - cell0_dev.y0) <= abs(step_y_dev) + 1e-5 &&
 	   (ix_max - ix_min + 1) * (iy_max - iy_min + 1) > 4 {
-		cx0 := int(math.floor(cell0_dev.x0))
-		cy0 := int(math.floor(cell0_dev.y0))
-		cx1 := int(math.ceil(cell0_dev.x1))
-		cy1 := int(math.ceil(cell0_dev.y1))
+		eff_mat := pat_to_dev
+		eff_cell0 := cell0_dev
+		if int_sx == 1 && abs(abs(step_x_dev) - 1.0) > 1e-5 {
+			eff_mat.a = (1.0 if pat_to_dev.a >= 0.0 else -1.0) / sx
+			cx0_snap := math.round(cell0_dev.x0)
+			min_bx := min(bbox.x0 * eff_mat.a, bbox.x1 * eff_mat.a)
+			eff_mat.e = cx0_snap - min_bx
+			eff_cell0 = gfx.matrix_transform_rect(eff_mat, bbox)
+		}
+		if int_sy == 1 && abs(abs(step_y_dev) - 1.0) > 1e-5 {
+			eff_mat.d = (1.0 if pat_to_dev.d >= 0.0 else -1.0) / sy
+			cy0_snap := math.round(cell0_dev.y0)
+			min_by := min(bbox.y0 * eff_mat.d, bbox.y1 * eff_mat.d)
+			eff_mat.f = cy0_snap - min_by
+			eff_cell0 = gfx.matrix_transform_rect(eff_mat, bbox)
+		}
+		cx0 := int(math.floor(eff_cell0.x0))
+		cy0 := int(math.floor(eff_cell0.y0))
+		cx1 := int(math.ceil(eff_cell0.x1))
+		cy1 := int(math.ceil(eff_cell0.y1))
 		cw := cx1 - cx0
 		ch := cy1 - cy0
 		if cw > 0 && ch > 0 && cw <= int_sx && ch <= int_sy {
@@ -795,13 +817,35 @@ render_pattern_fill_onto_surface :: proc(
 			cell_surf, ok_cs := band_surface_alloc(cw, ch, true, false, 1.0, .Normal, alloc)
 			if ok_cs {
 				band_surface_clear_rgba(&cell_surf, gfx.RGBA_F64{0, 0, 0, 0})
-				cell_mat := pat_to_dev
+				cell_mat := eff_mat
 				cell_mat.e -= f64(cx0)
 				exec_tile_cmds_with_clip(&cell_surf, tile_clip_cmd, pat.cmds, cell_mat, cy0, cw, ch, &sub_ctx, arena, scratch_arena)
 
-				sign_x := int(math.round(step_x_dev))
-				sign_y := int(math.round(step_y_dev))
-				for iy in iy_min..=iy_max {
+				sign_x := int_sx if step_x_dev >= 0.0 else -int_sx
+				sign_y := int_sy if step_y_dev >= 0.0 else -int_sy
+				blit_ix_min := ix_min
+				blit_ix_max := ix_max
+				blit_iy_min := iy_min
+				blit_iy_max := iy_max
+				if int_sx == 1 && abs(abs(step_x_dev) - 1.0) > 1e-5 {
+					if sign_x > 0 {
+						blit_ix_min = vis_win.x0 - cx1
+						blit_ix_max = vis_win.x1 - cx0
+					} else {
+						blit_ix_min = cx0 - vis_win.x1
+						blit_ix_max = cx1 - vis_win.x0
+					}
+				}
+				if int_sy == 1 && abs(abs(step_y_dev) - 1.0) > 1e-5 {
+					if sign_y > 0 {
+						blit_iy_min = band_y0_i + vis_win.y0 - cy1
+						blit_iy_max = band_y0_i + vis_win.y1 - cy0
+					} else {
+						blit_iy_min = cy0 - (band_y0_i + vis_win.y1)
+						blit_iy_max = cy1 - (band_y0_i + vis_win.y0)
+					}
+				}
+				for iy in blit_iy_min..=blit_iy_max {
 					dy_px := iy * sign_y
 					ty0 := cy0 + dy_px - band_y0_i
 					ty1 := cy1 + dy_px - band_y0_i
@@ -810,7 +854,7 @@ render_pattern_fill_onto_surface :: proc(
 					if oy1 <= oy0 {
 						continue
 					}
-					for ix in ix_min..=ix_max {
+					for ix in blit_ix_min..=blit_ix_max {
 						dx_px := ix * sign_x
 						tx0 := cx0 + dx_px
 						tx1 := cx1 + dx_px
