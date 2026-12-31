@@ -246,6 +246,74 @@ lookup_lattice_index :: proc(cache: ^Lattice_Band_Cache, sh: ^Shading_Desc, sh_c
 	return nil
 }
 
+// Giant_Path_Edge_Cache pre-flattens giant straight-segment Fill_Path commands (>= 100K verbs)
+// into a single shared read-only []Compact_Page_Edge (16 B/edge) so band workers avoid
+// duplicating 40 B/edge Band_Edge + 33 B/edge Row_Active_Edge buffers per thread.
+@(private)
+Giant_Path_Entry :: struct {
+	cmd_idx: int,
+	edges:   [dynamic]Compact_Page_Edge,
+}
+
+@(private)
+Giant_Path_Edge_Cache :: struct {
+	entries: [dynamic]Giant_Path_Entry,
+}
+
+@(private)
+destroy_giant_path_cache :: proc(cache: ^Giant_Path_Edge_Cache) {
+	if cache == nil {
+		return
+	}
+	for &ent in cache.entries {
+		delete(ent.edges)
+	}
+	delete(cache.entries)
+	cache^ = {}
+}
+
+@(private)
+build_giant_path_cache_for_soa :: proc(hot: ^Hot_Cmd_SoA, cold: ^Cold_Cmd_Payloads, page_w, page_h: int) -> Giant_Path_Edge_Cache {
+	cache := Giant_Path_Edge_Cache{}
+	if page_w > 16384 || page_h > 16384 {
+		return cache
+	}
+	for i in 0..<hot.count {
+		if hot.kinds[i] != .Fill_Path {
+			continue
+		}
+		draw := &cold.draws[hot.payload_ids[i]]
+		if draw.color.a <= 0.0 || len(draw.path.verbs) < 100_000 {
+			continue
+		}
+		ctm := cold.ctms[hot.ctm_ids[i]]
+		flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+		edges: [dynamic]Compact_Page_Edge
+		if flatten_path_to_compact_page_edges(&edges, draw.path, ctm, f64(page_w), f64(page_h), flatness) {
+			append(&cache.entries, Giant_Path_Entry{
+				cmd_idx = i,
+				edges   = edges,
+			})
+		} else {
+			delete(edges)
+		}
+	}
+	return cache
+}
+
+@(private)
+lookup_giant_path_edges :: #force_inline proc "contextless" (cache: ^Giant_Path_Edge_Cache, cmd_idx: int) -> ([]Compact_Page_Edge, bool) {
+	if cache == nil {
+		return nil, false
+	}
+	for &ent in cache.entries {
+		if ent.cmd_idx == cmd_idx {
+			return ent.edges[:], true
+		}
+	}
+	return nil, false
+}
+
 @(private)
 clip_intersect_surf_window :: proc(win: Surf_Window, clip: ^Band_Clip_State) -> Surf_Window {
 	if clip == nil || clip.kind == .Unclipped {
@@ -605,6 +673,7 @@ exec_single_draw_cmd_soa :: proc(
 	conflate: ^Subpixel_Conflation_Buf = nil,
 	lattice_cache: ^Lattice_Band_Cache = nil,
 	repeat_count: int = 1,
+	giant_cache: ^Giant_Path_Edge_Cache = nil,
 ) {
 	if cur_clip.kind == .Empty || surf_window_empty(cur_frame.win) {
 		return
@@ -764,13 +833,20 @@ exec_single_draw_cmd_soa :: proc(
 			return
 		}
 
-		clear(edges)
-		flatness := draw.flatness if draw.flatness > 0.0 else 1.0
-		flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
-		if len(edges^) == 0 {
-			return
+		if gp_edges, ok_gp := lookup_giant_path_edges(giant_cache, cmd_idx); ok_gp && parent_ctm.a == 1 && parent_ctm.b == 0 && parent_ctm.c == 0 && parent_ctm.d == 1 && parent_ctm.e == 0 && parent_ctm.f == 0 {
+			if len(gp_edges) == 0 {
+				return
+			}
+			rasterize_compact_page_edges_window(gp_edges, draw.rule, band_y0_i, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf)
+		} else {
+			clear(edges)
+			flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+			flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
+			if len(edges^) == 0 {
+				return
+			}
+			rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 		}
-		rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 		if repeat_count > 1 && !cur_frame.surf.knockout && !alpha_is_shape && draw.blend_mode == .Normal {
 			sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
 			sparse_composite_repeated_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, repeat_count)
@@ -1101,6 +1177,7 @@ exec_cmds_onto_surface_soa :: proc(
 	pre_clip: ^Band_Clip_State = nil,
 	plan: ^Shortcut_Plan = nil,
 	lattice_cache: ^Lattice_Band_Cache = nil,
+	giant_cache: ^Giant_Path_Edge_Cache = nil,
 ) {
 	if hot == nil || cold == nil || hot.count <= 0 {
 		return
@@ -1218,6 +1295,7 @@ exec_cmds_onto_surface_soa :: proc(
 					&conflate,
 					lattice_cache,
 					rep,
+					giant_cache,
 				)
 				virtual.arena_temp_end(draw_tmp)
 				ri += rep
@@ -1456,6 +1534,8 @@ exec_cmds_onto_surface_soa :: proc(
 				scratch_arena,
 				&conflate,
 				lattice_cache,
+				1,
+				giant_cache,
 			)
 		}
 
@@ -1640,6 +1720,7 @@ render_single_band_soa :: proc(
 	scratch_arena: ^virtual.Arena,
 	plan: ^Shortcut_Plan = nil,
 	lattice_cache: ^Lattice_Band_Cache = nil,
+	giant_cache: ^Giant_Path_Edge_Cache = nil,
 ) {
 	virtual.arena_free_all(arena)
 	virtual.arena_free_all(scratch_arena)
@@ -1744,6 +1825,7 @@ render_single_band_soa :: proc(
 		nil,
 		plan,
 		lattice_cache,
+		giant_cache,
 	)
 
 	for row in 0..<band_h {
@@ -2178,6 +2260,7 @@ exec_single_draw_cmd_rgba8 :: proc(
 	arena: ^virtual.Arena,
 	repeat_count: int = 1,
 	seam: ^Clip_Seam_Cache = nil,
+	giant_cache: ^Giant_Path_Edge_Cache = nil,
 ) {
 	if cur_clip.kind == .Empty {
 		return
@@ -2221,13 +2304,20 @@ exec_single_draw_cmd_rgba8 :: proc(
 			composite_rect_rgba8(fb, band_y0_i, dev_bb.x0, dev_bb.y0 - band_y0, dev_bb.x1, dev_bb.y1 - band_y0, draw_win, cur_clip, draw.color, repeat_count)
 			return
 		}
-		clear(edges)
-		flatness := draw.flatness if draw.flatness > 0.0 else 1.0
-		flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
-		if len(edges^) == 0 {
-			return
+		if gp_edges, ok_gp := lookup_giant_path_edges(giant_cache, cmd_idx); ok_gp {
+			if len(gp_edges) == 0 {
+				return
+			}
+			rasterize_compact_page_edges_window(gp_edges, draw.rule, band_y0_i, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf)
+		} else {
+			clear(edges)
+			flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+			flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
+			if len(edges^) == 0 {
+				return
+			}
+			rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 		}
-		rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 		composite_cov_window_rgba8(fb, band_y0_i, cov_buf, draw_win, cur_clip, draw.color, repeat_count, seam)
 
 	case .Stroke_Path:
@@ -2297,6 +2387,7 @@ render_single_band_rgba8 :: proc(
 	arena: ^virtual.Arena,
 	scratch_arena: ^virtual.Arena,
 	plan: ^Shortcut_Plan = nil,
+	giant_cache: ^Giant_Path_Edge_Cache = nil,
 ) {
 	band_w := fb.width
 	paper_packed := pack_opaque_rgba8(clear_color.r, clear_color.g, clear_color.b)
@@ -2383,7 +2474,7 @@ render_single_band_rgba8 :: proc(
 					rep += 1
 				}
 				draw_tmp := virtual.arena_temp_begin(scratch_arena)
-				exec_single_draw_cmd_rgba8(fb, hot, cold, k, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, rep, &seam)
+				exec_single_draw_cmd_rgba8(fb, hot, cold, k, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, rep, &seam, giant_cache)
 				virtual.arena_temp_end(draw_tmp)
 				ri += rep
 			}
@@ -2413,7 +2504,7 @@ render_single_band_rgba8 :: proc(
 				}
 			}
 		case .Fill_Path, .Stroke_Path:
-			exec_single_draw_cmd_rgba8(fb, hot, cold, cmd_idx, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, 1, &seam)
+			exec_single_draw_cmd_rgba8(fb, hot, cold, cmd_idx, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, 1, &seam, giant_cache)
 		}
 		virtual.arena_temp_end(cmd_tmp)
 		cmd_idx += 1
@@ -2427,6 +2518,7 @@ Band_Job_Shared :: struct {
 	cold:          ^Cold_Cmd_Payloads,
 	plan:          ^Shortcut_Plan,
 	lattice_cache: ^Lattice_Band_Cache,
+	giant_cache:   ^Giant_Path_Edge_Cache,
 	clear_color:   gfx.RGBA_F64,
 	preserve_fb:   bool,
 	direct_rgba8:  bool,
@@ -2543,9 +2635,9 @@ band_worker_proc :: proc(task: thread.Task) {
 		bh := min(shared.band_height, shared.fb.height - y0)
 		if bh > 0 {
 			if shared.direct_rgba8 {
-				render_single_band_rgba8(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, &arg.arena, &arg.scratch_arena, shared.plan)
+				render_single_band_rgba8(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, &arg.arena, &arg.scratch_arena, shared.plan, shared.giant_cache)
 			} else {
-				render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &arg.arena, &arg.scratch_arena, shared.plan, shared.lattice_cache)
+				render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &arg.arena, &arg.scratch_arena, shared.plan, shared.lattice_cache, shared.giant_cache)
 			}
 		}
 	}
@@ -2568,9 +2660,9 @@ persistent_band_worker_proc :: proc(task: thread.Task) {
 		bh := min(shared.band_height, shared.fb.height - y0)
 		if bh > 0 {
 			if shared.direct_rgba8 {
-				render_single_band_rgba8(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, &w.arena, &w.scratch_arena, shared.plan)
+				render_single_band_rgba8(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, &w.arena, &w.scratch_arena, shared.plan, shared.giant_cache)
 			} else {
-				render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &w.arena, &w.scratch_arena, shared.plan, shared.lattice_cache)
+				render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &w.arena, &w.scratch_arena, shared.plan, shared.lattice_cache, shared.giant_cache)
 			}
 		}
 	}
@@ -2605,19 +2697,30 @@ render_soa_parallel :: proc(
 	if n_threads <= 0 {
 		n_threads = clamp(os.get_processor_core_count(), 1, 16)
 	}
-	// Cap concurrency on extreme single-path edge counts (e.g. ovillo 1M+ edges, abismo 4M-verb grid)
-	// to bound per-worker peak RSS.
+	giant_cache := build_giant_path_cache_for_soa(hot, cold, fb.width, fb.height)
+	defer destroy_giant_path_cache(&giant_cache)
+	giant_ptr: ^Giant_Path_Edge_Cache = &giant_cache if len(giant_cache.entries) > 0 else nil
+
+	// Cap concurrency on extreme uncached single-path edge counts to bound per-worker peak RSS.
 	if cfg.thread_count <= 0 && n_threads > 2 {
-		max_verbs := 0
-		for &d in cold.draws {
-			if len(d.path.verbs) > max_verbs {
-				max_verbs = len(d.path.verbs)
+		max_uncached_verbs := 0
+		for i in 0..<hot.count {
+			if hot.kinds[i] == .Fill_Path || hot.kinds[i] == .Stroke_Path || hot.kinds[i] == .Clip_Path {
+				if _, ok_gp := lookup_giant_path_edges(giant_ptr, i); ok_gp {
+					continue
+				}
+				nv := len(cold.draws[hot.payload_ids[i]].path.verbs)
+				if nv > max_uncached_verbs {
+					max_uncached_verbs = nv
+				}
 			}
 		}
-		if max_verbs >= 2_000_000 {
+		if max_uncached_verbs >= 2_000_000 {
 			n_threads = min(n_threads, 2)
-		} else if max_verbs >= 100_000 {
+		} else if max_uncached_verbs >= 100_000 {
 			n_threads = min(n_threads, 4)
+		} else if giant_ptr != nil {
+			n_threads = min(n_threads, 8)
 		}
 	}
 	n_threads = min(n_threads, total_bands)
@@ -2652,9 +2755,9 @@ render_soa_parallel :: proc(
 					y0 := b * band_h
 					bh := min(band_h, fb.height - y0)
 					if direct_rgba8 {
-						render_single_band_rgba8(fb, hot, cold, cfg.clear_color, y0, bh, &w0.arena, &w0.scratch_arena, plan_ptr)
+						render_single_band_rgba8(fb, hot, cold, cfg.clear_color, y0, bh, &w0.arena, &w0.scratch_arena, plan_ptr, giant_ptr)
 					} else {
-						render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &w0.arena, &w0.scratch_arena, plan_ptr, lattice_ptr)
+						render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &w0.arena, &w0.scratch_arena, plan_ptr, lattice_ptr, giant_ptr)
 					}
 				}
 				sync.mutex_unlock(&g_band_pool.mu)
@@ -2678,9 +2781,9 @@ render_soa_parallel :: proc(
 			y0 := b * band_h
 			bh := min(band_h, fb.height - y0)
 			if direct_rgba8 {
-				render_single_band_rgba8(fb, hot, cold, cfg.clear_color, y0, bh, &arena, &scratch_arena, plan_ptr)
+				render_single_band_rgba8(fb, hot, cold, cfg.clear_color, y0, bh, &arena, &scratch_arena, plan_ptr, giant_ptr)
 			} else {
-				render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &arena, &scratch_arena, plan_ptr, lattice_ptr)
+				render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &arena, &scratch_arena, plan_ptr, lattice_ptr, giant_ptr)
 			}
 		}
 		return Render_Stats{bands_rendered = total_bands, threads_used = 1}, .None
@@ -2692,6 +2795,7 @@ render_soa_parallel :: proc(
 		cold          = cold,
 		plan          = plan_ptr,
 		lattice_cache = lattice_ptr,
+		giant_cache   = giant_ptr,
 		clear_color   = cfg.clear_color,
 		preserve_fb   = cfg.preserve_fb,
 		direct_rgba8  = direct_rgba8,

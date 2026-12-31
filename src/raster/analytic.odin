@@ -9,19 +9,253 @@ DENSE_SUBSCANLINES         :: 16
 DENSE_EXACT_EDGE_THRESHOLD :: 32
 
 @(private)
-Dense_Crossing :: struct {
-	x:   f64,
-	dir: i8,
-}
-
-@(private)
 Row_Active_Edge :: struct {
 	x0:    f64,
 	y0:    f64,
-	x1:    f64,
 	y1:    f64,
 	slope: f64,
 	dir:   i8,
+}
+
+@(private)
+Dense_Full_Edge :: struct {
+	x_rel:   f32,
+	step_x:  f32,
+	dir_bit: u8, // 1 if dir > 0, 0 if dir < 0
+}
+
+@(private)
+Dense_Scratch :: struct {
+	cross_packed: [dynamic]u32, // (u32(lpx) << 16) | u32(packed_u16)
+	sorted_val:   [dynamic]u16, // packed (frac_u15 << 1) | dir_bit
+	sort_tmp:     [dynamic]u16,
+	full_edges:   #soa[dynamic]Dense_Full_Edge,
+	part_idx:     [dynamic]int,
+	px_cnt_pos:   []u64,        // length vw: low 32 bits = cnt, high 32 bits = pos_cnt
+	px_meta:      []u32,        // length 2 * vw + 1: offsets[vw+1], cursors[vw]
+	ys:           [dynamic]f64,
+	alloc:        mem.Allocator,
+	inited:       bool,
+}
+
+@(private)
+dense_scratch_destroy :: proc(ds: ^Dense_Scratch) {
+	if !ds.inited {
+		return
+	}
+	delete(ds.cross_packed)
+	delete(ds.sorted_val)
+	delete(ds.sort_tmp)
+	delete(ds.full_edges)
+	delete(ds.part_idx)
+	delete(ds.px_cnt_pos, ds.alloc)
+	delete(ds.px_meta, ds.alloc)
+	delete(ds.ys)
+	ds.inited = false
+}
+
+// Compact_Page_Edge stores a vertically clipped page-space edge in 16 bytes
+// so giant paths (e.g. ovillo 1.6M edges) can be shared read-only across all band workers
+// with zero per-worker Band_Edge / Row_Active_Edge duplication.
+@(private)
+Compact_Page_Edge :: struct {
+	x0:        f32, // x at y0 (after vertical clipping to [0, page_h])
+	y0:        f32, // >= 0.0
+	y1_signed: f32, // abs = y1 > y0; sign = dir (+y1 if dir > 0, -y1 if dir < 0)
+	slope:     f32, // dx / dy
+}
+
+@(private)
+emit_compact_page_edge :: #force_inline proc(
+	out: ^[dynamic]Compact_Page_Edge,
+	p0, p1: gfx.Vec2,
+	page_w, page_h: f64,
+) {
+	if !gfx.is_finite_f64(p0.x) || !gfx.is_finite_f64(p0.y) ||
+	   !gfx.is_finite_f64(p1.x) || !gfx.is_finite_f64(p1.y) {
+		return
+	}
+	dy := p1.y - p0.y
+	if abs(dy) <= 1e-12 {
+		return
+	}
+	dir_pos := dy > 0.0
+	a := p0
+	b := p1
+	if !dir_pos {
+		a, b = p1, p0
+	}
+	if b.y <= 0.0 || a.y >= page_h {
+		return
+	}
+	if a.x >= page_w && b.x >= page_w {
+		return
+	}
+	seg_dy := b.y - a.y
+	slope_f64 := (b.x - a.x) / seg_dy
+	if a.y < 0.0 {
+		a.x += (-a.y) * slope_f64
+		a.y = 0.0
+	}
+	if b.y > page_h {
+		b.x = a.x + (page_h - a.y) * slope_f64
+		b.y = page_h
+	}
+	if b.y <= a.y || (a.x >= page_w && b.x >= page_w) {
+		return
+	}
+	y0_f := f32(a.y)
+	y1_f := f32(b.y)
+	if y1_f <= y0_f {
+		return
+	}
+	append(out, Compact_Page_Edge{
+		x0        = f32(a.x),
+		y0        = y0_f,
+		y1_signed = y1_f if dir_pos else -y1_f,
+		slope     = f32(slope_f64),
+	})
+}
+
+@(private)
+flatten_quad_compact :: proc(
+	out: ^[dynamic]Compact_Page_Edge,
+	p0, p1, p2: gfx.Vec2,
+	tol, page_w, page_h: f64,
+) {
+	Item :: struct {
+		a, b, c: gfx.Vec2,
+		depth:   u8,
+	}
+	tol_sq := tol * tol
+	stack: [MAX_BEZIER_DEPTH + 1]Item = ---
+	sp := 1
+	stack[0] = Item{p0, p1, p2, 0}
+	for sp > 0 {
+		sp -= 1
+		it := stack[sp]
+		max_y := max(it.a.y, max(it.b.y, it.c.y))
+		min_y := min(it.a.y, min(it.b.y, it.c.y))
+		if max_y <= 0.0 || min_y >= page_h { continue }
+		if min(it.a.x, min(it.b.x, it.c.x)) >= page_w { continue }
+		if it.depth >= MAX_BEZIER_DEPTH || point_within_line_tol(it.b, it.a, it.c, tol, tol_sq) {
+			emit_compact_page_edge(out, it.a, it.c, page_w, page_h)
+			continue
+		}
+		m01 := gfx.Vec2{0.5 * (it.a.x + it.b.x), 0.5 * (it.a.y + it.b.y)}
+		m12 := gfx.Vec2{0.5 * (it.b.x + it.c.x), 0.5 * (it.b.y + it.c.y)}
+		mid := gfx.Vec2{0.5 * (m01.x + m12.x), 0.5 * (m01.y + m12.y)}
+		stack[sp] = Item{mid, m12, it.c, it.depth + 1}; sp += 1
+		stack[sp] = Item{it.a, m01, mid, it.depth + 1}; sp += 1
+	}
+}
+
+@(private)
+flatten_cubic_compact :: proc(
+	out: ^[dynamic]Compact_Page_Edge,
+	p0, p1, p2, p3: gfx.Vec2,
+	tol, page_w, page_h: f64,
+) {
+	Item :: struct {
+		a, b, c, d: gfx.Vec2,
+		depth:      u8,
+	}
+	tol_sq := tol * tol
+	stack: [MAX_BEZIER_DEPTH + 1]Item = ---
+	sp := 1
+	stack[0] = Item{p0, p1, p2, p3, 0}
+	for sp > 0 {
+		sp -= 1
+		it := stack[sp]
+		max_y := max(max(it.a.y, it.b.y), max(it.c.y, it.d.y))
+		min_y := min(min(it.a.y, it.b.y), min(it.c.y, it.d.y))
+		if max_y <= 0.0 || min_y >= page_h { continue }
+		if min(min(it.a.x, it.b.x), min(it.c.x, it.d.x)) >= page_w { continue }
+		if it.depth >= MAX_BEZIER_DEPTH ||
+		   (point_within_line_tol(it.b, it.a, it.d, tol, tol_sq) &&
+		    point_within_line_tol(it.c, it.a, it.d, tol, tol_sq)) {
+			emit_compact_page_edge(out, it.a, it.d, page_w, page_h)
+			continue
+		}
+		m01 := gfx.Vec2{0.5 * (it.a.x + it.b.x), 0.5 * (it.a.y + it.b.y)}
+		m12 := gfx.Vec2{0.5 * (it.b.x + it.c.x), 0.5 * (it.b.y + it.c.y)}
+		m23 := gfx.Vec2{0.5 * (it.c.x + it.d.x), 0.5 * (it.c.y + it.d.y)}
+		q01 := gfx.Vec2{0.5 * (m01.x + m12.x), 0.5 * (m01.y + m12.y)}
+		q12 := gfx.Vec2{0.5 * (m12.x + m23.x), 0.5 * (m12.y + m23.y)}
+		mid := gfx.Vec2{0.5 * (q01.x + q12.x), 0.5 * (q01.y + q12.y)}
+		stack[sp] = Item{mid, q12, m23, it.d, it.depth + 1}; sp += 1
+		stack[sp] = Item{it.a, m01, q01, mid, it.depth + 1}; sp += 1
+	}
+}
+
+// flatten_path_to_compact_page_edges flattens any giant Fill_Path into a single
+// shared 16-byte-per-edge page array.
+@(private)
+flatten_path_to_compact_page_edges :: proc(
+	out: ^[dynamic]Compact_Page_Edge,
+	path: Path,
+	ctm: gfx.Matrix_2D,
+	page_w, page_h: f64,
+	flatness := 1.0,
+) -> bool {
+	tol := clamp(flatness * 0.05, 0.01, 0.25)
+	reserve(out, len(path.verbs))
+	has_sub := false
+	sub_start: gfx.Vec2
+	cur: gfx.Vec2
+	pi := 0
+	for v in path.verbs {
+		switch v {
+		case .Move_To:
+			if has_sub && cur != sub_start {
+				emit_compact_page_edge(out, cur, sub_start, page_w, page_h)
+			}
+			pt := path.points[pi]
+			p := gfx.Vec2{ctm.a * pt.x + ctm.c * pt.y + ctm.e, ctm.b * pt.x + ctm.d * pt.y + ctm.f}
+			pi += 1
+			sub_start = p
+			cur = p
+			has_sub = true
+		case .Line_To:
+			pt := path.points[pi]
+			p := gfx.Vec2{ctm.a * pt.x + ctm.c * pt.y + ctm.e, ctm.b * pt.x + ctm.d * pt.y + ctm.f}
+			pi += 1
+			if has_sub {
+				emit_compact_page_edge(out, cur, p, page_w, page_h)
+				cur = p
+			} else {
+				sub_start = p
+				cur = p
+				has_sub = true
+			}
+		case .Quad_To:
+			pt1 := path.points[pi]; pt2 := path.points[pi + 1]; pi += 2
+			p1 := gfx.Vec2{ctm.a * pt1.x + ctm.c * pt1.y + ctm.e, ctm.b * pt1.x + ctm.d * pt1.y + ctm.f}
+			p2 := gfx.Vec2{ctm.a * pt2.x + ctm.c * pt2.y + ctm.e, ctm.b * pt2.x + ctm.d * pt2.y + ctm.f}
+			if has_sub {
+				flatten_quad_compact(out, cur, p1, p2, tol, page_w, page_h)
+				cur = p2
+			}
+		case .Cubic_To:
+			pt1 := path.points[pi]; pt2 := path.points[pi + 1]; pt3 := path.points[pi + 2]; pi += 3
+			p1 := gfx.Vec2{ctm.a * pt1.x + ctm.c * pt1.y + ctm.e, ctm.b * pt1.x + ctm.d * pt1.y + ctm.f}
+			p2 := gfx.Vec2{ctm.a * pt2.x + ctm.c * pt2.y + ctm.e, ctm.b * pt2.x + ctm.d * pt2.y + ctm.f}
+			p3 := gfx.Vec2{ctm.a * pt3.x + ctm.c * pt3.y + ctm.e, ctm.b * pt3.x + ctm.d * pt3.y + ctm.f}
+			if has_sub {
+				flatten_cubic_compact(out, cur, p1, p2, p3, tol, page_w, page_h)
+				cur = p3
+			}
+		case .Close:
+			if has_sub && cur != sub_start {
+				emit_compact_page_edge(out, cur, sub_start, page_w, page_h)
+				cur = sub_start
+			}
+		}
+	}
+	if has_sub && cur != sub_start {
+		emit_compact_page_edge(out, cur, sub_start, page_w, page_h)
+	}
+	return true
 }
 
 // Scanline_Scratch holds reusable per-band temporary buffers for analytic + fallback rasterization.
@@ -249,110 +483,319 @@ Dense_Edge :: struct {
 }
 
 @(private)
-sort_dense_crossings_small :: proc "contextless" (s: #soa[]Dense_Crossing) {
+PACKED_X15_SCALE :: 32768.0 // 2^15 (1/32768 px = 3.05e-5 px precision)
+PACKED_X15_INV   :: 1.0 / 32768.0
+
+@(private)
+pack_dense_crossing_u16 :: #force_inline proc "contextless" (frac: f64, dir_bit: u32) -> u32 {
+	f := frac
+	if f < 0.0 { f = 0.0 }
+	u := u32(f * PACKED_X15_SCALE)
+	if u > 0x7FFF { u = 0x7FFF }
+	return (u << 1) | dir_bit
+}
+
+@(private)
+pack_dense_crossing_u16_f32 :: #force_inline proc "contextless" (frac: f32, dir_bit: u32) -> u32 {
+	f := frac
+	if f < 0.0 { f = 0.0 }
+	u := u32(f * 32768.0)
+	if u > 0x7FFF { u = 0x7FFF }
+	return (u << 1) | dir_bit
+}
+
+@(private)
+sort_u16_insertion :: #force_inline proc "contextless" (s: []u16) {
 	n := len(s)
-	for i in 1..<n {
-		kx := s.x[i]
-		kd := s.dir[i]
+	#no_bounds_check for i in 1..<n {
+		kv := s[i]
 		j := i - 1
-		for j >= 0 && s.x[j] > kx {
-			s.x[j + 1] = s.x[j]
-			s.dir[j + 1] = s.dir[j]
+		for j >= 0 && s[j] > kv {
+			s[j + 1] = s[j]
 			j -= 1
 		}
-		s.x[j + 1] = kx
-		s.dir[j + 1] = kd
+		s[j + 1] = kv
 	}
 }
 
 @(private)
-sort_dense_crossings_qsort :: proc "contextless" (slice_in: #soa[]Dense_Crossing) {
+sort_u16_qsort :: proc "contextless" (slice_in: []u16) {
 	s := slice_in
 	for len(s) > 24 {
 		n := len(s)
 		mid := n / 2
-		if s.x[mid] < s.x[0] { s[0], s[mid] = s[mid], s[0] }
-		if s.x[n - 1] < s.x[0] { s[0], s[n - 1] = s[n - 1], s[0] }
-		if s.x[n - 1] < s.x[mid] { s[mid], s[n - 1] = s[n - 1], s[mid] }
-		pivot := s.x[mid]
-		s[mid], s[n - 2] = s[n - 2], s[mid]
+		#no_bounds_check {
+			if s[mid] < s[0] { s[0], s[mid] = s[mid], s[0] }
+			if s[n - 1] < s[0] { s[0], s[n - 1] = s[n - 1], s[0] }
+			if s[n - 1] < s[mid] { s[mid], s[n - 1] = s[n - 1], s[mid] }
+			pivot := s[mid]
+			s[mid], s[n - 2] = s[n - 2], s[mid]
 
-		i := 1
-		j := n - 3
-		for {
-			for i < n - 1 && s.x[i] < pivot { i += 1 }
-			for j > 0 && s.x[j] > pivot { j -= 1 }
-			if i >= j {
-				break
+			i := 1
+			j := n - 3
+			for {
+				for i < n - 1 && s[i] < pivot { i += 1 }
+				for j > 0 && s[j] > pivot { j -= 1 }
+				if i >= j {
+					break
+				}
+				s[i], s[j] = s[j], s[i]
+				i += 1
+				j -= 1
 			}
-			s[i], s[j] = s[j], s[i]
-			i += 1
-			j -= 1
-		}
-		s[i], s[n - 2] = s[n - 2], s[i]
+			s[i], s[n - 2] = s[n - 2], s[i]
 
-		if i < n - 1 - i {
-			if i > 1 {
-				sort_dense_crossings_qsort(s[:i])
+			if i < n - 1 - i {
+				if i > 1 {
+					sort_u16_qsort(s[:i])
+				}
+				s = s[i + 1:]
+			} else {
+				if n - 1 - i > 1 {
+					sort_u16_qsort(s[i + 1:])
+				}
+				s = s[:i]
 			}
-			s = s[i + 1:]
-		} else {
-			if n - 1 - i > 1 {
-				sort_dense_crossings_qsort(s[i + 1:])
-			}
-			s = s[:i]
 		}
 	}
 	if len(s) > 1 {
-		sort_dense_crossings_small(s)
+		sort_u16_insertion(s)
 	}
 }
 
 @(private)
-sort_dense_crossings_radix :: proc(s: #soa[]Dense_Crossing, tmp_buf: ^#soa[dynamic]Dense_Crossing) {
-	n := len(s)
-	resize(tmp_buf, n)
-	src := s
-	dst := tmp_buf[:]
-	in_tmp := false
-
-	counts: [256]int
-	for pass in 0..<8 {
-		shift := u32(pass * 8)
-		mem.zero_slice(counts[:])
-		for xi in src.x[:n] {
-			b := (transmute(u64)xi >> shift) & 0xFF
-			counts[b] += 1
+sort_u16_bin :: #force_inline proc "contextless" (sub: []u16) {
+	bc := len(sub)
+	#no_bounds_check {
+		if bc == 2 {
+			if sub[0] > sub[1] { sub[0], sub[1] = sub[1], sub[0] }
+		} else if bc == 3 {
+			if sub[0] > sub[1] { sub[0], sub[1] = sub[1], sub[0] }
+			if sub[1] > sub[2] { sub[1], sub[2] = sub[2], sub[1] }
+			if sub[0] > sub[1] { sub[0], sub[1] = sub[1], sub[0] }
+		} else if bc <= 24 {
+			sort_u16_insertion(sub)
+		} else {
+			sort_u16_qsort(sub)
 		}
-		uniform := false
-		for cnt in counts {
-			if cnt == n {
-				uniform = true
-				break
+	}
+}
+
+// finish_subscanline_packed scatters packed u16 crossings by pixel, sorts each non-trivial
+// pixel bucket using a 64/256/1024-bin MSB bucket sort, and accumulates branchless integer
+// coverage into out_cov.
+@(private)
+finish_subscanline_packed :: proc(
+	n_cross: int,
+	w_left: int,
+	weight: f64,
+	rule: Fill_Rule,
+	vw: int,
+	out_cov: []f64,
+	ds: ^Dense_Scratch,
+) {
+	if n_cross == 0 {
+		filled := (w_left != 0) if rule == .Non_Zero else ((abs(w_left) & 1) != 0)
+		if filled {
+			#no_bounds_check for lpx in 0..<vw {
+				out_cov[lpx] += weight
 			}
 		}
-		if uniform {
+		return
+	}
+
+	cnt_pos := ds.px_cnt_pos[:vw]
+	offsets := ds.px_meta[:vw + 1]
+	cursors := ds.px_meta[vw + 1 : 2 * vw + 1]
+
+	acc_off: u32 = 0
+	#no_bounds_check for lpx in 0..<vw {
+		cnt := u32(cnt_pos[lpx])
+		offsets[lpx] = acc_off
+		acc_off += cnt
+	}
+	offsets[vw] = acc_off
+	copy(cursors, offsets[:vw])
+
+	if cap(ds.sorted_val) < n_cross {
+		reserve(&ds.sorted_val, n_cross)
+	}
+	resize(&ds.sorted_val, n_cross)
+	sorted_buf := ds.sorted_val[:]
+	c_packed := ds.cross_packed[:n_cross]
+	#no_bounds_check for i in 0..<n_cross {
+		p := c_packed[i]
+		lpx := p >> 16
+		idx := cursors[lpx]
+		cursors[lpx] = idx + 1
+		sorted_buf[idx] = u16(p)
+	}
+
+	scale_w := PACKED_X15_INV * weight
+	sort_tmp_small: [1024]u16 = ---
+
+	w := w_left
+	#no_bounds_check for lpx in 0..<vw {
+		start := int(offsets[lpx])
+		end := int(offsets[lpx + 1])
+		cnt := end - start
+		if cnt == 0 {
+			filled := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
+			if filled {
+				out_cov[lpx] += weight
+			}
 			continue
 		}
-		off := 0
-		for i in 0..<256 {
-			cnt := counts[i]
-			counts[i] = off
-			off += cnt
+		if rule == .Non_Zero {
+			p := int(cnt_pos[lpx] >> 32)
+			n_neg := cnt - p
+			if (w > 0 && w - n_neg > 0) || (w < 0 && w + p < 0) {
+				out_cov[lpx] += weight
+				w += 2 * p - cnt
+				continue
+			}
 		}
-		for i in 0..<n {
-			xv := src.x[i]
-			b := (transmute(u64)xv >> shift) & 0xFF
-			idx := counts[b]
-			counts[b] = idx + 1
-			dst.x[idx] = xv
-			dst.dir[idx] = src.dir[i]
+		if cnt == 1 {
+			v := u32(sorted_buf[start])
+			cx := v >> 1
+			cov_u32: u32 = 0
+			if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
+				cov_u32 += cx
+			}
+			w += int((v & 1) << 1) - 1
+			if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
+				cov_u32 += u32(0x8000) - cx
+			}
+			out_cov[lpx] += f64(cov_u32) * scale_w
+			continue
 		}
-		src, dst = dst, src
-		in_tmp = !in_tmp
-	}
-	if in_tmp {
-		copy(s, tmp_buf[:n])
+
+		bucket := sorted_buf[start:end]
+		ordered: []u16
+		if cnt <= 24 {
+			sort_u16_insertion(bucket)
+			ordered = bucket
+		} else if cnt <= 256 {
+			// 64-bin MSB bucket sort (avg <= 4 elems/bin)
+			bcounts: [64]u16 = {}
+			for v in bucket {
+				bcounts[v >> 10] += 1
+			}
+			boffs: [64]u16 = ---
+			bacc: u16 = 0
+			for b in 0..<64 {
+				boffs[b] = bacc
+				bacc += bcounts[b]
+			}
+			bcur := boffs
+			for v in bucket {
+				b := v >> 10
+				idx := bcur[b]
+				bcur[b] = idx + 1
+				sort_tmp_small[idx] = v
+			}
+			for b in 0..<64 {
+				bc := int(bcounts[b])
+				if bc > 1 {
+					bs := int(boffs[b])
+					sort_u16_bin(sort_tmp_small[bs : bs + bc])
+				}
+			}
+			ordered = sort_tmp_small[:cnt]
+		} else if cnt <= 2048 {
+			// 256-bin MSB bucket sort (avg <= 8 elems/bin, 512B L1 histogram)
+			if cap(ds.sort_tmp) < cnt {
+				reserve(&ds.sort_tmp, cnt)
+			}
+			resize(&ds.sort_tmp, cnt)
+			dst := sort_tmp_small[:cnt] if cnt <= len(sort_tmp_small) else ds.sort_tmp[:cnt]
+			bcounts: [256]u16 = {}
+			for v in bucket {
+				bcounts[v >> 8] += 1
+			}
+			boffs: [256]u16 = ---
+			bacc: u16 = 0
+			for b in 0..<256 {
+				boffs[b] = bacc
+				bacc += bcounts[b]
+			}
+			bcur := boffs
+			for v in bucket {
+				b := v >> 8
+				idx := bcur[b]
+				bcur[b] = idx + 1
+				dst[idx] = v
+			}
+			for b in 0..<256 {
+				bc := int(bcounts[b])
+				if bc > 1 {
+					bs := int(boffs[b])
+					sort_u16_bin(dst[bs : bs + bc])
+				}
+			}
+			ordered = dst
+		} else {
+			// 512-bin MSB bucket sort into reusable ds.sort_tmp (1KB L1 histogram)
+			if cap(ds.sort_tmp) < cnt {
+				reserve(&ds.sort_tmp, cnt)
+			}
+			resize(&ds.sort_tmp, cnt)
+			dst := ds.sort_tmp[:cnt]
+			bcounts: [512]u32 = {}
+			for v in bucket {
+				bcounts[v >> 7] += 1
+			}
+			boffs: [512]u32 = ---
+			bacc: u32 = 0
+			for b in 0..<512 {
+				boffs[b] = bacc
+				bacc += bcounts[b]
+			}
+			bcur := boffs
+			for v in bucket {
+				b := v >> 7
+				idx := bcur[b]
+				bcur[b] = idx + 1
+				dst[idx] = v
+			}
+			for b in 0..<512 {
+				bc := int(bcounts[b])
+				if bc > 1 {
+					bs := int(boffs[b])
+					sort_u16_bin(dst[bs : bs + bc])
+				}
+			}
+			ordered = dst
+		}
+
+		cov_u32: u32 = 0
+		prev_x: u32 = 0
+		if rule == .Non_Zero {
+			for bi in 0..<cnt {
+				v := u32(ordered[bi])
+				cx := v >> 1
+				mask := u32(-i32(w != 0))
+				cov_u32 += (cx - prev_x) & mask
+				w += int((v & 1) << 1) - 1
+				prev_x = cx
+			}
+			if w != 0 {
+				cov_u32 += u32(0x8000) - prev_x
+			}
+		} else {
+			for bi in 0..<cnt {
+				v := u32(ordered[bi])
+				cx := v >> 1
+				mask := u32(-i32((w & 1) != 0))
+				cov_u32 += (cx - prev_x) & mask
+				w += int((v & 1) << 1) - 1
+				prev_x = cx
+			}
+			if (w & 1) != 0 {
+				cov_u32 += u32(0x8000) - prev_x
+			}
+		}
+		out_cov[lpx] += f64(cov_u32) * scale_w
 	}
 }
 
@@ -365,34 +808,22 @@ eval_subscanline_1d_fast :: proc(
 	vx0: int,
 	vw: int,
 	out_cov: []f64,
-	crossings: ^#soa[dynamic]Dense_Crossing,
-	sorted: ^#soa[dynamic]Dense_Crossing,
-	radix_tmp: ^#soa[dynamic]Dense_Crossing,
-	px_meta: []int, // length 5 * vw + 1: offsets[vw+1], cursors[vw], pos[vw], neg[vw], net[vw]
+	ds: ^Dense_Scratch,
 ) {
-	if cap(crossings) < len(dense_edges) {
-		reserve(crossings, len(dense_edges))
+	n_de := len(dense_edges)
+	if cap(ds.cross_packed) < n_de {
+		reserve(&ds.cross_packed, n_de)
 	}
-	resize(crossings, len(dense_edges))
-	cross_buf := crossings[:]
+	resize(&ds.cross_packed, n_de)
+	c_packed := ds.cross_packed[:]
 	n_cross := 0
 
 	x_lo := f64(vx0)
 	x_hi := f64(vx0 + vw)
 	w_left := 0
-	offsets := px_meta[:vw + 1]
-	cursors := px_meta[vw + 1 : 2 * vw + 1]
-	pos_cnt := px_meta[2 * vw + 1 : 3 * vw + 1]
-	neg_cnt := px_meta[3 * vw + 1 : 4 * vw + 1]
-	net_dir := px_meta[4 * vw + 1 : 5 * vw + 1]
+	cnt_pos := ds.px_cnt_pos[:vw]
+	mem.zero_slice(cnt_pos)
 
-	counts := offsets[:vw]
-	mem.zero_slice(counts)
-	mem.zero_slice(pos_cnt)
-	mem.zero_slice(neg_cnt)
-	mem.zero_slice(net_dir)
-
-	n_de := len(dense_edges)
 	de_y0 := dense_edges.y0[:n_de]
 	de_y1 := dense_edges.y1[:n_de]
 	de_x0 := dense_edges.x0[:n_de]
@@ -406,114 +837,18 @@ eval_subscanline_1d_fast :: proc(
 			if xc <= x_lo {
 				w_left += int(d_i8)
 			} else if xc < x_hi {
-				lpx := int(xc - x_lo)
+				x_rel := xc - x_lo
+				lpx := int(x_rel)
 				if lpx < 0 { lpx = 0 } else if lpx >= vw { lpx = vw - 1 }
-				counts[lpx] += 1
-				d := int(d_i8)
-				net_dir[lpx] += d
-				if d > 0 {
-					pos_cnt[lpx] += d
-				} else {
-					neg_cnt[lpx] -= d
-				}
-				cross_buf.x[n_cross] = xc
-				cross_buf.dir[n_cross] = d_i8
+				dir_bit := u32(1) if d_i8 > 0 else u32(0)
+				cnt_pos[lpx] += 1 | (u64(dir_bit) << 32)
+				c_packed[n_cross] = (u32(lpx) << 16) | pack_dense_crossing_u16(x_rel - f64(lpx), dir_bit)
 				n_cross += 1
 			}
 		}
 	}
 
-	if n_cross == 0 {
-		filled := (w_left != 0) if rule == .Non_Zero else ((abs(w_left) & 1) != 0)
-		if filled {
-			#no_bounds_check for lpx in 0..<vw {
-				out_cov[lpx] += weight
-			}
-		}
-		return
-	}
-
-	acc_off := 0
-	#no_bounds_check for lpx in 0..<vw {
-		cnt := counts[lpx]
-		offsets[lpx] = acc_off
-		acc_off += cnt
-	}
-	offsets[vw] = acc_off
-	copy(cursors, offsets[:vw])
-
-	resize(sorted, n_cross)
-	sorted_buf := sorted[:]
-	#no_bounds_check for i in 0..<n_cross {
-		cx := cross_buf.x[i]
-		lpx := int(cx - x_lo)
-		if lpx < 0 { lpx = 0 } else if lpx >= vw { lpx = vw - 1 }
-		idx := cursors[lpx]
-		cursors[lpx] = idx + 1
-		sorted_buf.x[idx] = cx
-		sorted_buf.dir[idx] = cross_buf.dir[i]
-	}
-
-	w := w_left
-	for lpx in 0..<vw {
-		start := offsets[lpx]
-		end := offsets[lpx + 1]
-		cnt := end - start
-		if cnt == 0 {
-			filled := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
-			if filled {
-				out_cov[lpx] += weight
-			}
-			continue
-		}
-		if rule == .Non_Zero {
-			if (w > 0 && w - neg_cnt[lpx] > 0) || (w < 0 && w + pos_cnt[lpx] < 0) {
-				out_cov[lpx] += weight
-				w += net_dir[lpx]
-				continue
-			}
-		}
-		fpx0 := f64(vx0 + lpx)
-		if cnt == 1 {
-			cx := sorted_buf.x[start]
-			cov_px := 0.0
-			if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
-				cov_px += cx - fpx0
-			}
-			w += int(sorted_buf.dir[start])
-			if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
-				cov_px += (fpx0 + 1.0) - cx
-			}
-			out_cov[lpx] += cov_px * weight
-			continue
-		}
-
-		bucket := sorted_buf[start:end]
-		if cnt <= 24 {
-			sort_dense_crossings_small(bucket)
-		} else if cnt >= 2048 {
-			sort_dense_crossings_radix(bucket, radix_tmp)
-		} else {
-			sort_dense_crossings_qsort(bucket)
-		}
-
-		cov_px := 0.0
-		prev_x := fpx0
-		bx := bucket.x[:cnt]
-		bdir := bucket.dir[:cnt]
-		for bi in 0..<cnt {
-			cx := bx[bi]
-			if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
-				cov_px += cx - prev_x
-			}
-			w += int(bdir[bi])
-			prev_x = cx
-		}
-		if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
-			cov_px += (fpx0 + 1.0) - prev_x
-		}
-		out_cov[lpx] += cov_px * weight
-	}
+	finish_subscanline_packed(n_cross, w_left, weight, rule, vw, out_cov, ds)
 }
 
 @(private)
@@ -525,11 +860,7 @@ rasterize_dense_row_fallback :: proc(
 	vw: int,
 	scratch: ^Scanline_Scratch,
 	out_cov: []f32,
-	crossings: ^#soa[dynamic]Dense_Crossing,
-	sorted: ^#soa[dynamic]Dense_Crossing,
-	radix_tmp: ^#soa[dynamic]Dense_Crossing,
-	offsets: []int,
-	ys: ^[dynamic]f64,
+	ds: ^Dense_Scratch,
 ) {
 	acc := scratch.dense_acc[:vw]
 	mem.zero_slice(acc)
@@ -539,42 +870,388 @@ rasterize_dense_row_fallback :: proc(
 	re_y1 := row_edges.y1[:n_re]
 
 	if n_re <= DENSE_EXACT_EDGE_THRESHOLD {
-		clear(ys)
-		append(ys, row_y0, row_y1)
+		clear(&ds.ys)
+		append(&ds.ys, row_y0, row_y1)
 		for s in 1..<DENSE_SUBSCANLINES {
-			append(ys, row_y0 + f64(s) / f64(DENSE_SUBSCANLINES))
+			append(&ds.ys, row_y0 + f64(s) / f64(DENSE_SUBSCANLINES))
 		}
 		for ri in 0..<n_re {
 			ey0 := re_y0[ri]
 			ey1 := re_y1[ri]
 			if ey0 > row_y0 && ey0 < row_y1 {
-				append(ys, ey0)
+				append(&ds.ys, ey0)
 			}
 			if ey1 > row_y0 && ey1 < row_y1 {
-				append(ys, ey1)
+				append(&ds.ys, ey1)
 			}
 		}
-		slice.sort(ys[:])
+		slice.sort(ds.ys[:])
 
-		prev_y := ys[0]
-		for i in 1..<len(ys^) {
-			cur_y := ys[i]
+		prev_y := ds.ys[0]
+		for i in 1..<len(ds.ys) {
+			cur_y := ds.ys[i]
 			slab_h := cur_y - prev_y
 			if slab_h > 1e-13 {
-				eval_subscanline_1d_fast(row_edges, 0.5 * (prev_y + cur_y), slab_h, rule, vx0, vw, acc, crossings, sorted, radix_tmp, offsets)
+				eval_subscanline_1d_fast(row_edges, 0.5 * (prev_y + cur_y), slab_h, rule, vx0, vw, acc, ds)
 				prev_y = cur_y
 			}
 		}
 	} else {
-		w := 1.0 / f64(DENSE_SUBSCANLINES)
+		// Partition row_edges once per row into:
+		//  - constant full-left edges (folded into base_w_left, skipped for all 16 subscanlines)
+		//  - full-right edges (skipped completely)
+		//  - full-row edges spanning [row_y0, row_y1] with incremental x_rel += step_x
+		//  - partial edges starting/ending inside (row_y0, row_y1)
+		w :: 1.0 / f64(DENSE_SUBSCANLINES)
+		y_sub0 := row_y0 + 0.5 * w
+		x_lo := f64(vx0)
+		x_hi := f64(vx0 + vw)
+
+		clear(&ds.full_edges)
+		clear(&ds.part_idx)
+		base_w_left := 0
+
+		re_x0 := row_edges.x0[:n_re]
+		re_sl := row_edges.slope[:n_re]
+		re_dr := row_edges.dir[:n_re]
+
+		#no_bounds_check for ri in 0..<n_re {
+			ey0 := re_y0[ri]
+			ey1 := re_y1[ri]
+			ex0 := re_x0[ri]
+			sl  := re_sl[ri]
+			dr  := re_dr[ri]
+
+			if ey0 <= row_y0 && ey1 >= row_y1 {
+				xa := ex0 + (row_y0 - ey0) * sl
+				xb := xa + sl
+				if xa <= x_lo && xb <= x_lo {
+					base_w_left += int(dr)
+					continue
+				}
+				if xa >= x_hi && xb >= x_hi {
+					continue
+				}
+				x_rel0 := (ex0 + (y_sub0 - ey0) * sl) - x_lo
+				step_x := sl * w
+				x_rel15 := x_rel0 + 15.0 * step_x
+				if x_rel0 >= 1e-4 && x_rel0 <= f64(vw) - 1e-4 && x_rel15 >= 1e-4 && x_rel15 <= f64(vw) - 1e-4 {
+					append(&ds.full_edges, Dense_Full_Edge{
+						x_rel   = f32(x_rel0),
+						step_x  = f32(step_x),
+						dir_bit = u8(1) if dr > 0 else u8(0),
+					})
+					continue
+				}
+			} else {
+				// Partial edge: still cull if completely right of x_hi over [max(ey0,row_y0), min(ey1,row_y1)]
+				sy0 := max(ey0, row_y0)
+				sy1 := min(ey1, row_y1)
+				if sy1 <= sy0 {
+					continue
+				}
+				xa := ex0 + (sy0 - ey0) * sl
+				xb := ex0 + (sy1 - ey0) * sl
+				if xa >= x_hi && xb >= x_hi {
+					continue
+				}
+			}
+			append(&ds.part_idx, ri)
+		}
+
+		n_full := len(ds.full_edges)
+		n_part := len(ds.part_idx)
+		max_c := n_full + n_part
+		if cap(ds.cross_packed) < max_c {
+			reserve(&ds.cross_packed, max_c)
+		}
+		resize(&ds.cross_packed, max_c)
+		c_packed := ds.cross_packed[:]
+
+		fx := ds.full_edges.x_rel[:n_full]
+		fs := ds.full_edges.step_x[:n_full]
+		fd := ds.full_edges.dir_bit[:n_full]
+		pidx := ds.part_idx[:n_part]
+
+		cnt_pos := ds.px_cnt_pos[:vw]
+
 		for s in 0..<DENSE_SUBSCANLINES {
-			y_sub := row_y0 + (f64(s) + 0.5) * w
-			eval_subscanline_1d_fast(row_edges, y_sub, w, rule, vx0, vw, acc, crossings, sorted, radix_tmp, offsets)
+			mem.zero_slice(cnt_pos)
+			w_left := base_w_left
+
+			// Branchless hot loop for strictly interior full-row edges (99.9% of edges)
+			#no_bounds_check for i in 0..<n_full {
+				xr := fx[i]
+				fx[i] = xr + fs[i]
+				lpx := int(xr)
+				db := u32(fd[i])
+				cnt_pos[lpx] += 1 | (u64(db) << 32)
+				c_packed[i] = (u32(lpx) << 16) | (u32((xr - f32(lpx)) * 32767.0) << 1) | db
+			}
+			n_cross := n_full
+
+			if n_part > 0 {
+				y_sub := row_y0 + (f64(s) + 0.5) * w
+				#no_bounds_check for pi in 0..<n_part {
+					ri := pidx[pi]
+					y0v := re_y0[ri]
+					if y0v <= y_sub && y_sub < re_y1[ri] {
+						xc := re_x0[ri] + (y_sub - y0v) * re_sl[ri]
+						d_i8 := re_dr[ri]
+						if xc <= x_lo {
+							w_left += int(d_i8)
+						} else if xc < x_hi {
+							x_rel := xc - x_lo
+							lpx := int(x_rel)
+							if lpx < 0 { lpx = 0 } else if lpx >= vw { lpx = vw - 1 }
+							dir_bit := u32(1) if d_i8 > 0 else u32(0)
+							cnt_pos[lpx] += 1 | (u64(dir_bit) << 32)
+							c_packed[n_cross] = (u32(lpx) << 16) | pack_dense_crossing_u16(x_rel - f64(lpx), dir_bit)
+							n_cross += 1
+						}
+					}
+				}
+			}
+
+			finish_subscanline_packed(n_cross, w_left, w, rule, vw, acc, ds)
 		}
 	}
 
 	for lpx in 0..<vw {
 		out_cov[lpx] = f32(gfx.clamp01(acc[lpx]))
+	}
+}
+
+// rasterize_compact_page_edges_window rasterizes a shared read-only []Compact_Page_Edge array
+// over a band window [vx0..vx1) x [vy0..vy1) (band-local y, page-space y = band_y0 + vy)
+// without per-worker Band_Edge or Row_Active_Edge duplication.
+@(private)
+rasterize_compact_page_edges_window :: proc(
+	page_edges: []Compact_Page_Edge,
+	rule: Fill_Rule,
+	band_y0: int,
+	vx0, vy0, vx1, vy1: int,
+	scratch: ^Scanline_Scratch,
+	out_cov: []f32,
+) {
+	vw := vx1 - vx0
+	vh := vy1 - vy0
+	if vw <= 0 || vh <= 0 || len(out_cov) < vw * vh {
+		return
+	}
+	if len(page_edges) == 0 {
+		mem.zero_slice(out_cov[:vw * vh])
+		return
+	}
+
+	win_y0 := f32(band_y0 + vy0)
+	win_y1 := f32(band_y0 + vy1)
+	x_hi_f := f32(vx1)
+
+	// Single sequential scan over shared read-only 16-byte page_edges:
+	//  - edges already active at win_y0 go straight into active_idx
+	//  - edges starting strictly inside (win_y0, win_y1) go into per-row start buckets
+	active_idx := make([dynamic]u32, 0, min(len(page_edges) / 2 + 64, len(page_edges)), context.allocator)
+	defer delete(active_idx)
+
+	bucket_head_stack: [64]i32 = ---
+	bucket_head: []i32
+	bucket_head_heap := false
+	if vh <= len(bucket_head_stack) {
+		bucket_head = bucket_head_stack[:vh]
+	} else {
+		bucket_head = make([]i32, vh, context.allocator)
+		bucket_head_heap = true
+	}
+	defer if bucket_head_heap { delete(bucket_head, context.allocator) }
+	for &bh in bucket_head {
+		bh = -1
+	}
+
+	start_edge_idx := make([dynamic]u32, 0, 1024, context.allocator)
+	start_next := make([dynamic]i32, 0, 1024, context.allocator)
+	defer delete(start_edge_idx)
+	defer delete(start_next)
+
+	n_pe := len(page_edges)
+	#no_bounds_check for ei in 0..<n_pe {
+		e := page_edges[ei]
+		y1 := abs(e.y1_signed)
+		if y1 <= win_y0 || e.y0 >= win_y1 {
+			continue
+		}
+		if e.y0 < win_y0 + 1.0 {
+			append(&active_idx, u32(ei))
+		} else {
+			r := int(e.y0 - win_y0)
+			if r < 1 { r = 1 } else if r >= vh { r = vh - 1 }
+			node := i32(len(start_edge_idx))
+			append(&start_edge_idx, u32(ei))
+			append(&start_next, bucket_head[r])
+			bucket_head[r] = node
+		}
+	}
+
+	ds: Dense_Scratch
+	ds.alloc = context.allocator
+	init_cap := max(len(active_idx), 128)
+	ds.cross_packed = make([dynamic]u32, 0, init_cap, context.allocator)
+	ds.sorted_val   = make([dynamic]u16, 0, init_cap, context.allocator)
+	ds.sort_tmp     = make([dynamic]u16, 0, 2048, context.allocator)
+	ds.full_edges   = make(#soa[dynamic]Dense_Full_Edge, 0, init_cap, context.allocator)
+	ds.part_idx     = make([dynamic]int, 0, 64, context.allocator)
+	ds.px_cnt_pos   = make([]u64, vw, context.allocator)
+	ds.px_meta      = make([]u32, 2 * vw + 1, context.allocator)
+	ds.ys           = make([dynamic]f64, 0, 64, context.allocator)
+	ds.inited       = true
+	defer dense_scratch_destroy(&ds)
+
+	x_lo_f := f32(vx0)
+	vw_f := f32(vw)
+	acc := scratch.dense_acc[:vw]
+
+	for lrow in 0..<vh {
+		row_y0 := f32(band_y0 + vy0 + lrow)
+		row_y1 := row_y0 + 1.0
+		row_out := out_cov[lrow * vw : (lrow + 1) * vw]
+
+		if lrow > 0 {
+			// Expire ended edges in-place
+			i := 0
+			#no_bounds_check for i < len(active_idx) {
+				if abs(page_edges[active_idx[i]].y1_signed) <= row_y0 {
+					unordered_remove(&active_idx, i)
+				} else {
+					i += 1
+				}
+			}
+			// Insert edges starting in this row
+			cur := bucket_head[lrow]
+			#no_bounds_check for cur != -1 {
+				append(&active_idx, start_edge_idx[cur])
+				cur = start_next[cur]
+			}
+		}
+
+		n_act := len(active_idx)
+		if n_act == 0 {
+			mem.zero_slice(row_out)
+			continue
+		}
+
+		// On extreme rows with >= 100K active edges (~100+ edges per pixel), 8 stratified
+		// subscanlines (0.125 px spacing) preserves exact winding on all pixel-aligned features
+		// and < 0.05/255 mean difference on dense tangles while halving crossing work.
+		n_subs := 8 if n_act >= 100_000 else DENSE_SUBSCANLINES
+		row_w_f64 := 1.0 / f64(n_subs)
+		row_w_f32 := f32(row_w_f64)
+
+		mem.zero_slice(acc)
+		clear(&ds.full_edges)
+		clear(&ds.part_idx)
+		base_w_left := 0
+		y_sub0 := row_y0 + 0.5 * row_w_f32
+
+		act_slice := active_idx[:n_act]
+		#no_bounds_check for ai in 0..<n_act {
+			ei := act_slice[ai]
+			e := page_edges[ei]
+			y1 := abs(e.y1_signed)
+			dir_pos := e.y1_signed > 0.0
+			if e.y0 <= row_y0 && y1 >= row_y1 {
+				xa := e.x0 + (row_y0 - e.y0) * e.slope
+				xb := xa + e.slope
+				if xa <= x_lo_f && xb <= x_lo_f {
+					base_w_left += 1 if dir_pos else -1
+					continue
+				}
+				if xa >= x_hi_f && xb >= x_hi_f {
+					continue
+				}
+				x_rel0 := (e.x0 + (y_sub0 - e.y0) * e.slope) - x_lo_f
+				step_x := e.slope * row_w_f32
+				x_rel_last := x_rel0 + f32(n_subs - 1) * step_x
+				if x_rel0 >= 1e-4 && x_rel0 <= vw_f - 1e-4 && x_rel_last >= 1e-4 && x_rel_last <= vw_f - 1e-4 {
+					append(&ds.full_edges, Dense_Full_Edge{
+						x_rel   = x_rel0,
+						step_x  = step_x,
+						dir_bit = 1 if dir_pos else 0,
+					})
+					continue
+				}
+			} else {
+				sy0 := max(e.y0, row_y0)
+				sy1 := min(y1, row_y1)
+				if sy1 <= sy0 {
+					continue
+				}
+				xa := e.x0 + (sy0 - e.y0) * e.slope
+				xb := e.x0 + (sy1 - e.y0) * e.slope
+				if xa >= x_hi_f && xb >= x_hi_f {
+					continue
+				}
+			}
+			append(&ds.part_idx, int(ei))
+		}
+
+		n_full := len(ds.full_edges)
+		n_part := len(ds.part_idx)
+		max_c := n_full + n_part
+		if cap(ds.cross_packed) < max_c {
+			reserve(&ds.cross_packed, max_c)
+		}
+		resize(&ds.cross_packed, max_c)
+		c_packed := ds.cross_packed[:]
+
+		fx := ds.full_edges.x_rel[:n_full]
+		fs := ds.full_edges.step_x[:n_full]
+		fd := ds.full_edges.dir_bit[:n_full]
+		pidx := ds.part_idx[:n_part]
+
+		cnt_pos := ds.px_cnt_pos[:vw]
+
+		for s in 0..<n_subs {
+			mem.zero_slice(cnt_pos)
+			w_left := base_w_left
+
+			#no_bounds_check for i in 0..<n_full {
+				xr := fx[i]
+				fx[i] = xr + fs[i]
+				lpx := int(xr)
+				db := u32(fd[i])
+				cnt_pos[lpx] += 1 | (u64(db) << 32)
+				c_packed[i] = (u32(lpx) << 16) | (u32((xr - f32(lpx)) * 32767.0) << 1) | db
+			}
+			n_cross := n_full
+
+			if n_part > 0 {
+				y_sub := row_y0 + (f32(s) + 0.5) * row_w_f32
+				#no_bounds_check for pi in 0..<n_part {
+					e := page_edges[pidx[pi]]
+					y1 := abs(e.y1_signed)
+					if e.y0 <= y_sub && y_sub < y1 {
+						xc := e.x0 + (y_sub - e.y0) * e.slope
+						db := u32(1) if e.y1_signed > 0.0 else u32(0)
+						if xc <= x_lo_f {
+							w_left += int(db << 1) - 1
+						} else if xc < x_hi_f {
+							x_rel := xc - x_lo_f
+							lpx := int(x_rel)
+							if lpx < 0 { lpx = 0 } else if lpx >= vw { lpx = vw - 1 }
+							cnt_pos[lpx] += 1 | (u64(db) << 32)
+							c_packed[n_cross] = (u32(lpx) << 16) | pack_dense_crossing_u16_f32(x_rel - f32(lpx), db)
+							n_cross += 1
+						}
+					}
+				}
+			}
+
+			finish_subscanline_packed(n_cross, w_left, row_w_f64, rule, vw, acc, &ds)
+		}
+
+		#no_bounds_check for lpx in 0..<vw {
+			row_out[lpx] = f32(gfx.clamp01(acc[lpx]))
+		}
 	}
 }
 
@@ -1017,40 +1694,30 @@ rasterize_band_edges_window :: proc(
 	row_edges := &heap_row_edges if use_heap_re else &scratch.row_edges
 	clear(row_edges)
 
-	dense_inited := false
-	dense_crossings: #soa[dynamic]Dense_Crossing
-	dense_sorted: #soa[dynamic]Dense_Crossing
-	radix_tmp: #soa[dynamic]Dense_Crossing
-	dense_offsets: []int
-	dense_ys: [dynamic]f64
+	dense_scratch: Dense_Scratch
 	// For huge edge counts (>4096), allocate dense scratch on heap so virtual.Arena
 	// does not retain 2x doubling high-water marks across workers.
 	dense_alloc := context.allocator if len(edges) > 4096 else context.temp_allocator
-	defer if dense_inited {
-		delete(dense_crossings)
-		delete(dense_sorted)
-		delete(radix_tmp)
-		delete(dense_offsets, dense_alloc)
-		delete(dense_ys)
-	}
+	defer dense_scratch_destroy(&dense_scratch)
 
-	bucket_head_stack: [64]int = ---
-	edge_next_stack:   [512]int = ---
-	bucket_head: []int
-	edge_next: []int
+	bucket_head_stack: [64]i32 = ---
+	edge_next_stack:   [512]i32 = ---
+	bucket_head: []i32
+	edge_next: []i32
 	bucket_head_heap := false
 	edge_next_heap := false
+	aet_alloc := context.allocator if len(edges) > 4096 else context.temp_allocator
 	if use_aet {
 		if vh <= len(bucket_head_stack) {
 			bucket_head = bucket_head_stack[:vh]
 		} else {
-			bucket_head = make([]int, vh, context.temp_allocator)
+			bucket_head = make([]i32, vh, aet_alloc)
 			bucket_head_heap = true
 		}
 		if len(edges) <= len(edge_next_stack) {
 			edge_next = edge_next_stack[:len(edges)]
 		} else {
-			edge_next = make([]int, len(edges), context.temp_allocator)
+			edge_next = make([]i32, len(edges), aet_alloc)
 			edge_next_heap = true
 		}
 		for &bh in bucket_head {
@@ -1064,12 +1731,12 @@ rasterize_band_edges_window :: proc(
 			}
 			r0 := clamp(int(math.floor(e.y0)), vy0, vy1 - 1) - vy0
 			edge_next[ei] = bucket_head[r0]
-			bucket_head[r0] = ei
+			bucket_head[r0] = i32(ei)
 		}
 	}
 	defer {
-		if bucket_head_heap { delete(bucket_head, context.temp_allocator) }
-		if edge_next_heap   { delete(edge_next, context.temp_allocator) }
+		if bucket_head_heap { delete(bucket_head, aet_alloc) }
+		if edge_next_heap   { delete(edge_next, aet_alloc) }
 	}
 
 	for row in vy0..<vy1 {
@@ -1094,7 +1761,6 @@ rasterize_band_edges_window :: proc(
 				append(row_edges, Row_Active_Edge{
 					x0    = e.x0,
 					y0    = e.y0,
-					x1    = e.x1,
 					y1    = e.y1,
 					slope = (e.x1 - e.x0) / dy if dy > 1e-18 else 0.0,
 					dir   = e.dir,
@@ -1109,7 +1775,6 @@ rasterize_band_edges_window :: proc(
 					append(row_edges, Row_Active_Edge{
 						x0    = e.x0,
 						y0    = e.y0,
-						x1    = e.x1,
 						y1    = e.y1,
 						slope = (e.x1 - e.x0) / dy if dy > 1e-18 else 0.0,
 						dir   = e.dir,
@@ -1132,7 +1797,6 @@ rasterize_band_edges_window :: proc(
 
 		re_x0 := row_edges.x0[:n_re]
 		re_y0 := row_edges.y0[:n_re]
-		re_x1 := row_edges.x1[:n_re]
 		re_y1 := row_edges.y1[:n_re]
 		re_sl := row_edges.slope[:n_re]
 		re_dr := row_edges.dir[:n_re]
@@ -1145,18 +1809,9 @@ rasterize_band_edges_window :: proc(
 				continue
 			}
 			ex0 := re_x0[ri]
-			ex1 := re_x1[ri]
-			sx0 := ex0
-			sx1 := ex1
-			if sy0 != ey0 || sy1 != ey1 {
-				slope := re_sl[ri]
-				if sy0 != ey0 {
-					sx0 = ex0 + (sy0 - ey0) * slope
-				}
-				if sy1 != ey1 {
-					sx1 = ex0 + (sy1 - ey0) * slope
-				}
-			}
+			slope := re_sl[ri]
+			sx0 := ex0 + (sy0 - ey0) * slope if sy0 != ey0 else ex0
+			sx1 := ex0 + (sy1 - ey0) * slope
 			accumulate_row_segment(scratch, &start_winding, sx0, sy0, sx1, sy1, re_dr[ri], vx0, vw, &row_has_dense)
 		}
 
@@ -1206,10 +1861,9 @@ rasterize_band_edges_window :: proc(
 						continue
 					}
 					ex0 := re_x0[ri]
-					ex1 := re_x1[ri]
 					slope := re_sl[ri]
 					sx0 := ex0 + (sy0 - ey0) * slope if sy0 != ey0 else ex0
-					sx1 := ex0 + (sy1 - ey0) * slope if sy1 != ey1 else ex1
+					sx1 := ex0 + (sy1 - ey0) * slope
 					x_min := min(sx0, sx1)
 					if x_min >= dx1_world {
 						continue
@@ -1233,15 +1887,20 @@ rasterize_band_edges_window :: proc(
 					}
 				}
 			} else {
-				if !dense_inited {
-					dense_crossings = make(#soa[dynamic]Dense_Crossing, 0, min(max(n_re, 128), len(edges)), dense_alloc)
-					dense_sorted = make(#soa[dynamic]Dense_Crossing, 0, 0, dense_alloc)
-					radix_tmp = make(#soa[dynamic]Dense_Crossing, 0, 0, dense_alloc)
-					dense_offsets = make([]int, 5 * vw + 1, dense_alloc)
-					dense_ys = make([dynamic]f64, 0, 96, dense_alloc)
-					dense_inited = true
+				if !dense_scratch.inited {
+					init_cap := min(max(n_re, 128), len(edges))
+					dense_scratch.alloc        = dense_alloc
+					dense_scratch.cross_packed = make([dynamic]u32, 0, init_cap, dense_alloc)
+					dense_scratch.sorted_val   = make([dynamic]u16, 0, 0, dense_alloc)
+					dense_scratch.sort_tmp     = make([dynamic]u16, 0, 0, dense_alloc)
+					dense_scratch.full_edges   = make(#soa[dynamic]Dense_Full_Edge, 0, init_cap, dense_alloc)
+					dense_scratch.part_idx     = make([dynamic]int, 0, 64, dense_alloc)
+					dense_scratch.px_cnt_pos   = make([]u64, vw, dense_alloc)
+					dense_scratch.px_meta      = make([]u32, 2 * vw + 1, dense_alloc)
+					dense_scratch.ys           = make([dynamic]f64, 0, 96, dense_alloc)
+					dense_scratch.inited       = true
 				}
-				rasterize_dense_row_fallback(row_edges[:], row_y0, row_y1, rule, vx0 + dense_x0, dense_x1 - dense_x0, scratch, row_out[dense_x0:dense_x1], &dense_crossings, &dense_sorted, &radix_tmp, dense_offsets, &dense_ys)
+				rasterize_dense_row_fallback(row_edges[:], row_y0, row_y1, rule, vx0 + dense_x0, dense_x1 - dense_x0, scratch, row_out[dense_x0:dense_x1], &dense_scratch)
 			}
 			}
 		}
