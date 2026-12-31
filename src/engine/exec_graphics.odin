@@ -73,12 +73,18 @@ Cached_Image_Entry :: struct {
 
 SESSION_IMAGE_CACHE_MAX_BYTES   :: 64 * mem.Megabyte
 SESSION_IMAGE_CACHE_MAX_ENTRIES :: 128
+SESSION_FORM_CACHE_MAX_BYTES    :: 32 * mem.Megabyte
+SESSION_FORM_CACHE_MAX_ENTRIES  :: 32
 
 Session_Image_Cache :: struct {
-	allocator:   mem.Allocator,
-	entries:     map[Image_Cache_Key]Cached_Image_Entry,
-	owned_samps: [dynamic]^Image_Sampler_Ctx,
-	total_bytes: int,
+	allocator:        mem.Allocator,
+	entries:          map[Image_Cache_Key]Cached_Image_Entry,
+	owned_samps:      [dynamic]^Image_Sampler_Ctx,
+	total_bytes:      int,
+	form_seen:        map[u64]int,
+	form_entries:     map[Form_Raster_Key]^Image_Sampler_Ctx,
+	owned_form_samps: [dynamic]^Image_Sampler_Ctx,
+	form_total_bytes: int,
 }
 
 @(private)
@@ -87,9 +93,12 @@ session_image_cache_init :: proc(c: ^Session_Image_Cache, allocator := context.a
 		return
 	}
 	c^ = Session_Image_Cache{
-		allocator   = allocator,
-		entries     = make(map[Image_Cache_Key]Cached_Image_Entry, 32, allocator),
-		owned_samps = make([dynamic]^Image_Sampler_Ctx, 0, 32, allocator),
+		allocator        = allocator,
+		entries          = make(map[Image_Cache_Key]Cached_Image_Entry, 32, allocator),
+		owned_samps      = make([dynamic]^Image_Sampler_Ctx, 0, 32, allocator),
+		form_seen        = make(map[u64]int, 16, allocator),
+		form_entries     = make(map[Form_Raster_Key]^Image_Sampler_Ctx, 16, allocator),
+		owned_form_samps = make([dynamic]^Image_Sampler_Ctx, 0, 16, allocator),
 	}
 }
 
@@ -101,12 +110,25 @@ session_image_cache_clear :: proc(c: ^Session_Image_Cache) {
 	for s in c.owned_samps {
 		if s != nil {
 			delete(s.rgba_pixels, c.allocator)
+			delete(s.rgba_u8, c.allocator)
 			free(s, c.allocator)
 		}
 	}
 	clear(&c.owned_samps)
 	clear(&c.entries)
 	c.total_bytes = 0
+
+	for s in c.owned_form_samps {
+		if s != nil {
+			delete(s.rgba_pixels, c.allocator)
+			delete(s.rgba_u8, c.allocator)
+			free(s, c.allocator)
+		}
+	}
+	clear(&c.owned_form_samps)
+	clear(&c.form_entries)
+	clear(&c.form_seen)
+	c.form_total_bytes = 0
 }
 
 @(private)
@@ -117,6 +139,9 @@ session_image_cache_destroy :: proc(c: ^Session_Image_Cache) {
 	session_image_cache_clear(c)
 	delete(c.owned_samps)
 	delete(c.entries)
+	delete(c.owned_form_samps)
+	delete(c.form_entries)
+	delete(c.form_seen)
 	c^ = {}
 }
 
@@ -209,6 +234,7 @@ Image_Sampler_Ctx :: struct {
 	width:       int,
 	height:      int,
 	rgba_pixels: []gfx.RGBA_F64, // row-major top-down [0, 1] sRGB + alpha
+	rgba_u8:     []u8,           // optional compact straight RGBA8 (4 bytes/pixel)
 	has_alpha:   bool,
 	interpolate: bool,
 }
@@ -2848,7 +2874,82 @@ push_form_xobject_frame :: proc(
 			}
 		}
 
-		// 2. Small / Self-Similar Form Raster Cache (collapses deep/repeated Form subtrees like 5-ary fractal).
+		// 2. Cross-Page Shared Form Raster Cache (e.g. pergamino /Al3 cenefa, headers, slide masters).
+		// On page 1 (seen == 1), execute normally (zero cold-page overhead). On page 2+ (seen >= 2),
+		// cache an exact pixel-aligned RGBA8 sprite in Session_Image_Cache and blit directly!
+		if eng.session_image_cache != nil && len(eng.active_xobjects) == 0 &&
+		   abs(next_ctm.b) < 1e-6 && abs(next_ctm.c) < 1e-6 &&
+		   px_w >= 8.0 && px_h >= 8.0 {
+			tex_w := int(math.round(px_w))
+			tex_h := int(math.round(px_h))
+			if tex_w > 0 && tex_h > 0 && tex_w * tex_h <= 2_000_000 {
+				sc := eng.session_image_cache
+				seen := sc.form_seen[ref_key] + 1
+				sc.form_seen[ref_key] = seen
+				skey := Form_Raster_Key{ref_key = ref_key, tex_w = tex_w, tex_h = tex_h, color_key = col_key}
+				cached_sess, hit_sess := sc.form_entries[skey]
+				if !hit_sess && seen >= 2 && len(sc.owned_form_samps) < SESSION_FORM_CACHE_MAX_ENTRIES {
+					need_bytes := tex_w * tex_h * 4
+					if sc.form_total_bytes + need_bytes <= SESSION_FORM_CACHE_MAX_BYTES {
+						px_u8, saw_non_norm, is_empty, ok_sc := render_form_offscreen_rgba(
+							eng, stm, owner, bbox, tex_w, tex_h,
+							has_group, isolated, knockout,
+						)
+						if ok_sc {
+							defer if px_u8 != nil { delete(px_u8, context.temp_allocator) }
+							if is_empty {
+								sc.form_entries[skey] = nil
+								cached_sess = nil
+								hit_sess = true
+							} else if !saw_non_norm || (has_group && isolated) {
+								u8_buf, aerr := make([]u8, need_bytes, sc.allocator)
+								if aerr == .None {
+									copy(u8_buf, px_u8[:need_bytes])
+									has_any_alpha := false
+									for pi in 0..<(tex_w * tex_h) {
+										if u8_buf[pi * 4 + 3] < 255 {
+											has_any_alpha = true
+											break
+										}
+									}
+									samp, serr := new(Image_Sampler_Ctx, sc.allocator)
+									if serr == .None {
+										samp^ = Image_Sampler_Ctx{
+											width       = tex_w,
+											height      = tex_h,
+											rgba_u8     = u8_buf,
+											has_alpha   = has_any_alpha,
+											interpolate = false,
+										}
+										append(&sc.owned_form_samps, samp)
+										sc.form_entries[skey] = samp
+										sc.form_total_bytes += need_bytes
+										cached_sess = samp
+										hit_sess = true
+									} else {
+										delete(u8_buf, sc.allocator)
+									}
+								}
+							}
+						}
+					}
+				}
+				if hit_sess {
+					gs_cur = gfx.gstate_current(&eng.gstate_stack)
+					if cached_sess == nil || gs_cur.alpha_fill <= 0.0 {
+						return false
+					}
+					saved_ctm := gs_cur.ctm
+					gs_cur.ctm = gfx.matrix_multiply(gfx.Matrix_2D{bw, 0, 0, bh, bbox.x0, bbox.y0}, next_ctm)
+					emit_image_commands(eng, cached_sess, false)
+					gs_cur = gfx.gstate_current(&eng.gstate_stack)
+					gs_cur.ctm = saved_ctm
+					return false
+				}
+			}
+		}
+
+		// 3. Small / Self-Similar Form Raster Cache (collapses deep/repeated Form subtrees like 5-ary fractal).
 		calls := eng.form_call_counts[ref_key]
 		depth := len(eng.active_xobjects)
 		should_cache_raster := (max_local_dim <= SMALL_FORM_CACHE_MAX_DIM && (calls >= 2 || depth >= 3)) ||
@@ -4522,37 +4623,21 @@ emit_image_commands :: proc(eng: ^Engine_Context, samp: ^Image_Sampler_Ctx, is_i
 
 	rgb_sh, _ := new(raster.Shading_Desc, eng.arena_alloc)
 	rgb_sh^ = raster.Shading_Desc{
-		shading_type = .Function,
-		color_space  = &gfx.DEVICE_RGB_CS,
-		fn           = image_sampler_fn,
-		fn_ctx       = samp,
-		domain_2d    = {0, 1, 0, 1},
-		sh_matrix    = gfx.MATRIX_IDENTITY,
+		shading_type    = .Function,
+		color_space     = &gfx.DEVICE_RGB_CS,
+		fn              = image_sampler_fn,
+		fn_ctx          = samp,
+		domain_2d       = {0, 1, 0, 1},
+		sh_matrix       = gfx.MATRIX_IDENTITY,
+		img_w           = samp.width,
+		img_h           = samp.height,
+		img_rgba_f64    = samp.rgba_pixels,
+		img_rgba_u8     = samp.rgba_u8,
+		img_has_alpha   = samp.has_alpha,
+		img_interpolate = samp.interpolate,
 	}
 
-	if samp.has_alpha {
-		alpha_sh, _ := new(raster.Shading_Desc, eng.arena_alloc)
-		alpha_sh^ = raster.Shading_Desc{
-			shading_type = .Function,
-			color_space  = &gfx.DEVICE_RGB_CS,
-			fn           = image_alpha_sampler_fn,
-			fn_ctx       = samp,
-			domain_2d    = {0, 1, 0, 1},
-			sh_matrix    = gfx.MATRIX_IDENTITY,
-		}
-		// Isolated group preserves any outer gs SMask while applying the image's own SMask!
-		emit_ir_group_begin(eng, true, false, gs.alpha_fill, gs.blend_mode, box_ir)
-
-		sm_lum := gfx.Soft_Mask{kind = .Luminosity, has_bc = true, bc = {0, 0, 0}}
-		emit_ir_smask_cmd(eng, .Begin_SMask, sm_lum)
-		emit_ir_shading_draw(eng, alpha_sh, gs.ctm, 1.0, .Normal, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
-		emit_ir_smask_cmd(eng, .End_SMask)
-
-		emit_ir_shading_draw(eng, rgb_sh, gs.ctm, 1.0, .Normal, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
-		emit_ir_group_end(eng)
-	} else {
-		emit_ir_shading_draw(eng, rgb_sh, gs.ctm, gs.alpha_fill, gs.blend_mode, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
-	}
+	emit_ir_shading_draw(eng, rgb_sh, gs.ctm, gs.alpha_fill, gs.blend_mode, false, unit_rect, .Non_Zero, true, true, gs.ctm, gs.flatness)
 }
 
 // ---------- Path Painting & State Execution ----------

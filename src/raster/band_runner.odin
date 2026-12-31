@@ -674,6 +674,7 @@ exec_single_draw_cmd_soa :: proc(
 	lattice_cache: ^Lattice_Band_Cache = nil,
 	repeat_count: int = 1,
 	giant_cache: ^Giant_Path_Edge_Cache = nil,
+	glyph_plan: ^Page_Glyph_Plan = nil,
 ) {
 	if cur_clip.kind == .Empty || surf_window_empty(cur_frame.win) {
 		return
@@ -833,19 +834,33 @@ exec_single_draw_cmd_soa :: proc(
 			return
 		}
 
-		if gp_edges, ok_gp := lookup_giant_path_edges(giant_cache, cmd_idx); ok_gp && parent_ctm.a == 1 && parent_ctm.b == 0 && parent_ctm.c == 0 && parent_ctm.d == 1 && parent_ctm.e == 0 && parent_ctm.f == 0 {
-			if len(gp_edges) == 0 {
-				return
+		used_glyph_mask := false
+		if glyph_plan != nil && cmd_idx < len(glyph_plan.cmd_slot) && parent_ctm.a == 1 && parent_ctm.b == 0 && parent_ctm.c == 0 && parent_ctm.d == 1 && parent_ctm.e == 0 && parent_ctm.f == 0 {
+			if gslot := glyph_plan.cmd_slot[cmd_idx]; gslot >= 0 {
+				gmask := glyph_plan.masks[gslot]
+				if ok_gm, non_empty := fill_cov_window_from_glyph_mask(gmask, int(math.floor(eff_ctm.e)), int(math.floor(eff_ctm.f)), band_y0_i, draw_win, cov_buf); ok_gm {
+					if !non_empty {
+						return
+					}
+					used_glyph_mask = true
+				}
 			}
-			rasterize_compact_page_edges_window(gp_edges, draw.rule, band_y0_i, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf)
-		} else {
-			clear(edges)
-			flatness := draw.flatness if draw.flatness > 0.0 else 1.0
-			flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
-			if len(edges^) == 0 {
-				return
+		}
+		if !used_glyph_mask {
+			if gp_edges, ok_gp := lookup_giant_path_edges(giant_cache, cmd_idx); ok_gp && parent_ctm.a == 1 && parent_ctm.b == 0 && parent_ctm.c == 0 && parent_ctm.d == 1 && parent_ctm.e == 0 && parent_ctm.f == 0 {
+				if len(gp_edges) == 0 {
+					return
+				}
+				rasterize_compact_page_edges_window(gp_edges, draw.rule, band_y0_i, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf)
+			} else {
+				clear(edges)
+				flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+				flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
+				if len(edges^) == 0 {
+					return
+				}
+				rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 			}
-			rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 		}
 		if repeat_count > 1 && !cur_frame.surf.knockout && !alpha_is_shape && draw.blend_mode == .Normal {
 			sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
@@ -1178,6 +1193,7 @@ exec_cmds_onto_surface_soa :: proc(
 	plan: ^Shortcut_Plan = nil,
 	lattice_cache: ^Lattice_Band_Cache = nil,
 	giant_cache: ^Giant_Path_Edge_Cache = nil,
+	glyph_plan: ^Page_Glyph_Plan = nil,
 ) {
 	if hot == nil || cold == nil || hot.count <= 0 {
 		return
@@ -1296,6 +1312,7 @@ exec_cmds_onto_surface_soa :: proc(
 					lattice_cache,
 					rep,
 					giant_cache,
+					glyph_plan,
 				)
 				virtual.arena_temp_end(draw_tmp)
 				ri += rep
@@ -1536,6 +1553,7 @@ exec_cmds_onto_surface_soa :: proc(
 				lattice_cache,
 				1,
 				giant_cache,
+				glyph_plan,
 			)
 		}
 
@@ -1721,6 +1739,7 @@ render_single_band_soa :: proc(
 	plan: ^Shortcut_Plan = nil,
 	lattice_cache: ^Lattice_Band_Cache = nil,
 	giant_cache: ^Giant_Path_Edge_Cache = nil,
+	glyph_plan: ^Page_Glyph_Plan = nil,
 ) {
 	virtual.arena_free_all(arena)
 	virtual.arena_free_all(scratch_arena)
@@ -1826,6 +1845,7 @@ render_single_band_soa :: proc(
 		plan,
 		lattice_cache,
 		giant_cache,
+		glyph_plan,
 	)
 
 	for row in 0..<band_h {
@@ -1878,6 +1898,24 @@ can_use_direct_rgba8 :: proc(
 				if bb.x1 - bb.x0 < 1.5 || bb.y1 - bb.y0 < 1.5 {
 					return false
 				}
+			}
+		case .Fill_Shading:
+			if hot_flag_has(flags[i], .Alpha_Is_Shape) || !hot_flag_has(flags[i], .Has_Shading_Shape) {
+				return false
+			}
+			d := &cold.draws[pids[i]]
+			if d.shading == nil || d.shading.img_w <= 0 || d.shading.img_h <= 0 {
+				return false
+			}
+			if d.blend_mode != .Normal && d.blend_mode != .Compatible {
+				return false
+			}
+			if d.color.a > 0.0 && d.color.a < 0.05 {
+				return false
+			}
+			bb := bboxes[i]
+			if bb.x1 - bb.x0 < 1.5 || bb.y1 - bb.y0 < 1.5 {
+				return false
 			}
 		case .Clip_Path, .Save_State, .Restore_State:
 			// Supported directly in RGBA8 path
@@ -2140,15 +2178,23 @@ composite_cov_window_rgba8 :: proc(
 
 		if opaque_src {
 			i := 0
-			for i + 4 <= dw {
+			#no_bounds_check for i + 4 <= dw {
+				if i + 8 <= dw {
+					z0 := (^u64)(&row_cov[i])^ | (^u64)(&row_cov[i + 2])^
+					z1 := (^u64)(&row_cov[i + 4])^ | (^u64)(&row_cov[i + 6])^
+					if (z0 | z1) == 0 {
+						i += 8
+						continue
+					}
+				}
+				if ((^u64)(&row_cov[i])^ | (^u64)(&row_cov[i + 2])^) == 0 {
+					i += 4
+					continue
+				}
 				c0 := row_cov[i]
 				c1 := row_cov[i + 1]
 				c2 := row_cov[i + 2]
 				c3 := row_cov[i + 3]
-				if c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0 && c3 <= 0.0 {
-					i += 4
-					continue
-				}
 				if c0 >= 0.999999 && c1 >= 0.999999 && c2 >= 0.999999 && c3 >= 0.999999 {
 					dst_u32[i]     = solid_px
 					dst_u32[i + 1] = solid_px
@@ -2244,6 +2290,125 @@ composite_cov_window_rgba8 :: proc(
 	}
 }
 
+// composite_image_rgba8 composites a direct-image Shading_Desc directly onto an RGBA8 framebuffer
+// without per-pixel shading callbacks, f64 Band_Surface, isolated groups, or SMasks.
+@(private)
+composite_image_rgba8 :: proc(
+	fb: ^Framebuffer,
+	band_y0_i: int,
+	sh: ^Shading_Desc,
+	eff_ctm: gfx.Matrix_2D,
+	draw_win: Surf_Window,
+	clip: ^Band_Clip_State,
+	alpha: f64,
+	cov_buf: []f32,
+	has_cov_buf: bool,
+) {
+	if sh == nil || sh.img_w <= 0 || sh.img_h <= 0 || alpha <= 0.0 {
+		return
+	}
+	inv_ctm, ok_inv := gfx.matrix_invert(eff_ctm)
+	if !ok_inv {
+		return
+	}
+	dw := draw_win.x1 - draw_win.x0
+	if dw <= 0 || draw_win.y1 <= draw_win.y0 {
+		return
+	}
+	use_clip := clip != nil && clip.kind == .Masked
+	opaque_alpha := alpha >= 0.999999
+
+	// Ultra-fast 1:1 axis-aligned RGBA8 sprite blit (e.g. cached shared Form XObjects like pergamino /Al3)
+	is_axis := abs(inv_ctm.b) < 1e-9 && abs(inv_ctm.c) < 1e-9
+	if is_axis && !use_clip && !has_cov_buf && len(sh.img_rgba_u8) >= sh.img_w * sh.img_h * 4 {
+		iw := sh.img_w
+		ih := sh.img_h
+		du := inv_ctm.a * f64(iw)
+		dv := -inv_ctm.d * f64(ih)
+		if abs(du - 1.0) < 1e-3 && abs(dv - 1.0) < 1e-3 && opaque_alpha {
+			// Exact 1:1 forward pixel-aligned copy/blend!
+			u_start := (inv_ctm.a * (f64(draw_win.x0) + 0.5) + inv_ctm.e) * f64(iw)
+			ix0 := int(math.floor(u_start))
+			pxs := sh.img_rgba_u8
+			for row in draw_win.y0..<draw_win.y1 {
+				y_dev := f64(band_y0_i + row) + 0.5
+				v_f := (1.0 - (inv_ctm.d * y_dev + inv_ctm.f)) * f64(ih)
+				iy := int(math.floor(v_f))
+				if iy < 0 || iy >= ih {
+					continue
+				}
+				dst_off := (band_y0_i + row) * fb.stride + draw_win.x0 * 4
+				dst_u32 := ([^]u32)(raw_data(fb.pixels[dst_off : dst_off + dw * 4]))
+				src_row_base := iy * iw
+				#no_bounds_check for i in 0..<dw {
+					ix := ix0 + i
+					if ix < 0 || ix >= iw {
+						continue
+					}
+					soff := (src_row_base + ix) * 4
+					a := u32(pxs[soff + 3])
+					if a == 0 {
+						continue
+					}
+					if a == 255 {
+						dst_u32[i] = (^u32)(&pxs[soff])^
+					} else {
+						dst_u32[i] = blend_rgba8_over_opaque(dst_u32[i], u32(pxs[soff]), u32(pxs[soff + 1]), u32(pxs[soff + 2]), a)
+					}
+				}
+			}
+			return
+		}
+	}
+
+	// General direct RGBA8 image rasterization (supports arbitrary CTM, scaling, interpolation, clip, shape cov)
+	for row in draw_win.y0..<draw_win.y1 {
+		lrow := row - draw_win.y0
+		row_cov: []f32
+		if has_cov_buf {
+			row_cov = cov_buf[lrow * dw : (lrow + 1) * dw]
+			if use_clip {
+				band_clip_mask_row_window(clip, row, draw_win.x0, draw_win.x1, row_cov)
+			}
+		} else if use_clip {
+			row_cov = cov_buf[lrow * dw : (lrow + 1) * dw]
+			for i in 0..<dw { row_cov[i] = 1.0 }
+			band_clip_mask_row_window(clip, row, draw_win.x0, draw_win.x1, row_cov)
+		}
+
+		y_dev := f64(band_y0_i + row) + 0.5
+		dst_off := (band_y0_i + row) * fb.stride + draw_win.x0 * 4
+		dst_u32 := ([^]u32)(raw_data(fb.pixels[dst_off : dst_off + dw * 4]))
+
+		u := inv_ctm.a * (f64(draw_win.x0) + 0.5) + inv_ctm.c * y_dev + inv_ctm.e
+		v := inv_ctm.b * (f64(draw_win.x0) + 0.5) + inv_ctm.d * y_dev + inv_ctm.f
+		du_dx := inv_ctm.a
+		dv_dx := inv_ctm.b
+
+		#no_bounds_check for i in 0..<dw {
+			c := row_cov[i] if (has_cov_buf || use_clip) else f32(1.0)
+			if c > 0.0 && u >= -1e-6 && u <= 1.0 + 1e-6 && v >= -1e-6 && v <= 1.0 + 1e-6 {
+				col := sample_direct_image_rgba(sh, u, v)
+				eff_a := col.a * f64(c)
+				if !opaque_alpha {
+					eff_a *= alpha
+				}
+				ia := u32(clamp(int(eff_a * 255.0 + 0.5), 0, 255))
+				if ia >= 255 {
+					dst_u32[i] = pack_opaque_rgba8(col.r, col.g, col.b)
+				} else if ia > 0 {
+					sr := u32(clamp(int(gfx.clamp01(col.r) * 255.0 + 0.5), 0, 255))
+					sg := u32(clamp(int(gfx.clamp01(col.g) * 255.0 + 0.5), 0, 255))
+					sb := u32(clamp(int(gfx.clamp01(col.b) * 255.0 + 0.5), 0, 255))
+					dst_u32[i] = blend_rgba8_over_opaque(dst_u32[i], sr, sg, sb, ia)
+				}
+			}
+			u += du_dx
+			v += dv_dx
+		}
+	}
+}
+
 @(private)
 exec_single_draw_cmd_rgba8 :: proc(
 	fb: ^Framebuffer,
@@ -2261,6 +2426,7 @@ exec_single_draw_cmd_rgba8 :: proc(
 	repeat_count: int = 1,
 	seam: ^Clip_Seam_Cache = nil,
 	giant_cache: ^Giant_Path_Edge_Cache = nil,
+	glyph_plan: ^Page_Glyph_Plan = nil,
 ) {
 	if cur_clip.kind == .Empty {
 		return
@@ -2303,6 +2469,14 @@ exec_single_draw_cmd_rgba8 :: proc(
 			if seam != nil { seam.valid = false }
 			composite_rect_rgba8(fb, band_y0_i, dev_bb.x0, dev_bb.y0 - band_y0, dev_bb.x1, dev_bb.y1 - band_y0, draw_win, cur_clip, draw.color, repeat_count)
 			return
+		}
+		if glyph_plan != nil && cmd_idx < len(glyph_plan.cmd_slot) {
+			if gslot := glyph_plan.cmd_slot[cmd_idx]; gslot >= 0 {
+				if composite_glyph_mask_rgba8(fb, band_y0_i, glyph_plan.masks[gslot], int(math.floor(eff_ctm.e)), int(math.floor(eff_ctm.f)), draw_win, cur_clip, draw.color, repeat_count) {
+					if seam != nil { seam.valid = false }
+					return
+				}
+			}
 		}
 		if gp_edges, ok_gp := lookup_giant_path_edges(giant_cache, cmd_idx); ok_gp {
 			if len(gp_edges) == 0 {
@@ -2374,6 +2548,48 @@ exec_single_draw_cmd_rgba8 :: proc(
 			dot_cov_zeroed^ = false
 			composite_cov_window_rgba8(fb, band_y0_i, cov_buf, draw_win, cur_clip, draw.color, repeat_count)
 		}
+
+	case .Fill_Shading:
+		if draw.shading == nil || draw.shading.img_w <= 0 || draw.shading.img_h <= 0 {
+			return
+		}
+		if seam != nil { seam.valid = false }
+		sh_ctm := draw.pattern_base_ctm if hot_flag_has(flags, .Has_Pattern_Base_Ctm) else eff_ctm
+		if hot_flag_has(flags, .Is_Rect) {
+			aligned := abs(dev_bb.x0 - math.round(dev_bb.x0)) < 1e-4 &&
+			           abs(dev_bb.y0 - math.round(dev_bb.y0)) < 1e-4 &&
+			           abs(dev_bb.x1 - math.round(dev_bb.x1)) < 1e-4 &&
+			           abs(dev_bb.y1 - math.round(dev_bb.y1)) < 1e-4
+			if aligned {
+				composite_image_rgba8(fb, band_y0_i, draw.shading, sh_ctm, draw_win, cur_clip, draw.color.a, cov_buf, false)
+			} else {
+				dw := draw_win.x1 - draw_win.x0
+				ry0 := dev_bb.y0 - band_y0
+				ry1 := dev_bb.y1 - band_y0
+				for row in draw_win.y0..<draw_win.y1 {
+					yc := gfx.clamp01(min(ry1, f64(row + 1)) - max(ry0, f64(row)))
+					r_off := (row - draw_win.y0) * dw
+					if yc <= 0.0 {
+						mem.zero_slice(cov_buf[r_off : r_off + dw])
+						continue
+					}
+					for px in draw_win.x0..<draw_win.x1 {
+						xc := gfx.clamp01(min(dev_bb.x1, f64(px + 1)) - max(dev_bb.x0, f64(px)))
+						cov_buf[r_off + (px - draw_win.x0)] = f32(xc * yc)
+					}
+				}
+				composite_image_rgba8(fb, band_y0_i, draw.shading, sh_ctm, draw_win, cur_clip, draw.color.a, cov_buf, true)
+			}
+		} else {
+			clear(edges)
+			flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+			flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
+			if len(edges^) == 0 {
+				return
+			}
+			rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
+			composite_image_rgba8(fb, band_y0_i, draw.shading, sh_ctm, draw_win, cur_clip, draw.color.a, cov_buf, true)
+		}
 	}
 }
 
@@ -2388,14 +2604,22 @@ render_single_band_rgba8 :: proc(
 	scratch_arena: ^virtual.Arena,
 	plan: ^Shortcut_Plan = nil,
 	giant_cache: ^Giant_Path_Edge_Cache = nil,
+	glyph_plan: ^Page_Glyph_Plan = nil,
 ) {
 	band_w := fb.width
 	paper_packed := pack_opaque_rgba8(clear_color.r, clear_color.g, clear_color.b)
+	paper_v4 := #simd[4]u32{paper_packed, paper_packed, paper_packed, paper_packed}
 	for row in 0..<band_h {
 		dst_off := (band_y0_i + row) * fb.stride
 		dst_u32 := ([^]u32)(raw_data(fb.pixels[dst_off : dst_off + band_w * 4]))
-		for x in 0..<band_w {
+		x := 0
+		#no_bounds_check for x + 4 <= band_w {
+			(^#simd[4]u32)(&dst_u32[x])^ = paper_v4
+			x += 4
+		}
+		#no_bounds_check for x < band_w {
 			dst_u32[x] = paper_packed
+			x += 1
 		}
 	}
 
@@ -2412,7 +2636,7 @@ render_single_band_rgba8 :: proc(
 	bboxes := hot.bboxes
 	for ci in 0..<hot.count {
 		k := kinds[ci]
-		if k != .Fill_Path && k != .Stroke_Path {
+		if k != .Fill_Path && k != .Stroke_Path && k != .Fill_Shading {
 			continue
 		}
 		if hot_flag_has(flags[ci], .Is_Unbounded) {
@@ -2474,7 +2698,7 @@ render_single_band_rgba8 :: proc(
 					rep += 1
 				}
 				draw_tmp := virtual.arena_temp_begin(scratch_arena)
-				exec_single_draw_cmd_rgba8(fb, hot, cold, k, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, rep, &seam, giant_cache)
+				exec_single_draw_cmd_rgba8(fb, hot, cold, k, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, rep, &seam, giant_cache, glyph_plan)
 				virtual.arena_temp_end(draw_tmp)
 				ri += rep
 			}
@@ -2503,8 +2727,8 @@ render_single_band_rgba8 :: proc(
 					band_clip_apply_edges(&cur_clip, edges[:], draw.rule)
 				}
 			}
-		case .Fill_Path, .Stroke_Path:
-			exec_single_draw_cmd_rgba8(fb, hot, cold, cmd_idx, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, 1, &seam, giant_cache)
+		case .Fill_Path, .Stroke_Path, .Fill_Shading:
+			exec_single_draw_cmd_rgba8(fb, hot, cold, cmd_idx, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, 1, &seam, giant_cache, glyph_plan)
 		}
 		virtual.arena_temp_end(cmd_tmp)
 		cmd_idx += 1
@@ -2519,6 +2743,7 @@ Band_Job_Shared :: struct {
 	plan:          ^Shortcut_Plan,
 	lattice_cache: ^Lattice_Band_Cache,
 	giant_cache:   ^Giant_Path_Edge_Cache,
+	glyph_plan:    ^Page_Glyph_Plan,
 	clear_color:   gfx.RGBA_F64,
 	preserve_fb:   bool,
 	direct_rgba8:  bool,
@@ -2635,9 +2860,9 @@ band_worker_proc :: proc(task: thread.Task) {
 		bh := min(shared.band_height, shared.fb.height - y0)
 		if bh > 0 {
 			if shared.direct_rgba8 {
-				render_single_band_rgba8(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, &arg.arena, &arg.scratch_arena, shared.plan, shared.giant_cache)
+				render_single_band_rgba8(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, &arg.arena, &arg.scratch_arena, shared.plan, shared.giant_cache, shared.glyph_plan)
 			} else {
-				render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &arg.arena, &arg.scratch_arena, shared.plan, shared.lattice_cache, shared.giant_cache)
+				render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &arg.arena, &arg.scratch_arena, shared.plan, shared.lattice_cache, shared.giant_cache, shared.glyph_plan)
 			}
 		}
 	}
@@ -2660,9 +2885,9 @@ persistent_band_worker_proc :: proc(task: thread.Task) {
 		bh := min(shared.band_height, shared.fb.height - y0)
 		if bh > 0 {
 			if shared.direct_rgba8 {
-				render_single_band_rgba8(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, &w.arena, &w.scratch_arena, shared.plan, shared.giant_cache)
+				render_single_band_rgba8(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, &w.arena, &w.scratch_arena, shared.plan, shared.giant_cache, shared.glyph_plan)
 			} else {
-				render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &w.arena, &w.scratch_arena, shared.plan, shared.lattice_cache, shared.giant_cache)
+				render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &w.arena, &w.scratch_arena, shared.plan, shared.lattice_cache, shared.giant_cache, shared.glyph_plan)
 			}
 		}
 	}
@@ -2744,6 +2969,10 @@ render_soa_parallel :: proc(
 	defer destroy_lattice_cache(&lattice_cache)
 	lattice_ptr: ^Lattice_Band_Cache = &lattice_cache if len(lattice_cache.indices) > 0 else nil
 
+	glyph_plan := build_page_glyph_plan(hot, cold, n_threads)
+	defer destroy_page_glyph_plan(&glyph_plan)
+	glyph_ptr: ^Page_Glyph_Plan = &glyph_plan if len(glyph_plan.cmd_slot) > 0 else nil
+
 	direct_rgba8 := can_use_direct_rgba8(fb, hot, cold, cfg)
 
 	if n_threads <= 1 {
@@ -2755,9 +2984,9 @@ render_soa_parallel :: proc(
 					y0 := b * band_h
 					bh := min(band_h, fb.height - y0)
 					if direct_rgba8 {
-						render_single_band_rgba8(fb, hot, cold, cfg.clear_color, y0, bh, &w0.arena, &w0.scratch_arena, plan_ptr, giant_ptr)
+						render_single_band_rgba8(fb, hot, cold, cfg.clear_color, y0, bh, &w0.arena, &w0.scratch_arena, plan_ptr, giant_ptr, glyph_ptr)
 					} else {
-						render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &w0.arena, &w0.scratch_arena, plan_ptr, lattice_ptr, giant_ptr)
+						render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &w0.arena, &w0.scratch_arena, plan_ptr, lattice_ptr, giant_ptr, glyph_ptr)
 					}
 				}
 				sync.mutex_unlock(&g_band_pool.mu)
@@ -2781,9 +3010,9 @@ render_soa_parallel :: proc(
 			y0 := b * band_h
 			bh := min(band_h, fb.height - y0)
 			if direct_rgba8 {
-				render_single_band_rgba8(fb, hot, cold, cfg.clear_color, y0, bh, &arena, &scratch_arena, plan_ptr, giant_ptr)
+				render_single_band_rgba8(fb, hot, cold, cfg.clear_color, y0, bh, &arena, &scratch_arena, plan_ptr, giant_ptr, glyph_ptr)
 			} else {
-				render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &arena, &scratch_arena, plan_ptr, lattice_ptr, giant_ptr)
+				render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &arena, &scratch_arena, plan_ptr, lattice_ptr, giant_ptr, glyph_ptr)
 			}
 		}
 		return Render_Stats{bands_rendered = total_bands, threads_used = 1}, .None
@@ -2796,6 +3025,7 @@ render_soa_parallel :: proc(
 		plan          = plan_ptr,
 		lattice_cache = lattice_ptr,
 		giant_cache   = giant_ptr,
+		glyph_plan    = glyph_ptr,
 		clear_color   = cfg.clear_color,
 		preserve_fb   = cfg.preserve_fb,
 		direct_rgba8  = direct_rgba8,

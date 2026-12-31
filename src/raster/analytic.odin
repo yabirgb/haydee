@@ -327,16 +327,18 @@ accumulate_pixel_slice :: #force_inline proc "contextless" (
 	}
 	dy_signed := (ay1 - ay0) * f64(dir)
 	xm := clamp(0.5 * (ax0 + ax1) - px_world_f64, 0.0, 1.0)
-	scratch.area[local_px] += dy_signed * (1.0 - xm)
-	scratch.cover[local_px] += dy_signed
 	c := scratch.crossings[local_px]
 	if c == 0 {
+		scratch.area[local_px] = dy_signed * (1.0 - xm)
+		scratch.cover[local_px] = dy_signed
 		scratch.crossings[local_px] = 1
 		scratch.last_y0[local_px] = ay0
 		scratch.last_y1[local_px] = ay1
 		scratch.last_dir[local_px] = dir
 		scratch.needs_dense[local_px] = false
 	} else {
+		scratch.area[local_px] += dy_signed * (1.0 - xm)
+		scratch.cover[local_px] += dy_signed
 		if c < max(u16) {
 			scratch.crossings[local_px] = c + 1
 		}
@@ -1427,14 +1429,44 @@ refine_single_dense_pixel :: proc(
 					return analytic_cov, true
 				}
 			}
-		} else if base_w_left == 0 && len(local_slice) >= 3 && len(local_slice) <= 16 {
+		} else if len(local_slice) >= 3 && len(local_slice) <= 64 {
+			// Single-direction monotone chain check for ANY base_w_left (e.g. flattened Bezier boundary):
+			// if all edges share the same dir and have pairwise-disjoint y-intervals, W only takes {w, w+dir}.
+			n_loc := len(local_slice)
+			first_dir := local_slice[0].dir
+			same_dir := true
+			for i in 1..<n_loc {
+				if local_slice[i].dir != first_dir {
+					same_dir = false
+					break
+				}
+			}
+			if same_dir {
+				disjoint := true
+				for i in 0..<n_loc {
+					ei := local_slice[i]
+					for j in (i + 1)..<n_loc {
+						ej := local_slice[j]
+						if ei.y0 < ej.y1 - 1e-12 && ej.y0 < ei.y1 - 1e-12 {
+							disjoint = false
+							break
+						}
+					}
+					if !disjoint { break }
+				}
+				if disjoint {
+					if rule == .Even_Odd || base_w_left == 0 || base_w_left + int(first_dir) == 0 {
+						return analytic_cov, true
+					}
+					return 1.0, false
+				}
+			} else if base_w_left == 0 && n_loc <= 16 {
 			// Case C (Exact Green's Theorem fast-accept for simple monotone polygons, e.g. rotated
 			// rectangles and convex/star-shaped polygons): if all +1 edges have pairwise-disjoint
 			// y-intervals, all -1 edges have pairwise-disjoint y-intervals, every overlapping (+1,-1)
 			// pair stays on the same side (no crossing), and the dominant-sign chain covers the
 			// opposite chain's y-intervals, then W(x,y) is strictly in {0,+1} or {0,-1} everywhere
 			// in the pixel -> analytic_cov is 100% mathematically exact.
-			n_loc := len(local_slice)
 			ok_mono := true
 			n_pos := 0
 			n_neg := 0
@@ -1516,6 +1548,7 @@ refine_single_dense_pixel :: proc(
 						}
 					}
 				}
+			}
 			}
 		}
 	}
@@ -1789,8 +1822,7 @@ rasterize_band_edges_window :: proc(
 			continue
 		}
 
-		mem.zero_slice(scratch.area[:vw])
-		mem.zero_slice(scratch.cover[:vw + 1])
+		// Only zero crossings (2B/px); area & cover are assigned on first touch (c == 0).
 		mem.zero_slice(scratch.crossings[:vw])
 		start_winding := 0.0
 		row_has_dense := false
@@ -1815,19 +1847,82 @@ rasterize_band_edges_window :: proc(
 			accumulate_row_segment(scratch, &start_winding, sx0, sy0, sx1, sy1, re_dr[ri], vx0, vw, &row_has_dense)
 		}
 
-		// Always compute the fast analytic pass for all non-dense pixels (and as reference for fast-accept)
+		// Fast prefix-sum pass: skip runs of 4 zero-crossing pixels without touching area/cover.
 		w := start_winding
+		cross := scratch.crossings[:vw]
+		area := scratch.area[:vw]
+		cover := scratch.cover[:vw]
 		if rule == .Non_Zero {
-			for lpx in 0..<vw {
-				cov_val := w + scratch.area[lpx]
-				w += scratch.cover[lpx]
-				row_out[lpx] = f32(gfx.clamp01(abs(cov_val)))
+			w_cov := f32(gfx.clamp01(abs(w)))
+			lpx := 0
+			#no_bounds_check for lpx + 4 <= vw {
+				if (^u64)(&cross[lpx])^ == 0 {
+					row_out[lpx]     = w_cov
+					row_out[lpx + 1] = w_cov
+					row_out[lpx + 2] = w_cov
+					row_out[lpx + 3] = w_cov
+					lpx += 4
+					continue
+				}
+				for k in 0..<4 {
+					idx := lpx + k
+					if cross[idx] == 0 {
+						row_out[idx] = w_cov
+					} else {
+						cov_val := w + area[idx]
+						w += cover[idx]
+						row_out[idx] = f32(gfx.clamp01(abs(cov_val)))
+						w_cov = f32(gfx.clamp01(abs(w)))
+					}
+				}
+				lpx += 4
+			}
+			#no_bounds_check for lpx < vw {
+				if cross[lpx] == 0 {
+					row_out[lpx] = w_cov
+				} else {
+					cov_val := w + area[lpx]
+					w += cover[lpx]
+					row_out[lpx] = f32(gfx.clamp01(abs(cov_val)))
+					w_cov = f32(gfx.clamp01(abs(w)))
+				}
+				lpx += 1
 			}
 		} else {
-			for lpx in 0..<vw {
-				cov_val := w + scratch.area[lpx]
-				w += scratch.cover[lpx]
-				row_out[lpx] = f32(even_odd_triangle_cov(cov_val))
+			w_cov := f32(even_odd_triangle_cov(w))
+			lpx := 0
+			#no_bounds_check for lpx + 4 <= vw {
+				if (^u64)(&cross[lpx])^ == 0 {
+					row_out[lpx]     = w_cov
+					row_out[lpx + 1] = w_cov
+					row_out[lpx + 2] = w_cov
+					row_out[lpx + 3] = w_cov
+					lpx += 4
+					continue
+				}
+				for k in 0..<4 {
+					idx := lpx + k
+					if cross[idx] == 0 {
+						row_out[idx] = w_cov
+					} else {
+						cov_val := w + area[idx]
+						w += cover[idx]
+						row_out[idx] = f32(even_odd_triangle_cov(cov_val))
+						w_cov = f32(even_odd_triangle_cov(w))
+					}
+				}
+				lpx += 4
+			}
+			#no_bounds_check for lpx < vw {
+				if cross[lpx] == 0 {
+					row_out[lpx] = w_cov
+				} else {
+					cov_val := w + area[lpx]
+					w += cover[lpx]
+					row_out[lpx] = f32(even_odd_triangle_cov(cov_val))
+					w_cov = f32(even_odd_triangle_cov(w))
+				}
+				lpx += 1
 			}
 		}
 
@@ -1836,13 +1931,33 @@ rasterize_band_edges_window :: proc(
 			max_cross := u16(0)
 			dense_x0 := vw
 			dense_x1 := 0
-			for lpx in 0..<vw {
-				if scratch.crossings[lpx] >= 2 && scratch.needs_dense[lpx] {
-					dense_count += 1
-					if scratch.crossings[lpx] > max_cross { max_cross = scratch.crossings[lpx] }
-					if lpx < dense_x0 { dense_x0 = lpx }
-					dense_x1 = lpx + 1
+			dlpx := 0
+			#no_bounds_check for dlpx + 4 <= vw {
+				if (^u64)(&cross[dlpx])^ == 0 {
+					dlpx += 4
+					continue
 				}
+				for k in 0..<4 {
+					idx := dlpx + k
+					c := cross[idx]
+					if c >= 2 && scratch.needs_dense[idx] {
+						dense_count += 1
+						if c > max_cross { max_cross = c }
+						if idx < dense_x0 { dense_x0 = idx }
+						dense_x1 = idx + 1
+					}
+				}
+				dlpx += 4
+			}
+			#no_bounds_check for dlpx < vw {
+				c := cross[dlpx]
+				if c >= 2 && scratch.needs_dense[dlpx] {
+					dense_count += 1
+					if c > max_cross { max_cross = c }
+					if dlpx < dense_x0 { dense_x0 = dlpx }
+					dense_x1 = dlpx + 1
+				}
+				dlpx += 1
 			}
 			// For micro-hairline strokes (< 0.05 px wide) with sparse crossings per pixel (<= 16),
 			// exact trapezoidal analytic coverage is strictly more accurate than 16-subscanline

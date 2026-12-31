@@ -73,6 +73,14 @@ Shading_Desc :: struct {
 	vertices_per_row: u64,
 	decode:           []f64,
 	stream_data:      []u8,
+
+	// Direct raster image fast-path (bypasses per-pixel fn callbacks and isolated SMask groups)
+	img_w:            int,
+	img_h:            int,
+	img_rgba_f64:     []gfx.RGBA_F64,
+	img_rgba_u8:      []u8, // straight RGBA8 (4 bytes/pixel)
+	img_has_alpha:    bool,
+	img_interpolate:  bool,
 }
 
 Shading_Error :: enum u8 {
@@ -1361,6 +1369,108 @@ rasterize_shading_band :: proc(
 }
 
 @(private)
+sample_direct_image_rgba :: #force_inline proc "contextless" (desc: ^Shading_Desc, u_in, v_in: f64) -> gfx.RGBA_F64 {
+	w := desc.img_w
+	h := desc.img_h
+	u := gfx.clamp01(u_in)
+	v := gfx.clamp01(v_in)
+
+	if len(desc.img_rgba_u8) >= w * h * 4 {
+		pxs := desc.img_rgba_u8
+		inv255 :: 1.0 / 255.0
+		if !desc.img_interpolate || w == 1 || h == 1 {
+			ix := clamp(int(math.floor(u * f64(w))), 0, w - 1)
+			iy := clamp(int(math.floor((1.0 - v) * f64(h))), 0, h - 1)
+			off := (iy * w + ix) * 4
+			return gfx.RGBA_F64{f64(pxs[off]) * inv255, f64(pxs[off + 1]) * inv255, f64(pxs[off + 2]) * inv255, f64(pxs[off + 3]) * inv255}
+		}
+		fx := u * f64(w) - 0.5
+		fy := (1.0 - v) * f64(h) - 0.5
+		x0 := clamp(int(math.floor(fx)), 0, w - 1)
+		y0 := clamp(int(math.floor(fy)), 0, h - 1)
+		x1 := min(x0 + 1, w - 1)
+		y1 := min(y0 + 1, h - 1)
+		tx := clamp(fx - f64(x0), 0.0, 1.0)
+		ty := clamp(fy - f64(y0), 0.0, 1.0)
+		o00 := (y0 * w + x0) * 4
+		o10 := (y0 * w + x1) * 4
+		o01 := (y1 * w + x0) * 4
+		o11 := (y1 * w + x1) * 4
+		bilerp :: #force_inline proc "contextless" (a, b, c, d, tx, ty: f64) -> f64 {
+			top := a + tx * (b - a)
+			bot := c + tx * (d - c)
+			return top + ty * (bot - top)
+		}
+		if desc.img_has_alpha {
+			a00 := f64(pxs[o00 + 3]) * inv255
+			a10 := f64(pxs[o10 + 3]) * inv255
+			a01 := f64(pxs[o01 + 3]) * inv255
+			a11 := f64(pxs[o11 + 3]) * inv255
+			ai := bilerp(a00, a10, a01, a11, tx, ty)
+			if ai <= 1e-6 {
+				return gfx.RGBA_F64{0, 0, 0, 0}
+			}
+			pr := bilerp(f64(pxs[o00]) * inv255 * a00, f64(pxs[o10]) * inv255 * a10, f64(pxs[o01]) * inv255 * a01, f64(pxs[o11]) * inv255 * a11, tx, ty)
+			pg := bilerp(f64(pxs[o00 + 1]) * inv255 * a00, f64(pxs[o10 + 1]) * inv255 * a10, f64(pxs[o01 + 1]) * inv255 * a01, f64(pxs[o11 + 1]) * inv255 * a11, tx, ty)
+			pb := bilerp(f64(pxs[o00 + 2]) * inv255 * a00, f64(pxs[o10 + 2]) * inv255 * a10, f64(pxs[o01 + 2]) * inv255 * a01, f64(pxs[o11 + 2]) * inv255 * a11, tx, ty)
+			inv_a := 1.0 / ai
+			return gfx.RGBA_F64{gfx.clamp01(pr * inv_a), gfx.clamp01(pg * inv_a), gfx.clamp01(pb * inv_a), gfx.clamp01(ai)}
+		}
+		return gfx.RGBA_F64{
+			bilerp(f64(pxs[o00]), f64(pxs[o10]), f64(pxs[o01]), f64(pxs[o11]), tx, ty) * inv255,
+			bilerp(f64(pxs[o00 + 1]), f64(pxs[o10 + 1]), f64(pxs[o01 + 1]), f64(pxs[o11 + 1]), tx, ty) * inv255,
+			bilerp(f64(pxs[o00 + 2]), f64(pxs[o10 + 2]), f64(pxs[o01 + 2]), f64(pxs[o11 + 2]), tx, ty) * inv255,
+			1.0,
+		}
+	}
+
+	if len(desc.img_rgba_f64) >= w * h {
+		pxs := desc.img_rgba_f64
+		if !desc.img_interpolate || w == 1 || h == 1 {
+			ix := clamp(int(math.floor(u * f64(w))), 0, w - 1)
+			iy := clamp(int(math.floor((1.0 - v) * f64(h))), 0, h - 1)
+			p := pxs[iy * w + ix]
+			if !desc.img_has_alpha { p.a = 1.0 }
+			return p
+		}
+		fx := u * f64(w) - 0.5
+		fy := (1.0 - v) * f64(h) - 0.5
+		x0 := clamp(int(math.floor(fx)), 0, w - 1)
+		y0 := clamp(int(math.floor(fy)), 0, h - 1)
+		x1 := min(x0 + 1, w - 1)
+		y1 := min(y0 + 1, h - 1)
+		tx := clamp(fx - f64(x0), 0.0, 1.0)
+		ty := clamp(fy - f64(y0), 0.0, 1.0)
+		p00 := pxs[y0 * w + x0]
+		p10 := pxs[y0 * w + x1]
+		p01 := pxs[y1 * w + x0]
+		p11 := pxs[y1 * w + x1]
+		bilerp :: #force_inline proc "contextless" (a, b, c, d, tx, ty: f64) -> f64 {
+			top := a + tx * (b - a)
+			bot := c + tx * (d - c)
+			return top + ty * (bot - top)
+		}
+		if desc.img_has_alpha {
+			ai := bilerp(p00.a, p10.a, p01.a, p11.a, tx, ty)
+			if ai <= 1e-6 {
+				return gfx.RGBA_F64{0, 0, 0, 0}
+			}
+			pr := bilerp(p00.r * p00.a, p10.r * p10.a, p01.r * p01.a, p11.r * p11.a, tx, ty)
+			pg := bilerp(p00.g * p00.a, p10.g * p10.a, p01.g * p01.a, p11.g * p11.a, tx, ty)
+			pb := bilerp(p00.b * p00.a, p10.b * p10.a, p01.b * p01.a, p11.b * p11.a, tx, ty)
+			inv_a := 1.0 / ai
+			return gfx.RGBA_F64{gfx.clamp01(pr * inv_a), gfx.clamp01(pg * inv_a), gfx.clamp01(pb * inv_a), gfx.clamp01(ai)}
+		}
+		return gfx.RGBA_F64{
+			bilerp(p00.r, p10.r, p01.r, p11.r, tx, ty),
+			bilerp(p00.g, p10.g, p01.g, p11.g, tx, ty),
+			bilerp(p00.b, p10.b, p01.b, p11.b, tx, ty),
+			1.0,
+		}
+	}
+	return {}
+}
+
 rasterize_shading_band_win :: proc(
 	surf: ^Band_Surface,
 	surf_win: Surf_Window,
@@ -1663,7 +1773,11 @@ rasterize_shading_band_win :: proc(
 
 			col := gfx.RGBA_F64{}
 			covered := false
-			if desc.fn != nil && n_cs > 0 && n_cs <= gfx.MAX_COLOR_COMPONENTS {
+			if desc.img_w > 0 && desc.img_h > 0 {
+				col = sample_direct_image_rgba(desc, in_buf[0], in_buf[1])
+				col.a *= alpha
+				covered = true
+			} else if desc.fn != nil && n_cs > 0 && n_cs <= gfx.MAX_COLOR_COMPONENTS {
 				out_buf: [gfx.MAX_COLOR_COMPONENTS]f64
 				if desc.fn(in_buf[:n_in], out_buf[:n_cs], desc.fn_ctx) {
 					col = gfx.color_to_srgb_rgba(desc.color_space, gfx.color_value_slice(out_buf[:n_cs]), alpha)
