@@ -223,12 +223,44 @@ srgb_to_linear :: #force_inline proc "contextless" (c: f64) -> f64 {
 	return math.pow((v + 0.055) / 1.055, 2.4)
 }
 
+LINEAR_TO_SRGB_LUT_N :: 2048
+YN_POW_LUT_N         :: 1024
+YN_POW_LUT_MAX       :: 1.25
+
+@(private)
+LINEAR_TO_SRGB_LUT: [LINEAR_TO_SRGB_LUT_N + 1]f64
+@(private)
+YN_POW_LUT: [YN_POW_LUT_N + 1]f64
+
 linear_to_srgb :: #force_inline proc "contextless" (c: f64) -> f64 {
 	v := clamp01(c)
 	if v <= 0.0031308 {
 		return 12.92 * v
 	}
-	return 1.055 * math.pow(v, 1.0 / 2.4) - 0.055
+	scaled := v * f64(LINEAR_TO_SRGB_LUT_N)
+	idx := int(scaled)
+	if idx >= LINEAR_TO_SRGB_LUT_N {
+		return 1.0
+	}
+	frac := scaled - f64(idx)
+	return LINEAR_TO_SRGB_LUT[idx] + frac * (LINEAR_TO_SRGB_LUT[idx + 1] - LINEAR_TO_SRGB_LUT[idx])
+}
+
+@(private)
+fast_pow_yn :: #force_inline proc "contextless" (x: f64) -> f64 {
+	if x <= 0.0 {
+		return 0.0
+	}
+	if x <= YN_POW_LUT_MAX {
+		scaled := x * (f64(YN_POW_LUT_N) / YN_POW_LUT_MAX)
+		idx := int(scaled)
+		if idx >= YN_POW_LUT_N {
+			return YN_POW_LUT[YN_POW_LUT_N]
+		}
+		frac := scaled - f64(idx)
+		return YN_POW_LUT[idx] + frac * (YN_POW_LUT[idx + 1] - YN_POW_LUT[idx])
+	}
+	return math.pow(x, YN_N)
 }
 
 // Bradford chromatic adaptation matrix M_A and its inverse M_A^-1.
@@ -304,6 +336,15 @@ init_color_tables :: proc "contextless" () {
 		D50_WHITE[0] / (D50_WHITE[0] - CMYK_BPC_BP[0]),
 		D50_WHITE[1] / (D50_WHITE[1] - CMYK_BPC_BP[1]),
 		D50_WHITE[2] / (D50_WHITE[2] - CMYK_BPC_BP[2]),
+	}
+
+	for i in 0..=LINEAR_TO_SRGB_LUT_N {
+		v := f64(i) / f64(LINEAR_TO_SRGB_LUT_N)
+		LINEAR_TO_SRGB_LUT[i] = 12.92 * v if v <= 0.0031308 else (1.055 * math.pow(v, 1.0 / 2.4) - 0.055)
+	}
+	for i in 0..=YN_POW_LUT_N {
+		v := (f64(i) / f64(YN_POW_LUT_N)) * YN_POW_LUT_MAX
+		YN_POW_LUT[i] = math.pow(v, YN_N)
 	}
 }
 
@@ -447,30 +488,32 @@ cmyk_to_srgb :: proc "contextless" (c, m, y, k: f64) -> [3]f64 {
 	ty := tvi(yy)
 	tk := tvi(kk)
 
-	c_pair := [2]f64{1.0 - tc, tc}
-	m_pair := [2]f64{1.0 - tm, tm}
-	y_pair := [2]f64{1.0 - ty, ty}
-	k_pair := [2]f64{1.0 - tk, tk}
-
-	acc := [3]f64{0.0, 0.0, 0.0}
-	for idx in 0..<16 {
-		w := c_pair[idx & 1] *
-		     m_pair[(idx >> 1) & 1] *
-		     y_pair[(idx >> 2) & 1] *
-		     k_pair[(idx >> 3) & 1]
-		if w <= 0.0 {
-			continue
-		}
-		c_yn := FOGRA39_CORNERS_XYZ_YN[idx]
-		acc[0] += w * c_yn[0]
-		acc[1] += w * c_yn[1]
-		acc[2] += w * c_yn[2]
+	// Unrolled quadrilinear contraction over FOGRA39_CORNERS_XYZ_YN (15 lerps, 0 branches)
+	lerp3 :: #force_inline proc "contextless" (a, b: [3]f64, t: f64) -> [3]f64 {
+		return [3]f64{a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])}
 	}
+	c000 := lerp3(FOGRA39_CORNERS_XYZ_YN[0],  FOGRA39_CORNERS_XYZ_YN[1],  tc)
+	c001 := lerp3(FOGRA39_CORNERS_XYZ_YN[2],  FOGRA39_CORNERS_XYZ_YN[3],  tc)
+	c010 := lerp3(FOGRA39_CORNERS_XYZ_YN[4],  FOGRA39_CORNERS_XYZ_YN[5],  tc)
+	c011 := lerp3(FOGRA39_CORNERS_XYZ_YN[6],  FOGRA39_CORNERS_XYZ_YN[7],  tc)
+	c100 := lerp3(FOGRA39_CORNERS_XYZ_YN[8],  FOGRA39_CORNERS_XYZ_YN[9],  tc)
+	c101 := lerp3(FOGRA39_CORNERS_XYZ_YN[10], FOGRA39_CORNERS_XYZ_YN[11], tc)
+	c110 := lerp3(FOGRA39_CORNERS_XYZ_YN[12], FOGRA39_CORNERS_XYZ_YN[13], tc)
+	c111 := lerp3(FOGRA39_CORNERS_XYZ_YN[14], FOGRA39_CORNERS_XYZ_YN[15], tc)
+
+	m00 := lerp3(c000, c001, tm)
+	m01 := lerp3(c010, c011, tm)
+	m10 := lerp3(c100, c101, tm)
+	m11 := lerp3(c110, c111, tm)
+
+	y0 := lerp3(m00, m01, ty)
+	y1 := lerp3(m10, m11, ty)
+	acc := lerp3(y0, y1, tk)
 
 	xyz_d50 := [3]f64{
-		math.pow(max(acc[0], 0.0), YN_N),
-		math.pow(max(acc[1], 0.0), YN_N),
-		math.pow(max(acc[2], 0.0), YN_N),
+		fast_pow_yn(acc[0]),
+		fast_pow_yn(acc[1]),
+		fast_pow_yn(acc[2]),
 	}
 
 	// ISO 18619 Black-Point Compensation in D50 XYZ:

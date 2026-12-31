@@ -71,6 +71,90 @@ Cached_Image_Entry :: struct {
 	is_mask: bool,
 }
 
+SESSION_IMAGE_CACHE_MAX_BYTES   :: 64 * mem.Megabyte
+SESSION_IMAGE_CACHE_MAX_ENTRIES :: 128
+
+Session_Image_Cache :: struct {
+	allocator:   mem.Allocator,
+	entries:     map[Image_Cache_Key]Cached_Image_Entry,
+	owned_samps: [dynamic]^Image_Sampler_Ctx,
+	total_bytes: int,
+}
+
+@(private)
+session_image_cache_init :: proc(c: ^Session_Image_Cache, allocator := context.allocator) {
+	if c == nil {
+		return
+	}
+	c^ = Session_Image_Cache{
+		allocator   = allocator,
+		entries     = make(map[Image_Cache_Key]Cached_Image_Entry, 32, allocator),
+		owned_samps = make([dynamic]^Image_Sampler_Ctx, 0, 32, allocator),
+	}
+}
+
+@(private)
+session_image_cache_clear :: proc(c: ^Session_Image_Cache) {
+	if c == nil {
+		return
+	}
+	for s in c.owned_samps {
+		if s != nil {
+			delete(s.rgba_pixels, c.allocator)
+			free(s, c.allocator)
+		}
+	}
+	clear(&c.owned_samps)
+	clear(&c.entries)
+	c.total_bytes = 0
+}
+
+@(private)
+session_image_cache_destroy :: proc(c: ^Session_Image_Cache) {
+	if c == nil {
+		return
+	}
+	session_image_cache_clear(c)
+	delete(c.owned_samps)
+	delete(c.entries)
+	c^ = {}
+}
+
+@(private)
+session_image_cache_put :: proc(
+	c: ^Session_Image_Cache,
+	key: Image_Cache_Key,
+	w, h: int,
+	rgba_buf: []gfx.RGBA_F64,
+	has_alpha, interpolate: bool,
+) -> (^Image_Sampler_Ctx, bool) {
+	if c == nil || len(c.owned_samps) >= SESSION_IMAGE_CACHE_MAX_ENTRIES {
+		return nil, false
+	}
+	entry_bytes := len(rgba_buf) * size_of(gfx.RGBA_F64)
+	if c.total_bytes + entry_bytes > SESSION_IMAGE_CACHE_MAX_BYTES {
+		return nil, false
+	}
+	if existing, hit := c.entries[key]; hit {
+		return existing.samp, false
+	}
+	samp, err := new(Image_Sampler_Ctx, c.allocator)
+	if err != nil {
+		return nil, false
+	}
+	samp^ = Image_Sampler_Ctx{
+		width       = w,
+		height      = h,
+		rgba_pixels = rgba_buf,
+		has_alpha   = has_alpha,
+		interpolate = interpolate,
+	}
+	append(&c.owned_samps, samp)
+	c.entries[key] = Cached_Image_Entry{samp = samp, is_mask = false}
+	c.total_bytes += entry_bytes
+	return samp, true
+}
+
 Subpixel_Form_Key :: struct {
 	ref_key:   u64,
 	color_key: u64,
@@ -239,6 +323,7 @@ Engine_Context :: struct {
 	converging_forms:          [dynamic]pdf.Obj_Ref,
 	tr_fn_cache:               map[u64]^Pdf_Function,
 	image_cache:               map[Image_Cache_Key]Cached_Image_Entry,
+	session_image_cache:       ^Session_Image_Cache,
 	total_xobject_invocations: int,
 	executed_form_calls:       int,
 	group_count:               int,
@@ -3534,8 +3619,14 @@ decode_image_to_sampler :: proc(
 
 	if !is_inline && owner.num != 0 {
 		ref_key := (u64(owner.num) << 16) | u64(owner.gen)
-		if cached, hit := eng.image_cache[Image_Cache_Key{owner_key = ref_key, dst_w = dst_w, dst_h = dst_h}]; hit {
+		ckey := Image_Cache_Key{owner_key = ref_key, dst_w = dst_w, dst_h = dst_h}
+		if cached, hit := eng.image_cache[ckey]; hit {
 			return cached.samp, cached.is_mask, true
+		}
+		if eng.session_image_cache != nil {
+			if cached, hit := eng.session_image_cache.entries[ckey]; hit {
+				return cached.samp, cached.is_mask, true
+			}
 		}
 		for a in eng.active_xobjects {
 			if a.num == owner.num && a.gen == owner.gen {
@@ -4048,6 +4139,29 @@ pack_decoded_bytes_to_sampler :: proc(
 	px_norm: [gfx.MAX_COLOR_COMPONENTS]f64
 	px_raw: [gfx.MAX_COLOR_COMPONENTS]u32
 
+	// Fast path 1: 1-component 8-bit images (DeviceGray, Indexed, Separation, CalGray, ICCBased(1))
+	// Precompute a 256-entry LUT so color/function evaluation runs 256 times instead of out_w*out_h times.
+	use_lut1 := bpc == 8 && n_comps == 1 && !im_mask && !has_matte && !has_color_key_mask
+	lut1: [256]gfx.RGBA_F64
+	if use_lut1 {
+		for v in 0..<256 {
+			norm_v := [1]f64{f64(v) / 255.0}
+			lut1[v] = convert_sample_to_rgba(cs, decode_arr, norm_v[:], 1, false)
+		}
+	}
+
+	// Fast path 2: direct 8-bit DeviceRGB with default [0, 1] decode
+	use_fast_rgb8 := bpc == 8 && n_comps == 3 && !im_mask && !has_matte && !has_color_key_mask &&
+		cs != nil && cs.kind == .Device_RGB &&
+		decode_arr[0] == 0.0 && decode_arr[1] == 1.0 &&
+		decode_arr[2] == 0.0 && decode_arr[3] == 1.0 &&
+		decode_arr[4] == 0.0 && decode_arr[5] == 1.0
+
+	// Run-length cache for multi-component 8-bit images (CMYK, DeviceN/NChannel, ICCBased, CalRGB, Lab)
+	has_prev_px := false
+	prev_raw: [gfx.MAX_COLOR_COMPONENTS]u32
+	prev_col: gfx.RGBA_F64
+
 	for dy in 0..<out_h {
 		sy := int((i64(dy) * i64(h)) / i64(out_h))
 		row_off := sy * row_bytes
@@ -4056,9 +4170,59 @@ pack_decoded_bytes_to_sampler :: proc(
 		}
 		row_end := min(row_off + row_bytes, len(decoded))
 		row_slice := decoded[row_off:row_end]
+		dst_row_off := dy * out_w
+
+		if use_lut1 && smask_sampler == nil && mask_img_sampler == nil {
+			rlen := len(row_slice)
+			for dx in 0..<out_w {
+				sx := int((i64(dx) * i64(w)) / i64(out_w))
+				col := lut1[row_slice[sx]] if sx < rlen else lut1[0]
+				col.a = 1.0
+				rgba_buf[dst_row_off + dx] = col
+			}
+			continue
+		}
+
+		if use_fast_rgb8 && smask_sampler == nil && mask_img_sampler == nil {
+			rlen := len(row_slice)
+			inv255 := 1.0 / 255.0
+			for dx in 0..<out_w {
+				sx := int((i64(dx) * i64(w)) / i64(out_w))
+				bi := sx * 3
+				if bi + 2 < rlen {
+					rgba_buf[dst_row_off + dx] = gfx.RGBA_F64{
+						r = f64(row_slice[bi]) * inv255,
+						g = f64(row_slice[bi + 1]) * inv255,
+						b = f64(row_slice[bi + 2]) * inv255,
+						a = 1.0,
+					}
+				} else {
+					rgba_buf[dst_row_off + dx] = gfx.RGBA_F64{0, 0, 0, 1}
+				}
+			}
+			continue
+		}
 
 		for dx in 0..<out_w {
 			sx := int((i64(dx) * i64(w)) / i64(out_w))
+			if use_lut1 {
+				rv := row_slice[sx] if sx < len(row_slice) else 0
+				col := lut1[rv]
+				if smask_sampler != nil {
+					sm_x := clamp((dx * smask_sampler.width) / out_w, 0, smask_sampler.width - 1)
+					sm_y := clamp((dy * smask_sampler.height) / out_h, 0, smask_sampler.height - 1)
+					col.a = gfx.clamp01(smask_sampler.rgba_pixels[sm_y * smask_sampler.width + sm_x].r)
+				} else if mask_img_sampler != nil {
+					mx := clamp((dx * mask_img_sampler.width) / out_w, 0, mask_img_sampler.width - 1)
+					my := clamp((dy * mask_img_sampler.height) / out_h, 0, mask_img_sampler.height - 1)
+					col.a = mask_img_sampler.rgba_pixels[my * mask_img_sampler.width + mx].a
+				} else {
+					col.a = 1.0
+				}
+				rgba_buf[dst_row_off + dx] = col
+				continue
+			}
+
 			unpack_sampled_pixel(row_slice, n_comps, bpc, sx, px_norm[:n_comps], px_raw[:n_comps])
 
 			// Apply /Matte un-premultiplication before color conversion if present
@@ -4082,7 +4246,7 @@ pack_decoded_bytes_to_sampler :: proc(
 					}
 					col := convert_sample_to_rgba(cs, decode_arr, unpremul[:n_comps], n_comps, false)
 					col.a = alpha
-					rgba_buf[dy * out_w + dx] = col
+					rgba_buf[dst_row_off + dx] = col
 					continue
 				}
 			} else if mask_img_sampler != nil {
@@ -4103,15 +4267,43 @@ pack_decoded_bytes_to_sampler :: proc(
 				}
 			}
 
-			col := convert_sample_to_rgba(cs, decode_arr, px_norm[:n_comps], n_comps, im_mask)
+			same_as_prev := has_prev_px
+			if same_as_prev {
+				for j in 0..<n_comps {
+					if px_raw[j] != prev_raw[j] {
+						same_as_prev = false
+						break
+					}
+				}
+			}
+			col: gfx.RGBA_F64
+			if same_as_prev {
+				col = prev_col
+			} else {
+				col = convert_sample_to_rgba(cs, decode_arr, px_norm[:n_comps], n_comps, im_mask)
+				for j in 0..<n_comps {
+					prev_raw[j] = px_raw[j]
+				}
+				prev_col = col
+				has_prev_px = true
+			}
 			if !im_mask {
 				col.a = alpha
 			}
-			rgba_buf[dy * out_w + dx] = col
+			rgba_buf[dst_row_off + dx] = col
 		}
 	}
 
 	interp, _ := pdf.dict_get_bool(dict, "Interpolate")
+	if owner.num != 0 && !im_mask && eng.session_image_cache != nil {
+		ref_key := (u64(owner.num) << 16) | u64(owner.gen)
+		ckey := Image_Cache_Key{owner_key = ref_key, dst_w = dst_w, dst_h = dst_h}
+		if cached_samp, ok_sc := session_image_cache_put(eng.session_image_cache, ckey, out_w, out_h, rgba_buf, has_any_alpha, interp); ok_sc {
+			// Ownership of rgba_buf transferred to session_image_cache
+			eng.image_cache[ckey] = Cached_Image_Entry{samp = cached_samp, is_mask = false}
+			return cached_samp, false, true
+		}
+	}
 	append(&eng.owned_img_bufs, rgba_buf)
 	samp, _ := new(Image_Sampler_Ctx, eng.arena_alloc)
 	samp^ = Image_Sampler_Ctx{

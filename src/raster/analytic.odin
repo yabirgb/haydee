@@ -14,6 +14,16 @@ Dense_Crossing :: struct {
 	dir: i8,
 }
 
+@(private)
+Row_Active_Edge :: struct {
+	x0:    f64,
+	y0:    f64,
+	x1:    f64,
+	y1:    f64,
+	slope: f64,
+	dir:   i8,
+}
+
 // Scanline_Scratch holds reusable per-band temporary buffers for analytic + fallback rasterization.
 Scanline_Scratch :: struct {
 	area:        []f64,
@@ -24,7 +34,7 @@ Scanline_Scratch :: struct {
 	last_dir:    []i8,
 	needs_dense: []bool,
 	dense_acc:   []f64,
-	row_edges:   #soa[dynamic]Band_Edge,
+	row_edges:   #soa[dynamic]Row_Active_Edge,
 	allocator:   mem.Allocator,
 }
 
@@ -39,7 +49,7 @@ scanline_scratch_init :: proc(s: ^Scanline_Scratch, band_w: int, allocator := co
 	s.last_dir = make([]i8, w, allocator)
 	s.needs_dense = make([]bool, w, allocator)
 	s.dense_acc = make([]f64, w, allocator)
-	s.row_edges = make(#soa[dynamic]Band_Edge, 0, 256, allocator)
+	s.row_edges = make(#soa[dynamic]Row_Active_Edge, 0, 256, allocator)
 }
 
 scanline_scratch_destroy :: proc(s: ^Scanline_Scratch) {
@@ -503,7 +513,7 @@ eval_subscanline_1d_fast :: proc(
 
 @(private)
 rasterize_dense_row_fallback :: proc(
-	row_edges: #soa[]Band_Edge,
+	row_edges: #soa[]Row_Active_Edge,
 	row_y0, row_y1: f64,
 	rule: Fill_Rule,
 	vx0: int,
@@ -524,18 +534,14 @@ rasterize_dense_row_fallback :: proc(
 	resize(dense_edges, n_re)
 	re_x0 := row_edges.x0[:n_re]
 	re_y0 := row_edges.y0[:n_re]
-	re_x1 := row_edges.x1[:n_re]
 	re_y1 := row_edges.y1[:n_re]
+	re_sl := row_edges.slope[:n_re]
 	re_dr := row_edges.dir[:n_re]
 	for ri in 0..<n_re {
-		ey0 := re_y0[ri]
-		ey1 := re_y1[ri]
-		dy := ey1 - ey0
-		slope := (re_x1[ri] - re_x0[ri]) / dy if dy > 1e-18 else 0.0
 		dense_edges.x0[ri] = re_x0[ri]
-		dense_edges.y0[ri] = ey0
-		dense_edges.y1[ri] = ey1
-		dense_edges.slope[ri] = slope
+		dense_edges.y0[ri] = re_y0[ri]
+		dense_edges.y1[ri] = re_y1[ri]
+		dense_edges.slope[ri] = re_sl[ri]
 		dense_edges.dir[ri] = re_dr[ri]
 	}
 
@@ -773,7 +779,7 @@ refine_single_dense_pixel :: proc(
 
 	total_cov := 0.0
 	total_edges := len(local_slice) + len(left_slice)
-	if total_edges <= DENSE_EXACT_EDGE_THRESHOLD {
+	if total_edges <= 8 {
 		// Check if 2 local edges (and no left partials) are non-crossing: if so, cov(y) is
 		// piecewise-linear between edge endpoints and needs 0 uniform subscanlines (100% exact).
 		need_uniform := true
@@ -796,7 +802,7 @@ refine_single_dense_pixel :: proc(
 		}
 
 		PIXEL_UNIFORM_SUBS :: 4
-		ys_stack: [PIXEL_UNIFORM_SUBS + 2 + DENSE_EXACT_EDGE_THRESHOLD * 2]f64
+		ys_stack: [PIXEL_UNIFORM_SUBS + 2 + 16]f64
 		ny := 0
 		ys_stack[ny] = row_y0; ny += 1
 		ys_stack[ny] = row_y1; ny += 1
@@ -834,8 +840,9 @@ refine_single_dense_pixel :: proc(
 			}
 		}
 	} else {
-		w_sub := 1.0 / f64(DENSE_SUBSCANLINES)
-		for s in 0..<DENSE_SUBSCANLINES {
+		FAST_PIXEL_SUBS :: 8
+		w_sub := 1.0 / f64(FAST_PIXEL_SUBS)
+		for s in 0..<FAST_PIXEL_SUBS {
 			y_sub := row_y0 + (f64(s) + 0.5) * w_sub
 			total_cov += w_sub * eval_single_pixel_subscanline(local_slice, left_slice, base_w_left, px_lo, y_sub, rule, cross_x, cross_d)
 		}
@@ -974,14 +981,31 @@ rasterize_band_edges_window :: proc(
 			}
 			cur := bucket_head[lrow]
 			for cur != -1 {
-				append(row_edges, edges[cur])
+				e := edges[cur]
+				dy := e.y1 - e.y0
+				append(row_edges, Row_Active_Edge{
+					x0    = e.x0,
+					y0    = e.y0,
+					x1    = e.x1,
+					y1    = e.y1,
+					slope = (e.x1 - e.x0) / dy if dy > 1e-18 else 0.0,
+					dir   = e.dir,
+				})
 				cur = edge_next[cur]
 			}
 		} else {
 			clear(row_edges)
 			for e in edges {
 				if e.y0 < row_y1 && e.y1 > row_y0 {
-					append(row_edges, e)
+					dy := e.y1 - e.y0
+					append(row_edges, Row_Active_Edge{
+						x0    = e.x0,
+						y0    = e.y0,
+						x1    = e.x1,
+						y1    = e.y1,
+						slope = (e.x1 - e.x0) / dy if dy > 1e-18 else 0.0,
+						dir   = e.dir,
+					})
 				}
 			}
 		}
@@ -1002,6 +1026,7 @@ rasterize_band_edges_window :: proc(
 		re_y0 := row_edges.y0[:n_re]
 		re_x1 := row_edges.x1[:n_re]
 		re_y1 := row_edges.y1[:n_re]
+		re_sl := row_edges.slope[:n_re]
 		re_dr := row_edges.dir[:n_re]
 		for ri in 0..<n_re {
 			ey0 := re_y0[ri]
@@ -1016,7 +1041,7 @@ rasterize_band_edges_window :: proc(
 			sx0 := ex0
 			sx1 := ex1
 			if sy0 != ey0 || sy1 != ey1 {
-				slope := (ex1 - ex0) / (ey1 - ey0)
+				slope := re_sl[ri]
 				if sy0 != ey0 {
 					sx0 = ex0 + (sy0 - ey0) * slope
 				}
@@ -1069,8 +1094,7 @@ rasterize_band_edges_window :: proc(
 					}
 					ex0 := re_x0[ri]
 					ex1 := re_x1[ri]
-					dy := ey1 - ey0
-					slope := (ex1 - ex0) / dy if dy > 1e-18 else 0.0
+					slope := re_sl[ri]
 					sx0 := ex0 + (sy0 - ey0) * slope if sy0 != ey0 else ex0
 					sx1 := ex0 + (sy1 - ey0) * slope if sy1 != ey1 else ex1
 					x_min := min(sx0, sx1)

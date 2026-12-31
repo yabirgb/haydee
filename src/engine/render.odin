@@ -27,6 +27,7 @@ Render_Session :: struct {
 	last_doc:    ^pdf.Document,
 	font_cache:  font.Resolved_Font_Cache,
 	fallbacks:   font.Fallback_Registry,
+	image_cache: Session_Image_Cache,
 	initialized: bool,
 }
 
@@ -40,6 +41,7 @@ session_init :: proc(s: ^Render_Session, allocator := context.allocator) {
 	}
 	font.font_cache_init(&s.font_cache, allocator)
 	font.fallback_registry_init(&s.fallbacks, allocator)
+	session_image_cache_init(&s.image_cache, allocator)
 }
 
 session_destroy :: proc(s: ^Render_Session) {
@@ -48,6 +50,7 @@ session_destroy :: proc(s: ^Render_Session) {
 	}
 	font.font_cache_destroy(&s.font_cache)
 	font.fallback_registry_destroy(&s.fallbacks)
+	session_image_cache_destroy(&s.image_cache)
 	s^ = {}
 }
 
@@ -64,9 +67,10 @@ session_render_page :: proc(
 	if s.last_doc != doc {
 		font.font_cache_destroy(&s.font_cache)
 		font.font_cache_init(&s.font_cache, s.allocator)
+		session_image_cache_clear(&s.image_cache)
 		s.last_doc = doc
 	}
-	return _render_page_impl(doc, page, fb, opts, &s.font_cache, &s.fallbacks, s.allocator)
+	return _render_page_impl(doc, page, fb, opts, &s.font_cache, &s.fallbacks, &s.image_cache, s.allocator)
 }
 
 session_render_page_index :: proc(
@@ -330,7 +334,7 @@ render_page :: proc(
 	opts := DEFAULT_RENDER_OPTIONS,
 	allocator := context.allocator,
 ) -> (dims: Page_Dimensions, err: Engine_Error) {
-	return _render_page_impl(doc, page, fb, opts, nil, nil, allocator)
+	return _render_page_impl(doc, page, fb, opts, nil, nil, nil, allocator)
 }
 
 @(private="file")
@@ -341,6 +345,7 @@ _render_page_impl :: proc(
 	opts: Page_Render_Options,
 	shared_font_cache: ^font.Resolved_Font_Cache,
 	shared_fallbacks: ^font.Fallback_Registry,
+	shared_image_cache: ^Session_Image_Cache,
 	allocator: mem.Allocator,
 ) -> (dims: Page_Dimensions, err: Engine_Error) {
 	if doc == nil || page == nil || fb == nil {
@@ -417,6 +422,7 @@ _render_page_impl :: proc(
 		return {}, init_err
 	}
 	eng.tile_ledger = tile_ledger
+	eng.session_image_cache = shared_image_cache
 	defer engine_context_destroy(&eng)
 
 	Streaming_Flush_Ctx :: struct {
