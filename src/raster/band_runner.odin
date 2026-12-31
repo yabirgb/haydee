@@ -814,6 +814,39 @@ exec_single_draw_cmd_soa :: proc(
 		}
 
 		dw := draw_win.x1 - draw_win.x0
+		dev_width := draw.stroke_style.line_width * gfx.matrix_max_scale(eff_ctm)
+		stroke_subpixel_eligible := conflate != nil &&
+		                            !cur_frame.surf.knockout &&
+		                            draw.blend_mode == .Normal &&
+		                            !alpha_is_shape &&
+		                            eff_color.a >= 1.0 - 1e-6 &&
+		                            repeat_count == 1 &&
+		                            !has_dots &&
+		                            len(edges^) > 0 &&
+		                            dev_width > 0.0 && dev_width < 1.0 &&
+		                            subpixel_conflate_ensure(conflate, band_w, band_h, virtual.arena_allocator(arena))
+		if stroke_subpixel_eligible {
+			// Compute tight stroke bbox inset by 0.25*dev_width so adjacent hatching/grid strokes
+			// conflate without seams while identical overlapping strokes still flush.
+			ex0 := max(f64); ey0 := max(f64); ex1 := -max(f64); ey1 := -max(f64)
+			for e in edges^ {
+				ex0 = min(ex0, min(e.x0, e.x1))
+				ex1 = max(ex1, max(e.x0, e.x1))
+				ey0 = min(ey0, e.y0)
+				ey1 = max(ey1, e.y1)
+			}
+			inset := 0.25 * dev_width
+			core_bb := gfx.Rect_F64{
+				x0 = min(ex0 + inset, 0.5 * (ex0 + ex1)),
+				y0 = min(ey0 + inset, 0.5 * (ey0 + ey1)) + band_y0,
+				x1 = max(ex1 - inset, 0.5 * (ex0 + ex1)),
+				y1 = max(ey1 - inset, 0.5 * (ey0 + ey1)) + band_y0,
+			}
+			subpixel_conflate_prepare_bbox(conflate, core_bb, &cur_frame.surf, cur_frame.win)
+			rasterize_band_edges_window(edges^[:], .Non_Zero, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, cov_scale)
+			subpixel_conflate_add_cov_window(conflate, cov_buf, draw_win, cur_clip, cur_smask, eff_color)
+			return
+		}
 		if conflate != nil {
 			subpixel_conflate_flush(conflate, &cur_frame.surf, cur_frame.win)
 		}
@@ -1926,6 +1959,17 @@ composite_rect_rgba8 :: proc(
 	}
 }
 
+@(private="file")
+Clip_Seam_Cache :: struct {
+	valid:  bool,
+	edge_x: f64,
+	px:     int,
+	y0, y1: int,
+	bg:     [DEFAULT_BAND_HEIGHT][4]u8,
+	fg:     [3]f32,
+	cov1:   [DEFAULT_BAND_HEIGHT]f32,
+}
+
 @(private)
 composite_cov_window_rgba8 :: proc(
 	fb: ^Framebuffer,
@@ -1935,6 +1979,7 @@ composite_cov_window_rgba8 :: proc(
 	clip: ^Band_Clip_State,
 	src_rgba: gfx.RGBA_F64,
 	repeat_count: int,
+	seam: ^Clip_Seam_Cache = nil,
 ) {
 	if surf_window_empty(draw_win) || (clip != nil && clip.kind == .Empty) {
 		return
@@ -1952,6 +1997,54 @@ composite_cov_window_rgba8 :: proc(
 	solid_px := transmute(u32)[4]u8{u8(sr), u8(sg), u8(sb), 255}
 	obj_a32 := f32(obj_alpha)
 	opaque_src := obj_a32 >= 0.999999 && repeat_count <= 1
+
+	match_seam := false
+	record_seam := false
+	rec_edge_x := 0.0
+	rec_px := -1
+	if seam != nil {
+		if opaque_src && use_clip && clip.has_exact_rect && draw_win.y1 <= DEFAULT_BAND_HEIGHT {
+			r := clip.exact_rect
+			if seam.valid &&
+			   (abs(r.x0 - seam.edge_x) <= 1e-3 || abs(r.x1 - seam.edge_x) <= 1e-3) &&
+			   seam.px >= draw_win.x0 && seam.px < draw_win.x1 {
+				match_seam = true
+			} else {
+				f1 := r.x1 - math.floor(r.x1)
+				f0 := r.x0 - math.floor(r.x0)
+				if f1 > 1e-4 && f1 < 1.0 - 1e-4 {
+					px := int(math.floor(r.x1))
+					if px >= draw_win.x0 && px < draw_win.x1 {
+						record_seam = true
+						rec_edge_x = r.x1
+						rec_px = px
+					}
+				} else if f0 > 1e-4 && f0 < 1.0 - 1e-4 {
+					px := int(math.floor(r.x0))
+					if px >= draw_win.x0 && px < draw_win.x1 {
+						record_seam = true
+						rec_edge_x = r.x0
+						rec_px = px
+					}
+				}
+			}
+		}
+		if !match_seam {
+			seam.valid = false
+		}
+	}
+
+	if record_seam {
+		seam.edge_x = rec_edge_x
+		seam.px = rec_px
+		seam.y0 = draw_win.y0
+		seam.y1 = draw_win.y1
+		seam.fg = {f32(sr), f32(sg), f32(sb)}
+		for row in draw_win.y0..<draw_win.y1 {
+			off := (band_y0_i + row) * fb.stride + rec_px * 4
+			seam.bg[row] = {fb.pixels[off], fb.pixels[off + 1], fb.pixels[off + 2], fb.pixels[off + 3]}
+		}
+	}
 
 	for row in draw_win.y0..<draw_win.y1 {
 		lrow := row - draw_win.y0
@@ -2045,6 +2138,27 @@ composite_cov_window_rgba8 :: proc(
 				}
 			}
 		}
+
+		if record_seam {
+			seam.cov1[row] = row_cov[rec_px - draw_win.x0]
+		} else if match_seam && row >= seam.y0 && row < seam.y1 {
+			c1 := seam.cov1[row]
+			c2 := row_cov[seam.px - draw_win.x0]
+			if c1 > 0.0 && c2 > 0.0 {
+				c_tot := min(f32(1.0), c1 + c2)
+				rem := max(f32(0.0), 1.0 - c_tot)
+				bg := seam.bg[row]
+				or := clamp(int(c1 * seam.fg[0] + c2 * f32(sr) + rem * f32(bg[0]) + 0.5), 0, 255)
+				og := clamp(int(c1 * seam.fg[1] + c2 * f32(sg) + rem * f32(bg[1]) + 0.5), 0, 255)
+				ob := clamp(int(c1 * seam.fg[2] + c2 * f32(sb) + rem * f32(bg[2]) + 0.5), 0, 255)
+				dst_u32[seam.px - draw_win.x0] = transmute(u32)[4]u8{u8(or), u8(og), u8(ob), 255}
+			}
+		}
+	}
+	if record_seam {
+		seam.valid = true
+	} else if match_seam {
+		seam.valid = false
 	}
 }
 
@@ -2063,6 +2177,7 @@ exec_single_draw_cmd_rgba8 :: proc(
 	dot_cov_zeroed: ^bool,
 	arena: ^virtual.Arena,
 	repeat_count: int = 1,
+	seam: ^Clip_Seam_Cache = nil,
 ) {
 	if cur_clip.kind == .Empty {
 		return
@@ -2102,6 +2217,7 @@ exec_single_draw_cmd_rgba8 :: proc(
 	#partial switch kind {
 	case .Fill_Path:
 		if hot_flag_has(flags, .Is_Rect) {
+			if seam != nil { seam.valid = false }
 			composite_rect_rgba8(fb, band_y0_i, dev_bb.x0, dev_bb.y0 - band_y0, dev_bb.x1, dev_bb.y1 - band_y0, draw_win, cur_clip, draw.color, repeat_count)
 			return
 		}
@@ -2112,7 +2228,7 @@ exec_single_draw_cmd_rgba8 :: proc(
 			return
 		}
 		rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
-		composite_cov_window_rgba8(fb, band_y0_i, cov_buf, draw_win, cur_clip, draw.color, repeat_count)
+		composite_cov_window_rgba8(fb, band_y0_i, cov_buf, draw_win, cur_clip, draw.color, repeat_count, seam)
 
 	case .Stroke_Path:
 		clear(edges)
@@ -2242,6 +2358,7 @@ render_single_band_rgba8 :: proc(
 	run_cmds := make([dynamic]int, 0, 64, alloc)
 	dot_cov_buf: []f32
 	dot_cov_zeroed := false
+	seam: Clip_Seam_Cache
 
 	use_plan := plan != nil && len(plan.run_by_cmd) == hot.count
 	root_win := Surf_Window{0, 0, band_w, band_h}
@@ -2265,7 +2382,7 @@ render_single_band_rgba8 :: proc(
 					rep += 1
 				}
 				draw_tmp := virtual.arena_temp_begin(scratch_arena)
-				exec_single_draw_cmd_rgba8(fb, hot, cold, k, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, rep)
+				exec_single_draw_cmd_rgba8(fb, hot, cold, k, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, rep, &seam)
 				virtual.arena_temp_end(draw_tmp)
 				ri += rep
 			}
@@ -2295,7 +2412,7 @@ render_single_band_rgba8 :: proc(
 				}
 			}
 		case .Fill_Path, .Stroke_Path:
-			exec_single_draw_cmd_rgba8(fb, hot, cold, cmd_idx, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, 1)
+			exec_single_draw_cmd_rgba8(fb, hot, cold, cmd_idx, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, 1, &seam)
 		}
 		virtual.arena_temp_end(cmd_tmp)
 		cmd_idx += 1

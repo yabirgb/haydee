@@ -291,6 +291,7 @@ parse_single_filter_spec :: proc(
 		params           = codec.DEFAULT_DECODE_PARAMS,
 		max_output_bytes = -1,
 	}
+	spec.params.allow_missing_eod = true
 
 	pdict: pdf.Dict
 	got_dict := false
