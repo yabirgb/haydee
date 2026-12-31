@@ -4348,10 +4348,10 @@ emit_ir_path_draw :: proc(
 	m_ir := ir_to_common_mat(ctm)
 	dev_bb := common.rect_transform(m_ir, path_rect)
 	if kind == .Path_Stroke {
-		scale := max(gfx.matrix_max_scale(ctm), 1.0)
-		w := max(gs.line_width, 1.0)
+		scale := gfx.matrix_max_scale(ctm)
+		dev_w := max(gs.line_width * scale, 1.0)
 		miter := max(gs.miter_limit, 1.0)
-		margin := 0.5 * w * scale * miter + 2.0
+		margin := 0.5 * dev_w * miter + 2.0
 		dev_bb.x0 -= margin
 		dev_bb.y0 -= margin
 		dev_bb.x1 += margin

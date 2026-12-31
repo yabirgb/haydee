@@ -119,10 +119,10 @@ compute_cmd_bbox_for_ctm :: proc(cmd: Render_Cmd, eff_ctm: gfx.Matrix_2D) -> (de
 			max(max(c0.y, c1.y), max(c2.y, c3.y)),
 		}
 		if cmd.kind == .Stroke_Path {
-			scale := max(gfx.matrix_max_scale(eff_ctm), 1.0)
-			w := max(cmd.stroke_style.line_width, 1.0)
+			scale := gfx.matrix_max_scale(eff_ctm)
+			dev_w := max(cmd.stroke_style.line_width * scale, 1.0)
 			miter := max(cmd.stroke_style.miter_limit, 1.0) if cmd.stroke_style.line_join == .Miter else (1.5 if cmd.stroke_style.line_cap == .Square else 1.0)
-			margin := 0.5 * w * scale * miter + 2.0
+			margin := 0.5 * dev_w * miter + 2.0
 			dbb.x0 -= margin
 			dbb.y0 -= margin
 			dbb.x1 += margin

@@ -354,7 +354,7 @@ _render_page_impl :: proc(
 	}
 
 	if !opts.skip_raster {
-		if raster.framebuffer_alloc(fb, dims.width_px, dims.height_px, .Straight_RGBA8, allocator) != .None {
+		if raster.framebuffer_alloc(fb, dims.width_px, dims.height_px, .Straight_RGBA8, allocator, zero_init = false) != .None {
 			return {}, .Out_Of_Memory
 		}
 	}

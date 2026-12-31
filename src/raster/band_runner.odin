@@ -89,6 +89,7 @@ framebuffer_alloc :: proc(
 	width, height: int,
 	alpha_mode := Output_Alpha_Mode.Straight_RGBA8,
 	allocator := context.allocator,
+	zero_init := true,
 ) -> Render_Error {
 	if fb == nil || width <= 0 || height <= 0 {
 		return .Invalid_Target
@@ -101,7 +102,13 @@ framebuffer_alloc :: proc(
 	if ov2 || total <= 0 {
 		return .Overflow_Dimensions
 	}
-	buf, err := make([]u8, total, allocator)
+	buf: []u8
+	err: mem.Allocator_Error
+	if zero_init {
+		buf, err = make([]u8, total, allocator)
+	} else {
+		buf, err = mem.alloc_bytes_non_zeroed(total, 16, allocator)
+	}
 	if err != nil {
 		return .Alloc_Failed
 	}
@@ -411,6 +418,172 @@ sparse_composite_repeated_strips_onto_surf :: proc(
 }
 
 @(private)
+composite_cov_window_direct :: proc(
+	surf: ^Band_Surface,
+	surf_win: Surf_Window,
+	cov_win: []f32,
+	draw_win: Surf_Window,
+	clip: ^Band_Clip_State,
+	smask_ref: ^SMask_Ref,
+	src_rgba: gfx.RGBA_F64,
+	alpha_is_shape: bool,
+	blend_mode: gfx.Blend_Mode,
+	sm_scratch: []f32,
+) {
+	if surf == nil || surf_window_empty(draw_win) || surf_window_empty(surf_win) {
+		return
+	}
+	if clip != nil && clip.kind == .Empty {
+		return
+	}
+	obj_alpha := gfx.clamp01(src_rgba.a)
+	if obj_alpha <= 0.0 && (!surf.knockout || alpha_is_shape) {
+		return
+	}
+	if smask_ref != nil && smask_ref.const_only && smask_ref.outside_val <= 0.0 && (!surf.knockout || alpha_is_shape) {
+		return
+	}
+
+	dw := draw_win.x1 - draw_win.x0
+	surf_w := surf_win.x1 - surf_win.x0
+	y0 := max(draw_win.y0, surf_win.y0)
+	y1 := min(draw_win.y1, surf_win.y1)
+	x0 := max(draw_win.x0, surf_win.x0)
+	x1 := min(draw_win.x1, surf_win.x1)
+	if y1 <= y0 || x1 <= x0 {
+		return
+	}
+	span := x1 - x0
+	cx_off := x0 - draw_win.x0
+	lx0 := x0 - surf_win.x0
+	use_clip := clip != nil && clip.kind != .Unclipped
+
+	fast_normal := !surf.knockout && !surf.track_shape && (blend_mode == .Normal || blend_mode == .Compatible)
+	src_r := f32(gfx.clamp01(src_rgba.r))
+	src_g := f32(gfx.clamp01(src_rgba.g))
+	src_b := f32(gfx.clamp01(src_rgba.b))
+	obj_a32 := f32(obj_alpha)
+	src_unit := simd.f32x4{src_r, src_g, src_b, 1.0}
+	solid_px := gfx.RGBA_F32{src_r, src_g, src_b, 1.0}
+
+	for row in y0..<y1 {
+		lrow := row - draw_win.y0
+		row_cov := cov_win[lrow * dw + cx_off : lrow * dw + cx_off + span]
+		if use_clip {
+			band_clip_mask_row_window(clip, row, x0, x1, row_cov)
+		}
+
+		has_var_smask := smask_ref != nil && !smask_ref.const_only && row >= smask_ref.win.y0 && row < smask_ref.win.y1
+		const_sm := f32(1.0)
+		if smask_ref != nil && !has_var_smask {
+			const_sm = smask_ref.outside_val
+			if const_sm <= 0.0 && (!surf.knockout || alpha_is_shape) {
+				continue
+			}
+		}
+
+		if fast_normal && !has_var_smask {
+			eff_mul := obj_a32 * const_sm
+			if eff_mul <= 0.0 {
+				continue
+			}
+			s_base := (row - surf_win.y0) * surf_w + lx0
+			dst_row := surf.pixels[s_base : s_base + span]
+			ga_row  := surf.group_alpha[s_base : s_base + span]
+			if eff_mul >= 0.999999 {
+				i := 0
+				for i + 4 <= span {
+					c0 := row_cov[i]
+					c1 := row_cov[i + 1]
+					c2 := row_cov[i + 2]
+					c3 := row_cov[i + 3]
+					if c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0 && c3 <= 0.0 {
+						i += 4
+						continue
+					}
+					if c0 >= 0.999999 && c1 >= 0.999999 && c2 >= 0.999999 && c3 >= 0.999999 {
+						dst_row[i]     = solid_px
+						dst_row[i + 1] = solid_px
+						dst_row[i + 2] = solid_px
+						dst_row[i + 3] = solid_px
+						ga_row[i]     = 1.0
+						ga_row[i + 1] = 1.0
+						ga_row[i + 2] = 1.0
+						ga_row[i + 3] = 1.0
+						i += 4
+						continue
+					}
+					for k in 0..<4 {
+						c := row_cov[i + k]
+						if c <= 0.0 {
+							continue
+						}
+						if c >= 0.999999 {
+							dst_row[i + k] = solid_px
+							ga_row[i + k] = 1.0
+						} else {
+							a_vec := simd.f32x4{c, c, c, c}
+							dst_row[i + k] = simd_blend_normal_premul_pixel(dst_row[i + k], src_unit * a_vec, 1.0 - c)
+							ag := ga_row[i + k]
+							ga_row[i + k] = ag + c - ag * c
+						}
+					}
+					i += 4
+				}
+				for i < span {
+					c := row_cov[i]
+					if c > 0.0 {
+						if c >= 0.999999 {
+							dst_row[i] = solid_px
+							ga_row[i] = 1.0
+						} else {
+							a_vec := simd.f32x4{c, c, c, c}
+							dst_row[i] = simd_blend_normal_premul_pixel(dst_row[i], src_unit * a_vec, 1.0 - c)
+							ag := ga_row[i]
+							ga_row[i] = ag + c - ag * c
+						}
+					}
+					i += 1
+				}
+			} else {
+				for i in 0..<span {
+					c := row_cov[i]
+					if c <= 0.0 {
+						continue
+					}
+					a_eff := c * eff_mul
+					a_vec := simd.f32x4{a_eff, a_eff, a_eff, a_eff}
+					dst_row[i] = simd_blend_normal_premul_pixel(dst_row[i], src_unit * a_vec, 1.0 - a_eff)
+					ag := ga_row[i]
+					ga_row[i] = ag + a_eff - ag * a_eff
+				}
+			}
+			continue
+		}
+
+		sm_row: []f32 = nil
+		if smask_ref != nil && len(sm_scratch) >= span {
+			smask_ref_fill_row(smask_ref, row, x0, x1, sm_scratch[:span])
+			sm_row = sm_scratch[:span]
+		}
+		composite_coverage_row_win(
+			surf,
+			surf_win.x0,
+			surf_win.y0,
+			surf_w,
+			row,
+			x0,
+			x1,
+			row_cov,
+			sm_row,
+			src_rgba,
+			alpha_is_shape,
+			blend_mode,
+		)
+	}
+}
+
+@(private)
 exec_single_draw_cmd_soa :: proc(
 	hot: ^Hot_Cmd_SoA,
 	cold: ^Cold_Cmd_Payloads,
@@ -501,6 +674,71 @@ exec_single_draw_cmd_soa :: proc(
 				subpixel_conflate_add_rect(conflate, dev_bb.x0, dev_bb.y0 - band_y0, dev_bb.x1, dev_bb.y1 - band_y0, draw_win, cur_clip, cur_smask, eff_color)
 				return
 			}
+			// Fast exact Shoelace area for a single simple polygon (including collinear-Bezier sides
+			// like abismo's curved buildings) lying completely inside 1 pixel.
+			if draw.rule == .Non_Zero && draw_win.x1 - draw_win.x0 == 1 && draw_win.y1 - draw_win.y0 == 1 &&
+			   dev_bb.x0 >= f64(draw_win.x0) && dev_bb.x1 <= f64(draw_win.x1) &&
+			   dev_bb.y0 >= f64(band_y0_i + draw_win.y0) && dev_bb.y1 <= f64(band_y0_i + draw_win.y1) &&
+			   len(draw.path.verbs) >= 4 && len(draw.path.verbs) <= 24 && len(draw.path.points) >= 3 &&
+			   draw.path.verbs[0] == .Move_To {
+				pts := draw.path.points
+				n_pts := len(pts)
+				p0 := gfx.matrix_transform_point(eff_ctm, pts[0])
+				prev := p0
+				area2 := 0.0
+				pi := 1
+				simple_poly := true
+				for vi in 1..<len(draw.path.verbs) {
+					switch draw.path.verbs[vi] {
+					case .Line_To:
+						if pi >= n_pts { simple_poly = false; break }
+						cur := gfx.matrix_transform_point(eff_ctm, pts[pi])
+						pi += 1
+						area2 += prev.x * cur.y - cur.x * prev.y
+						prev = cur
+					case .Quad_To:
+						if pi + 1 >= n_pts { simple_poly = false; break }
+						c1 := gfx.matrix_transform_point(eff_ctm, pts[pi])
+						cur := gfx.matrix_transform_point(eff_ctm, pts[pi + 1])
+						pi += 2
+						if !point_within_line_tol(c1, prev, cur, 0.05, 0.0025) {
+							simple_poly = false
+							break
+						}
+						area2 += prev.x * cur.y - cur.x * prev.y
+						prev = cur
+					case .Cubic_To:
+						if pi + 2 >= n_pts { simple_poly = false; break }
+						c1 := gfx.matrix_transform_point(eff_ctm, pts[pi])
+						c2 := gfx.matrix_transform_point(eff_ctm, pts[pi + 1])
+						cur := gfx.matrix_transform_point(eff_ctm, pts[pi + 2])
+						pi += 3
+						if !point_within_line_tol(c1, prev, cur, 0.05, 0.0025) ||
+						   !point_within_line_tol(c2, prev, cur, 0.05, 0.0025) {
+							simple_poly = false
+							break
+						}
+						area2 += prev.x * cur.y - cur.x * prev.y
+						prev = cur
+					case .Close:
+						area2 += prev.x * p0.y - p0.x * prev.y
+						prev = p0
+					case .Move_To:
+						simple_poly = false
+					}
+					if !simple_poly {
+						break
+					}
+				}
+				if simple_poly {
+					if prev != p0 {
+						area2 += prev.x * p0.y - p0.x * prev.y
+					}
+					cov_buf[0] = f32(gfx.clamp01(0.5 * abs(area2)))
+					subpixel_conflate_add_cov_window(conflate, cov_buf, draw_win, cur_clip, cur_smask, eff_color)
+					return
+				}
+			}
 			clear(edges)
 			flatness := draw.flatness if draw.flatness > 0.0 else 1.0
 			flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
@@ -533,11 +771,11 @@ exec_single_draw_cmd_soa :: proc(
 			return
 		}
 		rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
-		sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
 		if repeat_count > 1 && !cur_frame.surf.knockout && !alpha_is_shape && draw.blend_mode == .Normal {
+			sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
 			sparse_composite_repeated_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, repeat_count)
 		} else {
-			sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, alpha_is_shape, draw.blend_mode)
+			composite_cov_window_direct(&cur_frame.surf, cur_frame.win, cov_buf, draw_win, cur_clip, cur_smask, eff_color, alpha_is_shape, draw.blend_mode, strips.sm_scratch)
 		}
 
 	case .Stroke_Path:
@@ -595,11 +833,11 @@ exec_single_draw_cmd_soa :: proc(
 				}
 				dot_cov_zeroed^ = false
 			}
-			sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
 			if repeat_count > 1 && !cur_frame.surf.knockout && !alpha_is_shape && draw.blend_mode == .Normal {
+				sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
 				sparse_composite_repeated_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, repeat_count)
 			} else {
-				sparse_composite_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, alpha_is_shape, draw.blend_mode)
+				composite_cov_window_direct(&cur_frame.surf, cur_frame.win, cov_buf, draw_win, cur_clip, cur_smask, eff_color, alpha_is_shape, draw.blend_mode, strips.sm_scratch)
 			}
 		} else {
 			scale_f := f32(gfx.clamp01(cov_scale))
@@ -871,7 +1109,8 @@ exec_cmds_onto_surface_soa :: proc(
 	conflate: Subpixel_Conflation_Buf
 
 	edges := make([dynamic]Band_Edge, 0, 256, alloc)
-	cov_buf := make([]f32, band_w * band_h, alloc)
+	cov_bytes, _ := mem.alloc_bytes_non_zeroed(band_w * band_h * size_of(f32), align_of(f32), alloc)
+	cov_buf := ([^]f32)(raw_data(cov_bytes))[:band_w * band_h] if len(cov_bytes) > 0 else nil
 	run_cmds := make([dynamic]int, 0, 64, alloc)
 	dot_cov_buf: []f32
 	dot_cov_zeroed := false
@@ -1379,11 +1618,74 @@ render_single_band_soa :: proc(
 	defer context.temp_allocator = prev_temp
 
 	band_w := fb.width
+	// Fast empty-band check: if no draw command overlaps [band_y0_i, band_y0_i + band_h),
+	// fill fb.pixels directly with paper color and skip all band surface/scratch allocations.
+	if !preserve_fb && hot != nil {
+		has_any_in_band := false
+		if hot.count > 0 {
+			by0 := f64(band_y0_i)
+			by1 := f64(band_y0_i + band_h)
+			kinds := hot.kinds
+			flags := hot.flags
+			bboxes := hot.bboxes
+			for ci in 0..<hot.count {
+				k := kinds[ci]
+				if k != .Fill_Path && k != .Stroke_Path && k != .Fill_Shading && k != .Fill_Pattern {
+					continue
+				}
+				if hot_flag_has(flags[ci], .Is_Unbounded) {
+					has_any_in_band = true
+					break
+				}
+				bb := bboxes[ci]
+				if bb.y1 > by0 && bb.y0 < by1 && bb.x1 > 0.0 && bb.x0 < f64(band_w) {
+					has_any_in_band = true
+					break
+				}
+			}
+		}
+		if !has_any_in_band {
+			pa := f32(gfx.clamp01(clear_color.a))
+			pr := f32(gfx.clamp01(clear_color.r))
+			pg := f32(gfx.clamp01(clear_color.g))
+			pb := f32(gfx.clamp01(clear_color.b))
+			paper_u8: [4]u8
+			if fb.alpha_mode == .Straight_RGBA8 {
+				if pa <= 1e-6 {
+					paper_u8 = {0, 0, 0, 0}
+				} else {
+					paper_u8 = {
+						u8(clamp(int(pr * 255.0 + 0.5), 0, 255)),
+						u8(clamp(int(pg * 255.0 + 0.5), 0, 255)),
+						u8(clamp(int(pb * 255.0 + 0.5), 0, 255)),
+						u8(clamp(int(pa * 255.0 + 0.5), 0, 255)),
+					}
+				}
+			} else {
+				paper_u8 = {
+					u8(clamp(int(pr * pa * 255.0 + 0.5), 0, 255)),
+					u8(clamp(int(pg * pa * 255.0 + 0.5), 0, 255)),
+					u8(clamp(int(pb * pa * 255.0 + 0.5), 0, 255)),
+					u8(clamp(int(pa * 255.0 + 0.5), 0, 255)),
+				}
+			}
+			paper_packed := transmute(u32)paper_u8
+			for row in 0..<band_h {
+				dst_off := (band_y0_i + row) * fb.stride
+				dst_u32 := ([^]u32)(raw_data(fb.pixels[dst_off : dst_off + band_w * 4]))
+				for x in 0..<band_w {
+					dst_u32[x] = paper_packed
+				}
+			}
+			return
+		}
+	}
+
 	root_surf, ok_root := band_surface_alloc(band_w, band_h, true, false, 1.0, .Normal, alloc)
 	if !ok_root {
 		return
 	}
-	band_surface_clear_rgba(&root_surf, gfx.RGBA_F64{0, 0, 0, 0})
+	// Note: band_surface_alloc already zero-initializes pixels and group_alpha via `make`.
 
 	band_memo: Band_Pattern_Memo
 	band_pattern_memo_init(&band_memo)
@@ -1424,6 +1726,583 @@ render_single_band_soa :: proc(
 }
 
 @(private)
+can_use_direct_rgba8 :: proc(
+	fb: ^Framebuffer,
+	hot: ^Hot_Cmd_SoA,
+	cold: ^Cold_Cmd_Payloads,
+	cfg: Band_Config,
+) -> bool {
+	if fb == nil || hot == nil || cold == nil {
+		return false
+	}
+	if fb.alpha_mode != .Straight_RGBA8 || cfg.preserve_fb || cfg.clear_color.a < 0.999999 {
+		return false
+	}
+	kinds := hot.kinds
+	flags := hot.flags
+	pids  := hot.payload_ids
+	bboxes := hot.bboxes
+	for i in 0..<hot.count {
+		k := kinds[i]
+		#partial switch k {
+		case .Fill_Path, .Stroke_Path:
+			if hot_flag_has(flags[i], .Alpha_Is_Shape) {
+				return false
+			}
+			d := &cold.draws[pids[i]]
+			if d.blend_mode != .Normal && d.blend_mode != .Compatible {
+				return false
+			}
+			// Keep RGBA_F32 for ultra-low-alpha accumulations (e.g. CA=0.002) where 8-bit quantization drifts
+			if d.color.a > 0.0 && d.color.a < 0.05 {
+				return false
+			}
+			// Keep RGBA_F32 when subpixel conflation could apply (< 1.5px fills)
+			if k == .Fill_Path {
+				bb := bboxes[i]
+				if bb.x1 - bb.x0 < 1.5 || bb.y1 - bb.y0 < 1.5 {
+					return false
+				}
+			}
+		case .Clip_Path, .Save_State, .Restore_State:
+			// Supported directly in RGBA8 path
+		case:
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+pack_opaque_rgba8 :: #force_inline proc "contextless" (r, g, b: f64) -> u32 {
+	px := [4]u8{
+		u8(clamp(int(gfx.clamp01(r) * 255.0 + 0.5), 0, 255)),
+		u8(clamp(int(gfx.clamp01(g) * 255.0 + 0.5), 0, 255)),
+		u8(clamp(int(gfx.clamp01(b) * 255.0 + 0.5), 0, 255)),
+		255,
+	}
+	return transmute(u32)px
+}
+
+@(private)
+blend_rgba8_over_opaque :: #force_inline proc "contextless" (dst_px: u32, sr, sg, sb, ia: u32) -> u32 {
+	inv := 255 - ia
+	d := transmute([4]u8)dst_px
+	r := sr * ia + u32(d[0]) * inv + 127
+	g := sg * ia + u32(d[1]) * inv + 127
+	b := sb * ia + u32(d[2]) * inv + 127
+	out := [4]u8{
+		u8((r + 1 + (r >> 8)) >> 8),
+		u8((g + 1 + (g >> 8)) >> 8),
+		u8((b + 1 + (b >> 8)) >> 8),
+		255,
+	}
+	return transmute(u32)out
+}
+
+@(private)
+composite_rect_rgba8 :: proc(
+	fb: ^Framebuffer,
+	band_y0_i: int,
+	rx0, ry0, rx1, ry1: f64,
+	win: Surf_Window,
+	clip: ^Band_Clip_State,
+	src_rgba: gfx.RGBA_F64,
+	repeat_count: int,
+) {
+	eff_rx0, eff_ry0, eff_rx1, eff_ry1 := rx0, ry0, rx1, ry1
+	exact_clipped := false
+	if clip != nil {
+		if clip.kind == .Empty {
+			return
+		}
+		if clip.kind == .Masked && clip.has_exact_rect {
+			eff_rx0 = max(eff_rx0, clip.exact_rect.x0)
+			eff_ry0 = max(eff_ry0, clip.exact_rect.y0)
+			eff_rx1 = min(eff_rx1, clip.exact_rect.x1)
+			eff_ry1 = min(eff_ry1, clip.exact_rect.y1)
+			exact_clipped = true
+		}
+	}
+	if eff_rx1 <= eff_rx0 || eff_ry1 <= eff_ry0 || surf_window_empty(win) {
+		return
+	}
+	obj_alpha := gfx.clamp01(src_rgba.a)
+	if obj_alpha <= 0.0 {
+		return
+	}
+
+	ix0 := max(int(math.floor(eff_rx0)), win.x0)
+	ix1 := min(int(math.ceil(eff_rx1)), win.x1)
+	iy0 := max(int(math.floor(eff_ry0)), win.y0)
+	iy1 := min(int(math.ceil(eff_ry1)), win.y1)
+	if ix1 <= ix0 || iy1 <= iy0 {
+		return
+	}
+
+	sr := u32(clamp(int(gfx.clamp01(src_rgba.r) * 255.0 + 0.5), 0, 255))
+	sg := u32(clamp(int(gfx.clamp01(src_rgba.g) * 255.0 + 0.5), 0, 255))
+	sb := u32(clamp(int(gfx.clamp01(src_rgba.b) * 255.0 + 0.5), 0, 255))
+	solid_px := transmute(u32)[4]u8{u8(sr), u8(sg), u8(sb), 255}
+
+	mid_x0 := max(int(math.ceil(eff_rx0)), ix0)
+	mid_x1 := min(int(math.floor(eff_rx1)), ix1)
+
+	eff_a_from_cov :: #force_inline proc "contextless" (cov, alpha: f64, rep: int) -> f64 {
+		p := cov * alpha
+		if rep > 1 {
+			return 1.0 - pow_f64_int(max(1.0 - p, 0.0), rep)
+		}
+		return p
+	}
+
+	for row in iy0..<iy1 {
+		y_cov := gfx.clamp01(min(eff_ry1, f64(row + 1)) - max(eff_ry0, f64(row)))
+		if y_cov <= 0.0 {
+			continue
+		}
+		dst_off := (band_y0_i + row) * fb.stride
+		dst_u32 := ([^]u32)(raw_data(fb.pixels[dst_off : dst_off + fb.width * 4]))
+
+		if clip == nil || clip.kind == .Unclipped || exact_clipped {
+			if ix0 < mid_x0 && ix0 < ix1 {
+				xc := gfx.clamp01(min(eff_rx1, f64(ix0 + 1)) - max(eff_rx0, f64(ix0)))
+				ae := eff_a_from_cov(xc * y_cov, obj_alpha, repeat_count)
+				ia := u32(ae * 255.0 + 0.5)
+				if ia >= 255 {
+					dst_u32[ix0] = solid_px
+				} else if ia > 0 {
+					dst_u32[ix0] = blend_rgba8_over_opaque(dst_u32[ix0], sr, sg, sb, ia)
+				}
+			}
+			if mid_x1 > mid_x0 {
+				ae := eff_a_from_cov(y_cov, obj_alpha, repeat_count)
+				ia := u32(ae * 255.0 + 0.5)
+				if ia >= 255 {
+					for x in mid_x0..<mid_x1 {
+						dst_u32[x] = solid_px
+					}
+				} else if ia > 0 {
+					for x in mid_x0..<mid_x1 {
+						dst_u32[x] = blend_rgba8_over_opaque(dst_u32[x], sr, sg, sb, ia)
+					}
+				}
+			}
+			if ix1 > mid_x1 && ix1 - 1 >= mid_x0 {
+				rx_last := ix1 - 1
+				xc := gfx.clamp01(min(eff_rx1, f64(rx_last + 1)) - max(eff_rx0, f64(rx_last)))
+				ae := eff_a_from_cov(xc * y_cov, obj_alpha, repeat_count)
+				ia := u32(ae * 255.0 + 0.5)
+				if ia >= 255 {
+					dst_u32[rx_last] = solid_px
+				} else if ia > 0 {
+					dst_u32[rx_last] = blend_rgba8_over_opaque(dst_u32[rx_last], sr, sg, sb, ia)
+				}
+			}
+		} else {
+			spans := band_clip_active_row(clip, row)
+			for sp in spans {
+				s0 := max(int(sp.x0), ix0)
+				s1 := min(int(sp.x1), ix1)
+				if s1 <= s0 {
+					continue
+				}
+				clip_c := f64(clip_mask_coverage(sp.mask))
+				if clip_c <= 0.0 {
+					continue
+				}
+				for x in s0..<s1 {
+					xc := gfx.clamp01(min(eff_rx1, f64(x + 1)) - max(eff_rx0, f64(x)))
+					ae := eff_a_from_cov(xc * y_cov * clip_c, obj_alpha, repeat_count)
+					ia := u32(ae * 255.0 + 0.5)
+					if ia >= 255 {
+						dst_u32[x] = solid_px
+					} else if ia > 0 {
+						dst_u32[x] = blend_rgba8_over_opaque(dst_u32[x], sr, sg, sb, ia)
+					}
+				}
+			}
+		}
+	}
+}
+
+@(private)
+composite_cov_window_rgba8 :: proc(
+	fb: ^Framebuffer,
+	band_y0_i: int,
+	cov_win: []f32,
+	draw_win: Surf_Window,
+	clip: ^Band_Clip_State,
+	src_rgba: gfx.RGBA_F64,
+	repeat_count: int,
+) {
+	if surf_window_empty(draw_win) || (clip != nil && clip.kind == .Empty) {
+		return
+	}
+	obj_alpha := gfx.clamp01(src_rgba.a)
+	if obj_alpha <= 0.0 {
+		return
+	}
+	dw := draw_win.x1 - draw_win.x0
+	use_clip := clip != nil && clip.kind != .Unclipped
+
+	sr := u32(clamp(int(gfx.clamp01(src_rgba.r) * 255.0 + 0.5), 0, 255))
+	sg := u32(clamp(int(gfx.clamp01(src_rgba.g) * 255.0 + 0.5), 0, 255))
+	sb := u32(clamp(int(gfx.clamp01(src_rgba.b) * 255.0 + 0.5), 0, 255))
+	solid_px := transmute(u32)[4]u8{u8(sr), u8(sg), u8(sb), 255}
+	obj_a32 := f32(obj_alpha)
+	opaque_src := obj_a32 >= 0.999999 && repeat_count <= 1
+
+	for row in draw_win.y0..<draw_win.y1 {
+		lrow := row - draw_win.y0
+		row_cov := cov_win[lrow * dw : (lrow + 1) * dw]
+		if use_clip {
+			band_clip_mask_row_window(clip, row, draw_win.x0, draw_win.x1, row_cov)
+		}
+
+		dst_off := (band_y0_i + row) * fb.stride + draw_win.x0 * 4
+		dst_u32 := ([^]u32)(raw_data(fb.pixels[dst_off : dst_off + dw * 4]))
+
+		if opaque_src {
+			i := 0
+			for i + 4 <= dw {
+				c0 := row_cov[i]
+				c1 := row_cov[i + 1]
+				c2 := row_cov[i + 2]
+				c3 := row_cov[i + 3]
+				if c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0 && c3 <= 0.0 {
+					i += 4
+					continue
+				}
+				if c0 >= 0.999999 && c1 >= 0.999999 && c2 >= 0.999999 && c3 >= 0.999999 {
+					dst_u32[i]     = solid_px
+					dst_u32[i + 1] = solid_px
+					dst_u32[i + 2] = solid_px
+					dst_u32[i + 3] = solid_px
+					i += 4
+					continue
+				}
+				for k in 0..<4 {
+					c := row_cov[i + k]
+					if c <= 0.0 {
+						continue
+					}
+					if c >= 0.999999 {
+						dst_u32[i + k] = solid_px
+					} else {
+						ia := u32(c * 255.0 + 0.5)
+						if ia >= 255 {
+							dst_u32[i + k] = solid_px
+						} else if ia > 0 {
+							dst_u32[i + k] = blend_rgba8_over_opaque(dst_u32[i + k], sr, sg, sb, ia)
+						}
+					}
+				}
+				i += 4
+			}
+			for i < dw {
+				c := row_cov[i]
+				if c > 0.0 {
+					if c >= 0.999999 {
+						dst_u32[i] = solid_px
+					} else {
+						ia := u32(c * 255.0 + 0.5)
+						if ia >= 255 {
+							dst_u32[i] = solid_px
+						} else if ia > 0 {
+							dst_u32[i] = blend_rgba8_over_opaque(dst_u32[i], sr, sg, sb, ia)
+						}
+					}
+				}
+				i += 1
+			}
+		} else if repeat_count <= 1 {
+			for i in 0..<dw {
+				c := row_cov[i]
+				if c <= 0.0 {
+					continue
+				}
+				ia := u32(c * obj_a32 * 255.0 + 0.5)
+				if ia >= 255 {
+					dst_u32[i] = solid_px
+				} else if ia > 0 {
+					dst_u32[i] = blend_rgba8_over_opaque(dst_u32[i], sr, sg, sb, ia)
+				}
+			}
+		} else {
+			for i in 0..<dw {
+				c := row_cov[i]
+				if c <= 0.0 {
+					continue
+				}
+				p := f64(c) * obj_alpha
+				ae := 1.0 - pow_f64_int(max(1.0 - p, 0.0), repeat_count)
+				ia := u32(ae * 255.0 + 0.5)
+				if ia >= 255 {
+					dst_u32[i] = solid_px
+				} else if ia > 0 {
+					dst_u32[i] = blend_rgba8_over_opaque(dst_u32[i], sr, sg, sb, ia)
+				}
+			}
+		}
+	}
+}
+
+@(private)
+exec_single_draw_cmd_rgba8 :: proc(
+	fb: ^Framebuffer,
+	hot: ^Hot_Cmd_SoA,
+	cold: ^Cold_Cmd_Payloads,
+	cmd_idx: int,
+	cur_clip: ^Band_Clip_State,
+	band_y0_i, band_w, band_h: int,
+	scratch: ^Scanline_Scratch,
+	edges: ^[dynamic]Band_Edge,
+	cov_buf: []f32,
+	dot_cov_buf: ^[]f32,
+	dot_cov_zeroed: ^bool,
+	arena: ^virtual.Arena,
+	repeat_count: int = 1,
+) {
+	if cur_clip.kind == .Empty {
+		return
+	}
+	kind   := hot.kinds[cmd_idx]
+	dev_bb := hot.bboxes[cmd_idx]
+	flags  := hot.flags[cmd_idx]
+	band_y0 := f64(band_y0_i)
+	band_y1 := f64(band_y0_i + band_h)
+
+	if !hot_flag_has(flags, .Is_Unbounded) {
+		if gfx.rect_is_empty(dev_bb) || dev_bb.y1 <= band_y0 || dev_bb.y0 >= band_y1 {
+			return
+		}
+		if kind == .Stroke_Path && (dev_bb.x0 >= f64(band_w) || dev_bb.x1 <= 0.0) {
+			return
+		}
+	}
+
+	draw := &cold.draws[hot.payload_ids[cmd_idx]]
+	if draw.color.a <= 0.0 {
+		return
+	}
+	eff_ctm := cold.ctms[hot.ctm_ids[cmd_idx]]
+	root_win := Surf_Window{0, 0, band_w, band_h}
+	draw_win := clip_intersect_surf_window(root_win, cur_clip)
+	draw_win = surf_window_intersect(draw_win, Surf_Window{
+		x0 = int(math.floor(dev_bb.x0)),
+		y0 = int(math.floor(dev_bb.y0)) - band_y0_i,
+		x1 = int(math.ceil(dev_bb.x1)),
+		y1 = int(math.ceil(dev_bb.y1)) - band_y0_i,
+	})
+	if surf_window_empty(draw_win) {
+		return
+	}
+
+	#partial switch kind {
+	case .Fill_Path:
+		if hot_flag_has(flags, .Is_Rect) {
+			composite_rect_rgba8(fb, band_y0_i, dev_bb.x0, dev_bb.y0 - band_y0, dev_bb.x1, dev_bb.y1 - band_y0, draw_win, cur_clip, draw.color, repeat_count)
+			return
+		}
+		clear(edges)
+		flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+		flatten_path_to_band_edges(edges, draw.path, eff_ctm, 0.0, band_y0, draw_win.x1, band_h, flatness)
+		if len(edges^) == 0 {
+			return
+		}
+		rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
+		composite_cov_window_rgba8(fb, band_y0_i, cov_buf, draw_win, cur_clip, draw.color, repeat_count)
+
+	case .Stroke_Path:
+		clear(edges)
+		if draw.stroke_style.line_cap == .Round && len(dot_cov_buf^) == 0 {
+			dot_cov_buf^ = make([]f32, band_w * band_h, virtual.arena_allocator(arena))
+		}
+		flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+		cov_scale, has_dots := flatten_stroke_with_dot_cov(
+			edges,
+			dot_cov_buf^,
+			dot_cov_zeroed,
+			draw.path,
+			draw.stroke_style,
+			eff_ctm,
+			0.0,
+			band_y0,
+			band_w,
+			band_h,
+			flatness,
+		)
+		if (len(edges^) == 0 && !has_dots) || cov_scale <= 0.0 {
+			if has_dots { dot_cov_zeroed^ = false }
+			return
+		}
+		dw := draw_win.x1 - draw_win.x0
+		if len(edges^) > 0 {
+			rasterize_band_edges_window(edges^[:], .Non_Zero, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, cov_scale)
+			if has_dots {
+				scale_f := f32(gfx.clamp01(cov_scale))
+				for row in draw_win.y0..<draw_win.y1 {
+					d_off := (row - draw_win.y0) * dw
+					b_off := row * band_w + draw_win.x0
+					for x in 0..<dw {
+						dc := dot_cov_buf^[b_off + x]
+						if dc > 0.0 {
+							cov_buf[d_off + x] = min(1.0, cov_buf[d_off + x] + dc * scale_f)
+						}
+					}
+				}
+				dot_cov_zeroed^ = false
+			}
+			composite_cov_window_rgba8(fb, band_y0_i, cov_buf, draw_win, cur_clip, draw.color, repeat_count)
+		} else {
+			scale_f := f32(gfx.clamp01(cov_scale))
+			for row in draw_win.y0..<draw_win.y1 {
+				d_off := (row - draw_win.y0) * dw
+				b_off := row * band_w + draw_win.x0
+				for x in 0..<dw {
+					cov_buf[d_off + x] = dot_cov_buf^[b_off + x] * scale_f
+				}
+			}
+			dot_cov_zeroed^ = false
+			composite_cov_window_rgba8(fb, band_y0_i, cov_buf, draw_win, cur_clip, draw.color, repeat_count)
+		}
+	}
+}
+
+@(private)
+render_single_band_rgba8 :: proc(
+	fb: ^Framebuffer,
+	hot: ^Hot_Cmd_SoA,
+	cold: ^Cold_Cmd_Payloads,
+	clear_color: gfx.RGBA_F64,
+	band_y0_i, band_h: int,
+	arena: ^virtual.Arena,
+	scratch_arena: ^virtual.Arena,
+	plan: ^Shortcut_Plan = nil,
+) {
+	band_w := fb.width
+	paper_packed := pack_opaque_rgba8(clear_color.r, clear_color.g, clear_color.b)
+	for row in 0..<band_h {
+		dst_off := (band_y0_i + row) * fb.stride
+		dst_u32 := ([^]u32)(raw_data(fb.pixels[dst_off : dst_off + band_w * 4]))
+		for x in 0..<band_w {
+			dst_u32[x] = paper_packed
+		}
+	}
+
+	if hot == nil || cold == nil || hot.count <= 0 {
+		return
+	}
+
+	// Quick band-overlap check before touching arenas/scratch buffers
+	has_any_in_band := false
+	by0 := f64(band_y0_i)
+	by1 := f64(band_y0_i + band_h)
+	kinds := hot.kinds
+	flags := hot.flags
+	bboxes := hot.bboxes
+	for ci in 0..<hot.count {
+		k := kinds[ci]
+		if k != .Fill_Path && k != .Stroke_Path {
+			continue
+		}
+		if hot_flag_has(flags[ci], .Is_Unbounded) {
+			has_any_in_band = true
+			break
+		}
+		bb := bboxes[ci]
+		if bb.y1 > by0 && bb.y0 < by1 && bb.x1 > 0.0 && bb.x0 < f64(band_w) {
+			has_any_in_band = true
+			break
+		}
+	}
+	if !has_any_in_band {
+		return
+	}
+
+	virtual.arena_free_all(arena)
+	virtual.arena_free_all(scratch_arena)
+	alloc := virtual.arena_allocator(arena)
+	scratch_alloc := virtual.arena_allocator(scratch_arena)
+
+	prev_temp := context.temp_allocator
+	context.temp_allocator = scratch_alloc
+	defer context.temp_allocator = prev_temp
+
+	cur_clip: Band_Clip_State
+	band_clip_init(&cur_clip, band_w, band_h, alloc)
+
+	scratch: Scanline_Scratch
+	scanline_scratch_init(&scratch, band_w, alloc)
+
+	edges := make([dynamic]Band_Edge, 0, 256, alloc)
+	cov_bytes, _ := mem.alloc_bytes_non_zeroed(band_w * band_h * size_of(f32), align_of(f32), alloc)
+	cov_buf := ([^]f32)(raw_data(cov_bytes))[:band_w * band_h] if len(cov_bytes) > 0 else nil
+	run_cmds := make([dynamic]int, 0, 64, alloc)
+	dot_cov_buf: []f32
+	dot_cov_zeroed := false
+
+	use_plan := plan != nil && len(plan.run_by_cmd) == hot.count
+	root_win := Surf_Window{0, 0, band_w, band_h}
+	pids := hot.payload_ids
+	cids := hot.ctm_ids
+
+	cmd_idx := 0
+	for cmd_idx < hot.count {
+		if use_plan && plan.run_by_cmd[cmd_idx] >= 0 {
+			run_idx := int(plan.run_by_cmd[cmd_idx])
+			active_win := clip_intersect_surf_window(root_win, &cur_clip)
+			run_tmp := virtual.arena_temp_begin(scratch_arena)
+			shortcut_query_draw_run_soa(plan, hot, run_idx, active_win, band_y0_i, band_w, band_h, &cur_clip, true, &run_cmds)
+			virtual.arena_temp_end(run_tmp)
+
+			ri := 0
+			for ri < len(run_cmds) {
+				k := run_cmds[ri]
+				rep := 1
+				for ri + rep < len(run_cmds) && same_draw_cmd_for_repeat(hot, cold, k, run_cmds[ri + rep]) {
+					rep += 1
+				}
+				draw_tmp := virtual.arena_temp_begin(scratch_arena)
+				exec_single_draw_cmd_rgba8(fb, hot, cold, k, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, rep)
+				virtual.arena_temp_end(draw_tmp)
+				ri += rep
+			}
+			cmd_idx = int(plan.runs[run_idx].end_cmd)
+			continue
+		}
+
+		cmd_tmp := virtual.arena_temp_begin(scratch_arena)
+		kind := kinds[cmd_idx]
+		#partial switch kind {
+		case .Save_State:
+			band_clip_save(&cur_clip)
+		case .Restore_State:
+			band_clip_restore(&cur_clip)
+		case .Clip_Path:
+			if cur_clip.kind != .Empty {
+				if hot_flag_has(flags[cmd_idx], .Is_Rect) {
+					r := bboxes[cmd_idx]
+					band_clip_apply_rect(&cur_clip, r.x0, r.y0 - by0, r.x1, r.y1 - by0)
+				} else {
+					draw := &cold.draws[pids[cmd_idx]]
+					eff_ctm := cold.ctms[cids[cmd_idx]]
+					clear(&edges)
+					flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+					flatten_path_to_band_edges(&edges, draw.path, eff_ctm, 0.0, by0, band_w, band_h, flatness)
+					band_clip_apply_edges(&cur_clip, edges[:], draw.rule)
+				}
+			}
+		case .Fill_Path, .Stroke_Path:
+			exec_single_draw_cmd_rgba8(fb, hot, cold, cmd_idx, &cur_clip, band_y0_i, band_w, band_h, &scratch, &edges, cov_buf, &dot_cov_buf, &dot_cov_zeroed, arena, 1)
+		}
+		virtual.arena_temp_end(cmd_tmp)
+		cmd_idx += 1
+	}
+}
+
+@(private)
 Band_Job_Shared :: struct {
 	fb:            ^Framebuffer,
 	hot:           ^Hot_Cmd_SoA,
@@ -1432,6 +2311,7 @@ Band_Job_Shared :: struct {
 	lattice_cache: ^Lattice_Band_Cache,
 	clear_color:   gfx.RGBA_F64,
 	preserve_fb:   bool,
+	direct_rgba8:  bool,
 	band_height:   int,
 	total_bands:   int,
 	next_band:     int, // atomic cursor
@@ -1544,7 +2424,11 @@ band_worker_proc :: proc(task: thread.Task) {
 		y0 := band_idx * shared.band_height
 		bh := min(shared.band_height, shared.fb.height - y0)
 		if bh > 0 {
-			render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &arg.arena, &arg.scratch_arena, shared.plan, shared.lattice_cache)
+			if shared.direct_rgba8 {
+				render_single_band_rgba8(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, &arg.arena, &arg.scratch_arena, shared.plan)
+			} else {
+				render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &arg.arena, &arg.scratch_arena, shared.plan, shared.lattice_cache)
+			}
 		}
 	}
 }
@@ -1565,7 +2449,11 @@ persistent_band_worker_proc :: proc(task: thread.Task) {
 		y0 := band_idx * shared.band_height
 		bh := min(shared.band_height, shared.fb.height - y0)
 		if bh > 0 {
-			render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &w.arena, &w.scratch_arena, shared.plan, shared.lattice_cache)
+			if shared.direct_rgba8 {
+				render_single_band_rgba8(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, &w.arena, &w.scratch_arena, shared.plan)
+			} else {
+				render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &w.arena, &w.scratch_arena, shared.plan, shared.lattice_cache)
+			}
 		}
 	}
 }
@@ -1620,6 +2508,8 @@ render_soa_parallel :: proc(
 	defer destroy_lattice_cache(&lattice_cache)
 	lattice_ptr: ^Lattice_Band_Cache = &lattice_cache if len(lattice_cache.indices) > 0 else nil
 
+	direct_rgba8 := can_use_direct_rgba8(fb, hot, cold, cfg)
+
 	if n_threads <= 1 {
 		if sync.mutex_try_lock(&g_band_pool.mu) {
 			ok_p := ensure_persistent_pool()
@@ -1628,7 +2518,11 @@ render_soa_parallel :: proc(
 				for b in 0..<total_bands {
 					y0 := b * band_h
 					bh := min(band_h, fb.height - y0)
-					render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &w0.arena, &w0.scratch_arena, plan_ptr, lattice_ptr)
+					if direct_rgba8 {
+						render_single_band_rgba8(fb, hot, cold, cfg.clear_color, y0, bh, &w0.arena, &w0.scratch_arena, plan_ptr)
+					} else {
+						render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &w0.arena, &w0.scratch_arena, plan_ptr, lattice_ptr)
+					}
 				}
 				sync.mutex_unlock(&g_band_pool.mu)
 				return Render_Stats{bands_rendered = total_bands, threads_used = 1}, .None
@@ -1650,7 +2544,11 @@ render_soa_parallel :: proc(
 		for b in 0..<total_bands {
 			y0 := b * band_h
 			bh := min(band_h, fb.height - y0)
-			render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &arena, &scratch_arena, plan_ptr, lattice_ptr)
+			if direct_rgba8 {
+				render_single_band_rgba8(fb, hot, cold, cfg.clear_color, y0, bh, &arena, &scratch_arena, plan_ptr)
+			} else {
+				render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &arena, &scratch_arena, plan_ptr, lattice_ptr)
+			}
 		}
 		return Render_Stats{bands_rendered = total_bands, threads_used = 1}, .None
 	}
@@ -1663,6 +2561,7 @@ render_soa_parallel :: proc(
 		lattice_cache = lattice_ptr,
 		clear_color   = cfg.clear_color,
 		preserve_fb   = cfg.preserve_fb,
+		direct_rgba8  = direct_rgba8,
 		band_height   = band_h,
 		total_bands   = total_bands,
 		next_band     = 0,

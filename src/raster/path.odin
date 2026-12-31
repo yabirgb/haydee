@@ -1265,6 +1265,35 @@ flatten_stroke_with_dot_cov :: proc(
 			clear(pts)
 			return false
 		}
+		// Fast per-subpath device-space band culling before hypot/stroke/join expansion!
+		// Crucial for giant multi-subpath strokes (e.g. abismo with 1M+ subpaths in one path).
+		dev_margin := dev_radius * max(style.miter_limit, 1.0) + 2.0
+		sub_x0 := max(f64)
+		sub_y0 := max(f64)
+		sub_x1 := -max(f64)
+		sub_y1 := -max(f64)
+		if in_device_space {
+			for p in pts^ {
+				if p.x < sub_x0 { sub_x0 = p.x }
+				if p.x > sub_x1 { sub_x1 = p.x }
+				if p.y < sub_y0 { sub_y0 = p.y }
+				if p.y > sub_y1 { sub_y1 = p.y }
+			}
+		} else {
+			for p in pts^ {
+				dx := ctm.a * p.x + ctm.c * p.y + ctm.e
+				dy := ctm.b * p.x + ctm.d * p.y + ctm.f
+				if dx < sub_x0 { sub_x0 = dx }
+				if dx > sub_x1 { sub_x1 = dx }
+				if dy < sub_y0 { sub_y0 = dy }
+				if dy > sub_y1 { sub_y1 = dy }
+			}
+		}
+		if sub_y1 + dev_margin <= band_y0 || sub_y0 - dev_margin >= band_y0 + band_h ||
+		   sub_x1 + dev_margin <= band_x0 || sub_x0 - dev_margin >= band_x0 + band_w {
+			clear(pts)
+			return false
+		}
 		// Compute total polyline length to check zero-length subpath (ISO 8.5.3.2)
 		total_len := 0.0
 		seg_count := len(pts) if closed else (len(pts) - 1)
@@ -1320,7 +1349,12 @@ flatten_stroke_with_dot_cov :: proc(
 				return true
 			}
 		} else {
-			stroke_polyline_segments(edges, pts[:], closed, radius, dev_radius, style, ctm, band_x0, band_y0, band_w, band_h, in_device_space)
+			eff_style := style
+			if dev_radius < 0.25 {
+				if eff_style.line_join == .Round { eff_style.line_join = .Bevel }
+				if eff_style.line_cap == .Round  { eff_style.line_cap = .Butt }
+			}
+			stroke_polyline_segments(edges, pts[:], closed, radius, dev_radius, eff_style, ctm, band_x0, band_y0, band_w, band_h, in_device_space)
 		}
 		clear(pts)
 		return false

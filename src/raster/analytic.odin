@@ -16,11 +16,16 @@ Dense_Crossing :: struct {
 
 // Scanline_Scratch holds reusable per-band temporary buffers for analytic + fallback rasterization.
 Scanline_Scratch :: struct {
-	area:      []f64,
-	cover:     []f64,
-	crossings: []u16,
-	dense_acc: []f64,
-	allocator: mem.Allocator,
+	area:        []f64,
+	cover:       []f64,
+	crossings:   []u16,
+	last_y0:     []f64,
+	last_y1:     []f64,
+	last_dir:    []i8,
+	needs_dense: []bool,
+	dense_acc:   []f64,
+	row_edges:   #soa[dynamic]Band_Edge,
+	allocator:   mem.Allocator,
 }
 
 scanline_scratch_init :: proc(s: ^Scanline_Scratch, band_w: int, allocator := context.allocator) {
@@ -29,7 +34,12 @@ scanline_scratch_init :: proc(s: ^Scanline_Scratch, band_w: int, allocator := co
 	s.area = make([]f64, w, allocator)
 	s.cover = make([]f64, w + 1, allocator)
 	s.crossings = make([]u16, w, allocator)
+	s.last_y0 = make([]f64, w, allocator)
+	s.last_y1 = make([]f64, w, allocator)
+	s.last_dir = make([]i8, w, allocator)
+	s.needs_dense = make([]bool, w, allocator)
 	s.dense_acc = make([]f64, w, allocator)
+	s.row_edges = make(#soa[dynamic]Band_Edge, 0, 256, allocator)
 }
 
 scanline_scratch_destroy :: proc(s: ^Scanline_Scratch) {
@@ -39,7 +49,12 @@ scanline_scratch_destroy :: proc(s: ^Scanline_Scratch) {
 	delete(s.area, s.allocator)
 	delete(s.cover, s.allocator)
 	delete(s.crossings, s.allocator)
+	delete(s.last_y0, s.allocator)
+	delete(s.last_y1, s.allocator)
+	delete(s.last_dir, s.allocator)
+	delete(s.needs_dense, s.allocator)
 	delete(s.dense_acc, s.allocator)
+	delete(s.row_edges)
 	s^ = {}
 }
 
@@ -61,6 +76,7 @@ accumulate_pixel_slice :: #force_inline proc "contextless" (
 	ax0, ay0, ax1, ay1: f64,
 	dir: i8,
 	vw: int,
+	row_has_dense: ^bool,
 ) {
 	if local_px < 0 || local_px >= vw {
 		return
@@ -69,8 +85,26 @@ accumulate_pixel_slice :: #force_inline proc "contextless" (
 	xm := clamp(0.5 * (ax0 + ax1) - px_world_f64, 0.0, 1.0)
 	scratch.area[local_px] += dy_signed * (1.0 - xm)
 	scratch.cover[local_px] += dy_signed
-	if scratch.crossings[local_px] < max(u16) {
-		scratch.crossings[local_px] += 1
+	c := scratch.crossings[local_px]
+	if c == 0 {
+		scratch.crossings[local_px] = 1
+		scratch.last_y0[local_px] = ay0
+		scratch.last_y1[local_px] = ay1
+		scratch.last_dir[local_px] = dir
+		scratch.needs_dense[local_px] = false
+	} else {
+		if c < max(u16) {
+			scratch.crossings[local_px] = c + 1
+		}
+		if !scratch.needs_dense[local_px] {
+			if dir == scratch.last_dir[local_px] && (ay0 >= scratch.last_y1[local_px] - 1e-12 || ay1 <= scratch.last_y0[local_px] + 1e-12) {
+				if ay0 < scratch.last_y0[local_px] { scratch.last_y0[local_px] = ay0 }
+				if ay1 > scratch.last_y1[local_px] { scratch.last_y1[local_px] = ay1 }
+			} else {
+				scratch.needs_dense[local_px] = true
+				row_has_dense^ = true
+			}
+		}
 	}
 }
 
@@ -82,6 +116,7 @@ accumulate_row_segment :: proc(
 	dir: i8,
 	vx0: int,
 	vw: int,
+	row_has_dense: ^bool,
 ) {
 	x_lo := f64(vx0)
 	x_hi := f64(vx0 + vw)
@@ -138,9 +173,18 @@ accumulate_row_segment :: proc(
 		return
 	}
 
+	// Fast single-column path (true for ~80% of curve/glyph/vertical segments):
+	// avoids f64 division, math.floor, and pixel-stepping loop entirely!
+	px0 := clamp(int(ax0 - x_lo), 0, vw - 1)
+	px1 := clamp(int(ax1 - x_lo), 0, vw - 1)
+	if px0 == px1 {
+		accumulate_pixel_slice(scratch, px0, f64(vx0 + px0), ax0, ay0, ax1, ay1, dir, vw, row_has_dense)
+		return
+	}
+
 	if abs(ax1 - ax0) <= 1e-12 {
 		lpx := clamp(int(math.floor(0.5 * (ax0 + ax1) - x_lo)), 0, vw - 1)
-		accumulate_pixel_slice(scratch, lpx, f64(vx0 + lpx), ax0, ay0, ax1, ay1, dir, vw)
+		accumulate_pixel_slice(scratch, lpx, f64(vx0 + lpx), ax0, ay0, ax1, ay1, dir, vw, row_has_dense)
 		return
 	}
 
@@ -152,12 +196,12 @@ accumulate_row_segment :: proc(
 	cur_y := ay0
 
 	if dx_tot > 0.0 {
-		lpx := clamp(int(math.floor(cur_x - x_lo)), 0, vw - 1)
+		lpx := px0
 		for lpx < vw {
 			wpx := f64(vx0 + lpx)
 			next_x := min(wpx + 1.0, ax1)
 			next_y := ay1 if next_x >= ax1 else (ay0 + (next_x - ax0) * slope_yx)
-			accumulate_pixel_slice(scratch, lpx, wpx, cur_x, cur_y, next_x, next_y, dir, vw)
+			accumulate_pixel_slice(scratch, lpx, wpx, cur_x, cur_y, next_x, next_y, dir, vw, row_has_dense)
 			cur_x = next_x
 			cur_y = next_y
 			if next_x >= ax1 - 1e-15 {
@@ -166,7 +210,7 @@ accumulate_row_segment :: proc(
 			lpx += 1
 		}
 	} else {
-		lpx := clamp(int(math.floor(cur_x - x_lo)), 0, vw - 1)
+		lpx := px0
 		if cur_x == f64(vx0 + lpx) && lpx > 0 {
 			lpx -= 1
 		}
@@ -174,7 +218,7 @@ accumulate_row_segment :: proc(
 			wpx := f64(vx0 + lpx)
 			next_x := max(wpx, ax1)
 			next_y := ay1 if next_x <= ax1 else (ay0 + (next_x - ax0) * slope_yx)
-			accumulate_pixel_slice(scratch, lpx, wpx, cur_x, cur_y, next_x, next_y, dir, vw)
+			accumulate_pixel_slice(scratch, lpx, wpx, cur_x, cur_y, next_x, next_y, dir, vw, row_has_dense)
 			cur_x = next_x
 			cur_y = next_y
 			if next_x <= ax1 + 1e-15 {
@@ -535,6 +579,271 @@ rasterize_dense_row_fallback :: proc(
 	}
 }
 
+@(private)
+eval_single_pixel_subscanline :: #force_inline proc "contextless" (
+	local_edges: []Dense_Edge,
+	left_partials: []Dense_Edge,
+	base_w_left: int,
+	px_lo: f64,
+	y_sub: f64,
+	rule: Fill_Rule,
+	cross_x: []f64,
+	cross_d: []i8,
+) -> f64 {
+	w := base_w_left
+	for e in left_partials {
+		if e.y0 <= y_sub && y_sub < e.y1 {
+			w += int(e.dir)
+		}
+	}
+
+	px_hi := px_lo + 1.0
+	nc := 0
+	for e in local_edges {
+		if e.y0 <= y_sub && y_sub < e.y1 {
+			xc := e.x0 + (y_sub - e.y0) * e.slope
+			if xc <= px_lo {
+				w += int(e.dir)
+			} else if xc < px_hi {
+				cross_x[nc] = xc
+				cross_d[nc] = e.dir
+				nc += 1
+			}
+		}
+	}
+
+	if nc == 0 {
+		filled := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
+		return 1.0 if filled else 0.0
+	}
+
+	// Insertion sort tiny crossing array (typically 1..8 crossings)
+	for i in 1..<nc {
+		kx := cross_x[i]
+		kd := cross_d[i]
+		j := i - 1
+		for j >= 0 && cross_x[j] > kx {
+			cross_x[j + 1] = cross_x[j]
+			cross_d[j + 1] = cross_d[j]
+			j -= 1
+		}
+		cross_x[j + 1] = kx
+		cross_d[j + 1] = kd
+	}
+
+	cov_px := 0.0
+	prev_x := px_lo
+	for i in 0..<nc {
+		cx := cross_x[i]
+		if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
+			cov_px += cx - prev_x
+		}
+		w += int(cross_d[i])
+		prev_x = cx
+	}
+	if (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0) {
+		cov_px += px_hi - prev_x
+	}
+	return cov_px
+}
+
+@(private)
+Clipped_Row_Edge :: struct {
+	sx0:   f64,
+	sy0:   f64,
+	sy1:   f64,
+	slope: f64,
+	x_min: f64,
+	x_max: f64,
+	dir:   i8,
+	full:  bool,
+}
+
+@(private)
+refine_single_dense_pixel :: proc(
+	clipped: []Clipped_Row_Edge,
+	row_y0, row_y1: f64,
+	rule: Fill_Rule,
+	px_world: int,
+	analytic_cov: f32,
+) -> (cov: f32, used_analytic: bool) {
+	px_lo := f64(px_world)
+	px_hi := px_lo + 1.0
+
+	LOCAL_STACK_CAP :: 64
+	local_stack: [LOCAL_STACK_CAP]Dense_Edge
+	left_stack:  [LOCAL_STACK_CAP]Dense_Edge
+	n_local := 0
+	n_left := 0
+	local_dyn: [dynamic]Dense_Edge
+	left_dyn:  [dynamic]Dense_Edge
+	use_local_dyn := false
+	use_left_dyn := false
+	defer {
+		if use_local_dyn { delete(local_dyn) }
+		if use_left_dyn  { delete(left_dyn) }
+	}
+
+	base_w_left := 0
+	for ce in clipped {
+		if ce.x_min >= px_hi {
+			continue
+		}
+		if ce.x_max <= px_lo {
+			if ce.full {
+				base_w_left += int(ce.dir)
+			} else {
+				de := Dense_Edge{x0 = ce.sx0, y0 = ce.sy0, y1 = ce.sy1, slope = ce.slope, dir = ce.dir}
+				if !use_left_dyn && n_left < LOCAL_STACK_CAP {
+					left_stack[n_left] = de
+					n_left += 1
+				} else {
+					if !use_left_dyn {
+						left_dyn = make([dynamic]Dense_Edge, 0, LOCAL_STACK_CAP * 2, context.temp_allocator)
+						append(&left_dyn, ..left_stack[:n_left])
+						use_left_dyn = true
+					}
+					append(&left_dyn, de)
+				}
+			}
+			continue
+		}
+
+		de := Dense_Edge{x0 = ce.sx0, y0 = ce.sy0, y1 = ce.sy1, slope = ce.slope, dir = ce.dir}
+		if !use_local_dyn && n_local < LOCAL_STACK_CAP {
+			local_stack[n_local] = de
+			n_local += 1
+		} else {
+			if !use_local_dyn {
+				local_dyn = make([dynamic]Dense_Edge, 0, LOCAL_STACK_CAP * 2, context.temp_allocator)
+				append(&local_dyn, ..local_stack[:n_local])
+				use_local_dyn = true
+			}
+			append(&local_dyn, de)
+		}
+	}
+
+	local_slice := local_dyn[:] if use_local_dyn else local_stack[:n_local]
+	left_slice  := left_dyn[:]  if use_left_dyn  else left_stack[:n_left]
+
+	// Exact analytic fast-accept checks when incoming winding is constant across y:
+	if len(left_slice) == 0 {
+		if len(local_slice) == 0 {
+			filled := (base_w_left != 0) if rule == .Non_Zero else ((abs(base_w_left) & 1) != 0)
+			return (1.0 if filled else 0.0), false
+		}
+		if len(local_slice) == 2 {
+			e0 := local_slice[0]
+			e1 := local_slice[1]
+			// Case A: Monotonic vertex chain (same direction, disjoint y-intervals) -> W only takes {w, w+dir}
+			if e0.dir == e1.dir && (e0.y1 <= e1.y0 + 1e-12 || e1.y1 <= e0.y0 + 1e-12) {
+				if rule == .Even_Odd || base_w_left == 0 || base_w_left + int(e0.dir) == 0 {
+					return analytic_cov, true
+				}
+				return 1.0, false
+			}
+			// Case B: Non-crossing thin stroke/needle (opposite dirs, identical y-span, w_left == 0) -> W only in {0, ±1}
+			if base_w_left == 0 && e0.dir == -e1.dir &&
+			   abs(e0.y0 - e1.y0) <= 1e-12 && abs(e0.y1 - e1.y1) <= 1e-12 {
+				e0_x1 := e0.x0 + (e0.y1 - e0.y0) * e0.slope
+				e1_x1 := e1.x0 + (e1.y1 - e1.y0) * e1.slope
+				if (e0.x0 - e1.x0) * (e0_x1 - e1_x1) >= 0.0 {
+					return analytic_cov, true
+				}
+			}
+		}
+	}
+
+	// Evaluate exact pixel coverage using stack crossing buffers when small
+	cross_x_stack: [LOCAL_STACK_CAP]f64
+	cross_d_stack: [LOCAL_STACK_CAP]i8
+	cross_x: []f64
+	cross_d: []i8
+	if len(local_slice) <= LOCAL_STACK_CAP {
+		cross_x = cross_x_stack[:]
+		cross_d = cross_d_stack[:]
+	} else {
+		cross_x = make([]f64, len(local_slice), context.temp_allocator)
+		cross_d = make([]i8, len(local_slice), context.temp_allocator)
+	}
+	defer if len(local_slice) > LOCAL_STACK_CAP {
+		delete(cross_x, context.temp_allocator)
+		delete(cross_d, context.temp_allocator)
+	}
+
+	total_cov := 0.0
+	total_edges := len(local_slice) + len(left_slice)
+	if total_edges <= DENSE_EXACT_EDGE_THRESHOLD {
+		// Check if 2 local edges (and no left partials) are non-crossing: if so, cov(y) is
+		// piecewise-linear between edge endpoints and needs 0 uniform subscanlines (100% exact).
+		need_uniform := true
+		if len(left_slice) == 0 && len(local_slice) == 2 {
+			e0 := local_slice[0]
+			e1 := local_slice[1]
+			oy0 := max(e0.y0, e1.y0)
+			oy1 := min(e0.y1, e1.y1)
+			if oy1 <= oy0 + 1e-12 {
+				need_uniform = false
+			} else {
+				x0a := e0.x0 + (oy0 - e0.y0) * e0.slope
+				x0b := e0.x0 + (oy1 - e0.y0) * e0.slope
+				x1a := e1.x0 + (oy0 - e1.y0) * e1.slope
+				x1b := e1.x0 + (oy1 - e1.y0) * e1.slope
+				if (x0a - x1a) * (x0b - x1b) >= 0.0 {
+					need_uniform = false
+				}
+			}
+		}
+
+		PIXEL_UNIFORM_SUBS :: 4
+		ys_stack: [PIXEL_UNIFORM_SUBS + 2 + DENSE_EXACT_EDGE_THRESHOLD * 2]f64
+		ny := 0
+		ys_stack[ny] = row_y0; ny += 1
+		ys_stack[ny] = row_y1; ny += 1
+		if need_uniform {
+			for s in 1..<PIXEL_UNIFORM_SUBS {
+				ys_stack[ny] = row_y0 + f64(s) / f64(PIXEL_UNIFORM_SUBS)
+				ny += 1
+			}
+		}
+		for e in local_slice {
+			if e.y0 > row_y0 && e.y0 < row_y1 { ys_stack[ny] = e.y0; ny += 1 }
+			if e.y1 > row_y0 && e.y1 < row_y1 { ys_stack[ny] = e.y1; ny += 1 }
+		}
+		for e in left_slice {
+			if e.y0 > row_y0 && e.y0 < row_y1 { ys_stack[ny] = e.y0; ny += 1 }
+			if e.y1 > row_y0 && e.y1 < row_y1 { ys_stack[ny] = e.y1; ny += 1 }
+		}
+		// Insertion sort small y-event list
+		for i in 1..<ny {
+			k := ys_stack[i]
+			j := i - 1
+			for j >= 0 && ys_stack[j] > k {
+				ys_stack[j + 1] = ys_stack[j]
+				j -= 1
+			}
+			ys_stack[j + 1] = k
+		}
+		prev_y := ys_stack[0]
+		for i in 1..<ny {
+			cur_y := ys_stack[i]
+			slab_h := cur_y - prev_y
+			if slab_h > 1e-13 {
+				total_cov += slab_h * eval_single_pixel_subscanline(local_slice, left_slice, base_w_left, px_lo, 0.5 * (prev_y + cur_y), rule, cross_x, cross_d)
+				prev_y = cur_y
+			}
+		}
+	} else {
+		w_sub := 1.0 / f64(DENSE_SUBSCANLINES)
+		for s in 0..<DENSE_SUBSCANLINES {
+			y_sub := row_y0 + (f64(s) + 0.5) * w_sub
+			total_cov += w_sub * eval_single_pixel_subscanline(local_slice, left_slice, base_w_left, px_lo, y_sub, rule, cross_x, cross_d)
+		}
+	}
+
+	return f32(gfx.clamp01(total_cov)), false
+}
+
 // rasterize_band_edges_window computes analytic pixel coverage [0, 1] for a tight window
 // [vx0..vx1) x [vy0..vy1) inside [0..band_w) x [0..band_h), writing vw * vh elements to out_cov.
 @(private)
@@ -558,10 +867,55 @@ rasterize_band_edges_window :: proc(
 	}
 
 	scale_f32 := f32(gfx.clamp01(cov_scale))
+
+	// Fast path for single-pixel subpixel shapes (e.g. tiny glyphs, 1M+ abismo buildings):
+	// avoids scratch buffer memsets and row_edges copying entirely.
+	if vw == 1 && vh == 1 && len(edges) <= 64 {
+		row_y0 := f64(vy0)
+		row_y1 := row_y0 + 1.0
+		px_lo := f64(vx0)
+		px_hi := px_lo + 1.0
+		clipped_buf: [64]Clipped_Row_Edge
+		n_clipped := 0
+		for e in edges {
+			sy0 := max(e.y0, row_y0)
+			sy1 := min(e.y1, row_y1)
+			if sy1 <= sy0 {
+				continue
+			}
+			dy := e.y1 - e.y0
+			slope := (e.x1 - e.x0) / dy if dy > 1e-18 else 0.0
+			sx0 := e.x0 + (sy0 - e.y0) * slope if sy0 != e.y0 else e.x0
+			sx1 := e.x0 + (sy1 - e.y0) * slope if sy1 != e.y1 else e.x1
+			x_min := min(sx0, sx1)
+			if x_min >= px_hi {
+				continue
+			}
+			clipped_buf[n_clipped] = Clipped_Row_Edge{
+				sx0   = sx0,
+				sy0   = sy0,
+				sy1   = sy1,
+				slope = slope,
+				x_min = x_min,
+				x_max = max(sx0, sx1),
+				dir   = e.dir,
+				full  = sy0 <= row_y0 + 1e-12 && sy1 >= row_y1 - 1e-12,
+			}
+			n_clipped += 1
+		}
+		if n_clipped == 0 {
+			out_cov[0] = 0.0
+			return
+		}
+		cov, _ := refine_single_dense_pixel(clipped_buf[:n_clipped], row_y0, row_y1, rule, vx0, 0.0)
+		out_cov[0] = cov * scale_f32 if scale_f32 < 1.0 else cov
+		return
+	}
+
 	use_aet := len(edges) > 64 && vh > 1
 
-	row_edges := make(#soa[dynamic]Band_Edge, 0, min(len(edges), 256), context.temp_allocator)
-	defer delete(row_edges)
+	row_edges := &scratch.row_edges
+	clear(row_edges)
 
 	dense_inited := false
 	dense_edges: #soa[dynamic]Dense_Edge
@@ -613,21 +967,21 @@ rasterize_band_edges_window :: proc(
 			idx := 0
 			for idx < len(row_edges) {
 				if row_edges.y1[idx] <= row_y0 {
-					unordered_remove(&row_edges, idx)
+					unordered_remove(row_edges, idx)
 				} else {
 					idx += 1
 				}
 			}
 			cur := bucket_head[lrow]
 			for cur != -1 {
-				append(&row_edges, edges[cur])
+				append(row_edges, edges[cur])
 				cur = edge_next[cur]
 			}
 		} else {
-			clear(&row_edges)
+			clear(row_edges)
 			for e in edges {
 				if e.y0 < row_y1 && e.y1 > row_y0 {
-					append(&row_edges, e)
+					append(row_edges, e)
 				}
 			}
 		}
@@ -642,6 +996,7 @@ rasterize_band_edges_window :: proc(
 		mem.zero_slice(scratch.cover[:vw + 1])
 		mem.zero_slice(scratch.crossings[:vw])
 		start_winding := 0.0
+		row_has_dense := false
 
 		re_x0 := row_edges.x0[:n_re]
 		re_y0 := row_edges.y0[:n_re]
@@ -669,38 +1024,89 @@ rasterize_band_edges_window :: proc(
 					sx1 = ex0 + (sy1 - ey0) * slope
 				}
 			}
-			accumulate_row_segment(scratch, &start_winding, sx0, sy0, sx1, sy1, re_dr[ri], vx0, vw)
+			accumulate_row_segment(scratch, &start_winding, sx0, sy0, sx1, sy1, re_dr[ri], vx0, vw, &row_has_dense)
 		}
 
-		has_dense := false
-		for lpx in 0..<vw {
-			if scratch.crossings[lpx] >= 2 {
-				has_dense = true
-				break
-			}
-		}
-
-		if has_dense {
-			if !dense_inited {
-				dense_edges = make(#soa[dynamic]Dense_Edge, 0, 0, context.temp_allocator)
-				dense_crossings = make(#soa[dynamic]Dense_Crossing, 0, 128, context.temp_allocator)
-				dense_sorted = make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
-				radix_tmp = make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
-				dense_offsets = make([]int, 5 * vw + 1, context.temp_allocator)
-				dense_ys = make([dynamic]f64, 0, 96, context.temp_allocator)
-				dense_inited = true
-			}
-			rasterize_dense_row_fallback(row_edges[:], row_y0, row_y1, rule, vx0, vw, scratch, row_out, &dense_edges, &dense_crossings, &dense_sorted, &radix_tmp, dense_offsets, &dense_ys)
-		} else {
-			w := start_winding
+		// Always compute the fast analytic pass for all non-dense pixels (and as reference for fast-accept)
+		w := start_winding
+		if rule == .Non_Zero {
 			for lpx in 0..<vw {
 				cov_val := w + scratch.area[lpx]
 				w += scratch.cover[lpx]
-				if rule == .Non_Zero {
-					row_out[lpx] = f32(gfx.clamp01(abs(cov_val)))
-				} else {
-					row_out[lpx] = f32(even_odd_triangle_cov(cov_val))
+				row_out[lpx] = f32(gfx.clamp01(abs(cov_val)))
+			}
+		} else {
+			for lpx in 0..<vw {
+				cov_val := w + scratch.area[lpx]
+				w += scratch.cover[lpx]
+				row_out[lpx] = f32(even_odd_triangle_cov(cov_val))
+			}
+		}
+
+		if row_has_dense {
+			dense_count := 0
+			dense_x0 := vw
+			dense_x1 := 0
+			for lpx in 0..<vw {
+				if scratch.crossings[lpx] >= 2 && scratch.needs_dense[lpx] {
+					dense_count += 1
+					if lpx < dense_x0 { dense_x0 = lpx }
+					dense_x1 = lpx + 1
 				}
+			}
+			if dense_count > 0 {
+			if dense_count <= 32 && n_re <= 256 {
+				clipped_buf: [256]Clipped_Row_Edge
+				n_clipped := 0
+				dx1_world := f64(vx0 + dense_x1)
+				for ri in 0..<n_re {
+					ey0 := re_y0[ri]
+					ey1 := re_y1[ri]
+					sy0 := max(ey0, row_y0)
+					sy1 := min(ey1, row_y1)
+					if sy1 <= sy0 {
+						continue
+					}
+					ex0 := re_x0[ri]
+					ex1 := re_x1[ri]
+					dy := ey1 - ey0
+					slope := (ex1 - ex0) / dy if dy > 1e-18 else 0.0
+					sx0 := ex0 + (sy0 - ey0) * slope if sy0 != ey0 else ex0
+					sx1 := ex0 + (sy1 - ey0) * slope if sy1 != ey1 else ex1
+					x_min := min(sx0, sx1)
+					if x_min >= dx1_world {
+						continue
+					}
+					clipped_buf[n_clipped] = Clipped_Row_Edge{
+						sx0   = sx0,
+						sy0   = sy0,
+						sy1   = sy1,
+						slope = slope,
+						x_min = x_min,
+						x_max = max(sx0, sx1),
+						dir   = re_dr[ri],
+						full  = sy0 <= row_y0 + 1e-12 && sy1 >= row_y1 - 1e-12,
+					}
+					n_clipped += 1
+				}
+				clipped_slice := clipped_buf[:n_clipped]
+				for lpx in dense_x0..<dense_x1 {
+					if scratch.crossings[lpx] >= 2 && scratch.needs_dense[lpx] {
+						row_out[lpx], _ = refine_single_dense_pixel(clipped_slice, row_y0, row_y1, rule, vx0 + lpx, row_out[lpx])
+					}
+				}
+			} else {
+				if !dense_inited {
+					dense_edges = make(#soa[dynamic]Dense_Edge, 0, 0, context.temp_allocator)
+					dense_crossings = make(#soa[dynamic]Dense_Crossing, 0, 128, context.temp_allocator)
+					dense_sorted = make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
+					radix_tmp = make(#soa[dynamic]Dense_Crossing, 0, 0, context.temp_allocator)
+					dense_offsets = make([]int, 5 * vw + 1, context.temp_allocator)
+					dense_ys = make([dynamic]f64, 0, 96, context.temp_allocator)
+					dense_inited = true
+				}
+				rasterize_dense_row_fallback(row_edges[:], row_y0, row_y1, rule, vx0 + dense_x0, dense_x1 - dense_x0, scratch, row_out[dense_x0:dense_x1], &dense_edges, &dense_crossings, &dense_sorted, &radix_tmp, dense_offsets, &dense_ys)
+			}
 			}
 		}
 

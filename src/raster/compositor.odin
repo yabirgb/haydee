@@ -547,11 +547,31 @@ pack_band_over_paper_rgba8 :: proc(
 		return
 	}
 	pa := f32(gfx.clamp01(paper_rgba.a))
-	paper_pm := simd.f32x4{
-		f32(gfx.clamp01(paper_rgba.r)) * pa,
-		f32(gfx.clamp01(paper_rgba.g)) * pa,
-		f32(gfx.clamp01(paper_rgba.b)) * pa,
-		pa,
+	pr := f32(gfx.clamp01(paper_rgba.r))
+	pg := f32(gfx.clamp01(paper_rgba.g))
+	pb := f32(gfx.clamp01(paper_rgba.b))
+	paper_pm := simd.f32x4{pr * pa, pg * pa, pb * pa, pa}
+
+	// Precompute quantized paper RGBA8 for the fast empty-pixel path (p.a == 0)
+	paper_u8: [4]u8
+	if alpha_mode == .Straight_RGBA8 {
+		if pa <= 1e-6 {
+			paper_u8 = {0, 0, 0, 0}
+		} else {
+			paper_u8 = {
+				u8(clamp(int(pr * 255.0 + 0.5), 0, 255)),
+				u8(clamp(int(pg * 255.0 + 0.5), 0, 255)),
+				u8(clamp(int(pb * 255.0 + 0.5), 0, 255)),
+				u8(clamp(int(pa * 255.0 + 0.5), 0, 255)),
+			}
+		}
+	} else {
+		paper_u8 = {
+			u8(clamp(int(pr * pa * 255.0 + 0.5), 0, 255)),
+			u8(clamp(int(pg * pa * 255.0 + 0.5), 0, 255)),
+			u8(clamp(int(pb * pa * 255.0 + 0.5), 0, 255)),
+			u8(clamp(int(pa * 255.0 + 0.5), 0, 255)),
+		}
 	}
 
 	zero  := simd.f32x4{0.0, 0.0, 0.0, 0.0}
@@ -559,17 +579,26 @@ pack_band_over_paper_rgba8 :: proc(
 	scale := simd.f32x4{255.0, 255.0, 255.0, 255.0}
 	half  := simd.f32x4{0.5, 0.5, 0.5, 0.5}
 
+	out_u32 := ([^]u32)(raw_data(out_rgba))
+	paper_packed := transmute(u32)paper_u8
+
 	for i in 0..<n {
 		p := pixels[i]
-		vec: simd.f32x4
-		if p.a >= 0.999999 {
-			vec = transmute(simd.f32x4)p
-		} else if p.a <= 1e-6 {
-			vec = paper_pm
-		} else {
-			inv_a := 1.0 - p.a
-			vec = simd.fma(paper_pm, simd.f32x4{inv_a, inv_a, inv_a, inv_a}, transmute(simd.f32x4)p)
+		if p.a <= 1e-6 {
+			out_u32[i] = paper_packed
+			continue
 		}
+		if p.a >= 0.999999 {
+			vec := transmute(simd.f32x4)p
+			clamped := simd.clamp(vec, zero, one)
+			quant := simd.fma(clamped, scale, half)
+			arr := simd.to_array(quant)
+			px_u8 := [4]u8{u8(arr[0]), u8(arr[1]), u8(arr[2]), 255}
+			out_u32[i] = transmute(u32)px_u8
+			continue
+		}
+		inv_a := 1.0 - p.a
+		vec := simd.fma(paper_pm, simd.f32x4{inv_a, inv_a, inv_a, inv_a}, transmute(simd.f32x4)p)
 		out_a := simd.extract(vec, 3)
 		if alpha_mode == .Straight_RGBA8 && out_a > 1e-6 && out_a < 0.999999 {
 			inv_oa := 1.0 / out_a
@@ -580,11 +609,8 @@ pack_band_over_paper_rgba8 :: proc(
 		clamped := simd.clamp(vec, zero, one)
 		quant := simd.fma(clamped, scale, half)
 		arr := simd.to_array(quant)
-		base := i * 4
-		out_rgba[base + 0] = u8(arr[0])
-		out_rgba[base + 1] = u8(arr[1])
-		out_rgba[base + 2] = u8(arr[2])
-		out_rgba[base + 3] = u8(arr[3])
+		px_u8 := [4]u8{u8(arr[0]), u8(arr[1]), u8(arr[2]), u8(arr[3])}
+		out_u32[i] = transmute(u32)px_u8
 	}
 }
 
