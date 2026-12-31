@@ -69,6 +69,7 @@ Band_Config :: struct {
 	band_height:  int, // default 32
 	thread_count: int, // 0 = auto core count; 1 = single-threaded inline
 	clear_color:  gfx.RGBA_F64,
+	preserve_fb:  bool, // when true, composite over existing fb.pixels instead of clear_color
 }
 
 Render_Error :: enum u8 {
@@ -1311,12 +1312,56 @@ exec_tile_cmds_with_clip :: proc(
 	)
 }
 
+@(private="file")
+pack_band_over_fb_rgba8 :: proc(src_row: []gfx.RGBA_F32, dst_bytes: []u8, alpha_mode: Output_Alpha_Mode) {
+	inv255 := f32(1.0 / 255.0)
+	for i in 0..<len(src_row) {
+		p := src_row[i]
+		if p.a <= 0.0 {
+			continue
+		}
+		off := i * 4
+		if p.a >= 1.0 - 1e-6 {
+			dst_bytes[off + 0] = u8(clamp(int(p.r * 255.0 + 0.5), 0, 255))
+			dst_bytes[off + 1] = u8(clamp(int(p.g * 255.0 + 0.5), 0, 255))
+			dst_bytes[off + 2] = u8(clamp(int(p.b * 255.0 + 0.5), 0, 255))
+			dst_bytes[off + 3] = 255
+			continue
+		}
+		da := f32(dst_bytes[off + 3]) * inv255
+		dr := f32(dst_bytes[off + 0]) * inv255
+		dg := f32(dst_bytes[off + 1]) * inv255
+		db := f32(dst_bytes[off + 2]) * inv255
+		if alpha_mode == .Straight_RGBA8 {
+			dr *= da
+			dg *= da
+			db *= da
+		}
+		inv_sa := 1.0 - p.a
+		or := p.r + dr * inv_sa
+		og := p.g + dg * inv_sa
+		ob := p.b + db * inv_sa
+		oa := p.a + da * inv_sa
+		if alpha_mode == .Straight_RGBA8 && oa > 1e-6 {
+			inv_oa := 1.0 / oa
+			or *= inv_oa
+			og *= inv_oa
+			ob *= inv_oa
+		}
+		dst_bytes[off + 0] = u8(clamp(int(or * 255.0 + 0.5), 0, 255))
+		dst_bytes[off + 1] = u8(clamp(int(og * 255.0 + 0.5), 0, 255))
+		dst_bytes[off + 2] = u8(clamp(int(ob * 255.0 + 0.5), 0, 255))
+		dst_bytes[off + 3] = u8(clamp(int(oa * 255.0 + 0.5), 0, 255))
+	}
+}
+
 @(private)
 render_single_band_soa :: proc(
 	fb: ^Framebuffer,
 	hot: ^Hot_Cmd_SoA,
 	cold: ^Cold_Cmd_Payloads,
 	clear_color: gfx.RGBA_F64,
+	preserve_fb: bool,
 	band_y0_i, band_h: int,
 	pat_cache: ^Pattern_Measure_Cache,
 	arena: ^virtual.Arena,
@@ -1370,7 +1415,11 @@ render_single_band_soa :: proc(
 		dst_y := band_y0_i + row
 		dst_off := dst_y * fb.stride
 		row_px := root_surf.pixels[row * band_w : (row + 1) * band_w]
-		pack_band_over_paper_rgba8(row_px, clear_color, fb.pixels[dst_off : dst_off + band_w * 4], fb.alpha_mode)
+		if preserve_fb {
+			pack_band_over_fb_rgba8(row_px, fb.pixels[dst_off : dst_off + band_w * 4], fb.alpha_mode)
+		} else {
+			pack_band_over_paper_rgba8(row_px, clear_color, fb.pixels[dst_off : dst_off + band_w * 4], fb.alpha_mode)
+		}
 	}
 }
 
@@ -1382,6 +1431,7 @@ Band_Job_Shared :: struct {
 	plan:          ^Shortcut_Plan,
 	lattice_cache: ^Lattice_Band_Cache,
 	clear_color:   gfx.RGBA_F64,
+	preserve_fb:   bool,
 	band_height:   int,
 	total_bands:   int,
 	next_band:     int, // atomic cursor
@@ -1494,7 +1544,7 @@ band_worker_proc :: proc(task: thread.Task) {
 		y0 := band_idx * shared.band_height
 		bh := min(shared.band_height, shared.fb.height - y0)
 		if bh > 0 {
-			render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, shared.pat_cache, &arg.arena, &arg.scratch_arena, shared.plan, shared.lattice_cache)
+			render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &arg.arena, &arg.scratch_arena, shared.plan, shared.lattice_cache)
 		}
 	}
 }
@@ -1515,7 +1565,7 @@ persistent_band_worker_proc :: proc(task: thread.Task) {
 		y0 := band_idx * shared.band_height
 		bh := min(shared.band_height, shared.fb.height - y0)
 		if bh > 0 {
-			render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, y0, bh, shared.pat_cache, &w.arena, &w.scratch_arena, shared.plan, shared.lattice_cache)
+			render_single_band_soa(shared.fb, shared.hot, shared.cold, shared.clear_color, shared.preserve_fb, y0, bh, shared.pat_cache, &w.arena, &w.scratch_arena, shared.plan, shared.lattice_cache)
 		}
 	}
 }
@@ -1578,7 +1628,7 @@ render_soa_parallel :: proc(
 				for b in 0..<total_bands {
 					y0 := b * band_h
 					bh := min(band_h, fb.height - y0)
-					render_single_band_soa(fb, hot, cold, cfg.clear_color, y0, bh, &pat_cache, &w0.arena, &w0.scratch_arena, plan_ptr, lattice_ptr)
+					render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &w0.arena, &w0.scratch_arena, plan_ptr, lattice_ptr)
 				}
 				sync.mutex_unlock(&g_band_pool.mu)
 				return Render_Stats{bands_rendered = total_bands, threads_used = 1}, .None
@@ -1600,7 +1650,7 @@ render_soa_parallel :: proc(
 		for b in 0..<total_bands {
 			y0 := b * band_h
 			bh := min(band_h, fb.height - y0)
-			render_single_band_soa(fb, hot, cold, cfg.clear_color, y0, bh, &pat_cache, &arena, &scratch_arena, plan_ptr, lattice_ptr)
+			render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &arena, &scratch_arena, plan_ptr, lattice_ptr)
 		}
 		return Render_Stats{bands_rendered = total_bands, threads_used = 1}, .None
 	}
@@ -1612,6 +1662,7 @@ render_soa_parallel :: proc(
 		plan          = plan_ptr,
 		lattice_cache = lattice_ptr,
 		clear_color   = cfg.clear_color,
+		preserve_fb   = cfg.preserve_fb,
 		band_height   = band_h,
 		total_bands   = total_bands,
 		next_band     = 0,

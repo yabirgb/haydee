@@ -419,6 +419,82 @@ _render_page_impl :: proc(
 	eng.tile_ledger = tile_ledger
 	defer engine_context_destroy(&eng)
 
+	Streaming_Flush_Ctx :: struct {
+		eng:         ^Engine_Context,
+		fb:          ^raster.Framebuffer,
+		cfg:         raster.Band_Config,
+		ir_arena:    ^common.Page_IR_Arena,
+		ledger:      ^ir.Display_Ledger,
+		page_bounds: common.Rect,
+		band_h:      f64,
+		flushed_any: bool,
+	}
+
+	streaming_flush_proc :: proc(raw: rawptr) -> bool {
+		fc := (^Streaming_Flush_Ctx)(raw)
+		if fc == nil || fc.eng == nil || fc.ledger == nil {
+			return false
+		}
+		chunk_cfg := fc.cfg
+		chunk_cfg.preserve_fb = fc.flushed_any
+		_, rerr := raster.render_ledger_parallel(fc.fb, fc.ledger, chunk_cfg)
+		if rerr != .None {
+			return false
+		}
+		fc.flushed_any = true
+
+		common.page_ir_arena_reset(fc.ir_arena)
+		if ir.ledger_init(fc.ledger, fc.ir_arena, fc.page_bounds, fc.band_h, skip_tile_bucketing = true) != .None {
+			return false
+		}
+		fc.eng.last_ir_ctm_valid = false
+		for _, &gp in fc.eng.glyph_path_cache {
+			gp.has_ir_path = false
+		}
+
+		// Re-emit active Save_State / Clip_Path stack into the fresh ledger so subsequent Q/draws match.
+		stack_len := len(fc.eng.ir_clip_stack)
+		for i in 0..<stack_len {
+			fc.eng.ir_clip_stack[i] = ir.CLIP_NONE
+		}
+		sc_idx := 0
+		cur_clip := ir.CLIP_NONE
+		for d in 0..<stack_len {
+			if d > 0 {
+				_, _, _ = ir.ledger_emit_save_state(fc.ledger)
+			}
+			for sc_idx < len(fc.eng.saved_clips) && fc.eng.saved_clips[sc_idx].depth == d {
+				sc := fc.eng.saved_clips[sc_idx]
+				sc_idx += 1
+				if pid, prect, ok_p := ir_add_path(fc.eng, sc.path); ok_p {
+					cid := ir_emit_ctm(fc.eng, sc.ctm)
+					dbb := common.rect_transform(ir_to_common_mat(sc.ctm), prect)
+					if next_c, cerr := ir.ledger_push_clip(fc.ledger, cur_clip, pid, sc.rule, dbb, cid, sc.flatness); cerr == .None {
+						cur_clip = next_c
+						_, _, _ = ir.ledger_emit_clip_path(fc.ledger, cur_clip, dbb, cid)
+					}
+				}
+			}
+			fc.eng.ir_clip_stack[d] = cur_clip
+		}
+		return true
+	}
+
+	flush_ctx := Streaming_Flush_Ctx{
+		eng         = &eng,
+		fb          = fb,
+		cfg         = cfg,
+		ir_arena    = &local_ir_arena,
+		ledger      = &local_ledger,
+		page_bounds = common.Rect{0, 0, f64(dims.width_px), f64(dims.height_px)},
+		band_h      = f64(cfg.band_height),
+		flushed_any = false,
+	}
+	if owns_local_ir && !opts.skip_raster && opts.ledger == nil {
+		eng.flush_fn  = streaming_flush_proc
+		eng.flush_ctx = &flush_ctx
+	}
+
 	if page.has_resources {
 		if rd, is_rd := page.resources.(pdf.Dict); is_rd {
 			push_resources(&eng, rd)
@@ -434,10 +510,14 @@ _render_page_impl :: proc(
 	}
 
 	if !opts.skip_raster {
-		_, rerr := raster.render_ledger_parallel(fb, active_ledger, cfg)
-		if rerr != .None {
-			raster.framebuffer_destroy(fb, allocator)
-			return {}, .Render_Failed
+		final_cfg := cfg
+		final_cfg.preserve_fb = flush_ctx.flushed_any
+		if !final_cfg.preserve_fb || active_ledger.prim_count > 0 {
+			_, rerr := raster.render_ledger_parallel(fb, active_ledger, final_cfg)
+			if rerr != .None {
+				raster.framebuffer_destroy(fb, allocator)
+				return {}, .Render_Failed
+			}
 		}
 	}
 

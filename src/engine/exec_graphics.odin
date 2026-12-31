@@ -149,6 +149,14 @@ Engine_State_Frame :: struct {
 	cur_font:           ^font.Resolved_Font,
 }
 
+Saved_Clip_Entry :: struct {
+	depth:    int,
+	path:     raster.Path,
+	rule:     ir.Fill_Rule,
+	flatness: f64,
+	ctm:      gfx.Matrix_2D,
+}
+
 Engine_Context :: struct {
 	doc:                ^pdf.Document,
 	arena:              virtual.Arena,
@@ -180,6 +188,9 @@ Engine_Context :: struct {
 	root_ledger:        ^ir.Display_Ledger,
 	tile_ledger:        ^ir.Display_Ledger,
 	ir_clip_stack:      [dynamic]u32,
+	saved_clips:        [dynamic]Saved_Clip_Entry,
+	flush_fn:           proc(ctx: rawptr) -> bool,
+	flush_ctx:          rawptr,
 	unit_rect_path:     raster.Path,
 	last_ir_ctm_valid:  bool,
 	last_ir_ctm:        gfx.Matrix_2D,
@@ -328,6 +339,7 @@ engine_context_init :: proc(
 	raster.path_builder_init(&eng.path_builder, allocator)
 	eng.ir_clip_stack = make([dynamic]u32, 0, 32, allocator)
 	append(&eng.ir_clip_stack, ir.CLIP_NONE)
+	eng.saved_clips = make([dynamic]Saved_Clip_Entry, 0, 16, allocator)
 	eng.unit_rect_path = make_arena_rect_path(eng.arena_alloc, 0.0, 0.0, 1.0, 1.0)
 
 	eng.ocg_map = make(map[u32]bool, 64, allocator)
@@ -424,6 +436,7 @@ engine_context_destroy :: proc(eng: ^Engine_Context) {
 	delete(eng.ocg_map)
 	delete(eng.oc_stack)
 	delete(eng.ir_clip_stack)
+	delete(eng.saved_clips)
 	raster.path_builder_destroy(&eng.path_builder)
 	delete(eng.active_patterns)
 	delete(eng.active_smask_refs)
@@ -1993,7 +2006,37 @@ emit_ir_clip_cmd :: proc(eng: ^Engine_Context, p: raster.Path, rule: ir.Fill_Rul
 	if next_clip, cerr := ir.ledger_push_clip(eng.ledger, cur_clip, path_id, rule, dev_bb, ctm_id, flatness); cerr == .None {
 		eng.ir_clip_stack[len(eng.ir_clip_stack) - 1] = next_clip
 		_, _, _ = ir.ledger_emit_clip_path(eng.ledger, next_clip, dev_bb, ctm_id)
+		if eng.flush_fn != nil && len(eng.active_patterns) == 0 && len(eng.saved_clips) < 64 {
+			c_verbs := make([]raster.Path_Verb, len(p.verbs), eng.arena_alloc)
+			c_pts   := make([]gfx.Vec2, len(p.points), eng.arena_alloc)
+			copy(c_verbs, p.verbs)
+			copy(c_pts, p.points)
+			append(&eng.saved_clips, Saved_Clip_Entry{
+				depth    = len(eng.ir_clip_stack) - 1,
+				path     = raster.Path{verbs = c_verbs, points = c_pts},
+				rule     = rule,
+				flatness = flatness,
+				ctm      = ctm,
+			})
+		}
 	}
+}
+
+@(private)
+engine_maybe_flush_ledger :: proc(eng: ^Engine_Context) {
+	if eng.flush_fn == nil || eng.ledger == nil || eng.ledger.arena == nil {
+		return
+	}
+	if eng.group_depth > 0 || len(eng.active_patterns) > 0 || eng.text_state.in_tk_group || len(eng.saved_clips) > 32 {
+		return
+	}
+	if len(eng.eng_frames) > 0 && eng.eng_frames[len(eng.eng_frames) - 1].smask_id != 0 {
+		return
+	}
+	if eng.ledger.prim_count < 1_500_000 && common.page_ir_arena_used(eng.ledger.arena) < 128 * mem.Megabyte {
+		return
+	}
+	_ = eng.flush_fn(eng.flush_ctx)
 }
 
 @(private)
@@ -4209,6 +4252,10 @@ pop_graphics_state :: proc(eng: ^Engine_Context) {
 		emit_ir_state_cmd(eng, false)
 		if eng.ledger != nil && len(eng.ir_clip_stack) > 1 {
 			pop(&eng.ir_clip_stack)
+			cur_depth := len(eng.ir_clip_stack) - 1
+			for len(eng.saved_clips) > 0 && eng.saved_clips[len(eng.saved_clips) - 1].depth > cur_depth {
+				pop(&eng.saved_clips)
+			}
 		}
 	}
 }
@@ -4229,12 +4276,42 @@ emit_ir_path_draw :: proc(
 	if eng.ledger == nil || len(p.verbs) == 0 {
 		return
 	}
+	engine_maybe_flush_ledger(eng)
 	path_id: u32
 	path_rect: common.Rect
 	if has_pre_path {
 		path_id = pre_path_id
 		path_rect = pre_path_rect
 	} else {
+		pbb := raster.path_compute_bbox(p)
+		path_rect = common.Rect{pbb.x0, pbb.y0, pbb.x1, pbb.y1}
+		if len(eng.active_patterns) == 0 && eng.group_depth == 0 &&
+		   pbb.x0 <= pbb.x1 && pbb.y0 <= pbb.y1 {
+			c0 := gfx.matrix_transform_point(ctm, gfx.Vec2{pbb.x0, pbb.y0})
+			c1 := gfx.matrix_transform_point(ctm, gfx.Vec2{pbb.x1, pbb.y0})
+			c2 := gfx.matrix_transform_point(ctm, gfx.Vec2{pbb.x1, pbb.y1})
+			c3 := gfx.matrix_transform_point(ctm, gfx.Vec2{pbb.x0, pbb.y1})
+			test_bb := gfx.Rect_F64{
+				x0 = min(min(c0.x, c1.x), min(c2.x, c3.x)),
+				y0 = min(min(c0.y, c1.y), min(c2.y, c3.y)),
+				x1 = max(max(c0.x, c1.x), max(c2.x, c3.x)),
+				y1 = max(max(c0.y, c1.y), max(c2.y, c3.y)),
+			}
+			if kind == .Path_Stroke {
+				scale := max(gfx.matrix_max_scale(ctm), 1.0)
+				w := max(gs.line_width, 1.0)
+				miter := max(gs.miter_limit, 1.0)
+				margin := 0.5 * w * scale * miter + 2.0
+				test_bb.x0 -= margin
+				test_bb.y0 -= margin
+				test_bb.x1 += margin
+				test_bb.y1 += margin
+			}
+			if test_bb.x1 < gs.clip_bbox.x0 || test_bb.x0 > gs.clip_bbox.x1 ||
+			   test_bb.y1 < gs.clip_bbox.y0 || test_bb.y0 > gs.clip_bbox.y1 {
+				return
+			}
+		}
 		ok_p: bool
 		path_id, path_rect, ok_p = ir_add_path(eng, p)
 		if !ok_p {
@@ -4322,48 +4399,55 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 	p := raster.path_builder_as_path(&eng.path_builder)
 
 	if len(p.verbs) > 0 && eng.oc_hidden_depth == 0 && !(eng.group_depth > 0 && eng.group_prim_count >= MAX_GROUP_PRIMS) {
-		if eng.group_depth > 0 {
-			eng.group_prim_count += 1
+		eff_stroke := do_stroke
+		// ISO 32000-1 §8.5.3.2: zero-length subpath stroked with butt (0 J) or square (2 J) cap paints nothing.
+		if eff_stroke && !do_fill && gs.line_cap != .Round &&
+		   len(p.verbs) == 2 && p.verbs[0] == .Move_To && p.verbs[1] == .Line_To &&
+		   len(p.points) >= 2 && p.points[0].x == p.points[1].x && p.points[0].y == p.points[1].y {
+			eff_stroke = false
 		}
-		semantic_sink_record_rule_from_path(eng, p, gs, do_fill, do_stroke)
-		if do_fill || do_stroke {
+		if do_fill || eff_stroke {
+			if eng.group_depth > 0 {
+				eng.group_prim_count += 1
+			}
+			semantic_sink_record_rule_from_path(eng, p, gs, do_fill, eff_stroke)
 			ensure_smask_synced(eng)
 			gs = gfx.gstate_current(&eng.gstate_stack)
 			ef = &eng.eng_frames[len(eng.eng_frames) - 1]
-		}
-		need_knockout_group := do_fill && do_stroke && (
-			gs.alpha_fill < 1.0 ||
-			gs.alpha_stroke < 1.0 ||
-			gs.blend_mode != .Normal ||
-			gs.alpha_is_shape ||
-			ef.has_smask ||
-			ef.fill_is_pattern ||
-			ef.stroke_is_pattern
-		)
-		if need_knockout_group {
-			pbbox := raster.path_compute_bbox(p)
-			dev_bb := gfx.matrix_transform_rect(gs.ctm, pbbox)
-			emit_ir_group_begin(eng, false, true, 1.0, .Normal, common.Rect{dev_bb.x0, dev_bb.y0, dev_bb.x1, dev_bb.y1})
-		}
-		if do_fill {
-			if ef.fill_is_pattern && ef.fill_shading_pat != nil {
-				pat_ctm := gfx.matrix_multiply(ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1])
-				emit_ir_shading_draw(eng, ef.fill_shading_pat, gs.ctm, gs.alpha_fill, gs.blend_mode, gs.alpha_is_shape, p, ir.Fill_Rule(rule), true, true, pat_ctm, gs.flatness)
-			} else if ef.fill_is_pattern && ef.fill_pattern != nil {
-				c_pat := ef.fill_uncol_rgba
-				c_pat.a = gs.alpha_fill
-				base_ctm := eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]
-				emit_ir_pattern_draw(eng, p, ir.Fill_Rule(rule), gs.ctm, gs.flatness, c_pat, gs.blend_mode, gs.alpha_is_shape, ef.fill_pattern, true, base_ctm)
-			} else {
-				emit_ir_path_draw(eng, p, .Path_Fill, ir.Fill_Rule(rule), gs, gs.ctm)
+			need_knockout_group := do_fill && eff_stroke && (
+				gs.alpha_fill < 1.0 ||
+				gs.alpha_stroke < 1.0 ||
+				gs.blend_mode != .Normal ||
+				gs.alpha_is_shape ||
+				ef.has_smask ||
+				ef.fill_is_pattern ||
+				ef.stroke_is_pattern
+			)
+			if need_knockout_group {
+				pbbox := raster.path_compute_bbox(p)
+				dev_bb := gfx.matrix_transform_rect(gs.ctm, pbbox)
+				emit_ir_group_begin(eng, false, true, 1.0, .Normal, common.Rect{dev_bb.x0, dev_bb.y0, dev_bb.x1, dev_bb.y1})
 			}
-		}
+			if do_fill {
+				if ef.fill_is_pattern && ef.fill_shading_pat != nil {
+					pat_ctm := gfx.matrix_multiply(ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1])
+					emit_ir_shading_draw(eng, ef.fill_shading_pat, gs.ctm, gs.alpha_fill, gs.blend_mode, gs.alpha_is_shape, p, ir.Fill_Rule(rule), true, true, pat_ctm, gs.flatness)
+				} else if ef.fill_is_pattern && ef.fill_pattern != nil {
+					c_pat := ef.fill_uncol_rgba
+					c_pat.a = gs.alpha_fill
+					base_ctm := eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]
+					emit_ir_pattern_draw(eng, p, ir.Fill_Rule(rule), gs.ctm, gs.flatness, c_pat, gs.blend_mode, gs.alpha_is_shape, ef.fill_pattern, true, base_ctm)
+				} else {
+					emit_ir_path_draw(eng, p, .Path_Fill, ir.Fill_Rule(rule), gs, gs.ctm)
+				}
+			}
 
-		if do_stroke {
-			emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, gs, gs.ctm)
-		}
-		if need_knockout_group {
-			emit_ir_group_end(eng)
+			if eff_stroke {
+				emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, gs, gs.ctm)
+			}
+			if need_knockout_group {
+				emit_ir_group_end(eng)
+			}
 		}
 	}
 
@@ -5003,6 +5087,7 @@ apply_sc_scn :: proc(eng: ^Engine_Context, is_fill: bool, is_scn: bool, operands
 			if ok_r {
 				if stm, is_stm := r_obj.(pdf.Stream_Ref); is_stm {
 					if pat, ok_p := compile_tiling_pattern(eng, stm, owner); ok_p {
+						ef = &eng.eng_frames[len(eng.eng_frames) - 1]
 						if is_fill { ef.fill_pattern = pat } else { ef.stroke_pattern = pat }
 					}
 				} else if pd, is_pd := r_obj.(pdf.Dict); is_pd {
