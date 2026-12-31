@@ -321,3 +321,37 @@ test_ocg_ocmd_ve_annotations_and_ir_ledger :: proc(t: ^testing.T) {
 	// IR Ledger recorded both the VE path and the annotation /AP path (NOT the hidden OCG or hidden annotation)
 	testing.expect(t, ledger.prim_count == 2, "IR Display_Ledger recorded 2 visible primitives")
 }
+
+@(test)
+test_multistream_comment_at_chunk_boundary :: proc(t: ^testing.T) {
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	// Stream 1 ends with a comment terminated by '\n' at the exact end of the buffer.
+	// Stream 2 starts with the first line that paints the entire page red.
+	// Previously, csr_skip_ws_and_comments saw pos >= lim after consuming '\n' and
+	// entered the slow path, eating the entire first line of stream 2.
+	s1 := "1 0 0 rg %comment_ending_at_eof\n"
+	s2 := "0 0 100 100 re f\n"
+	s1_id := builder_add_stream(&b, "", transmute([]u8)s1)
+	s2_id := builder_add_stream(&b, "", transmute([]u8)s2)
+
+	data := build_single_page_pdf(&b, "[0 0 100 100]", "", fmt.tprintf("[%d 0 R %d 0 R]", s1_id, s2_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 32
+	opts.height_px = 32
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	px := px_rgba(&fb, 16, 16)
+	testing.expect(t, px[0] >= 250 && px[1] <= 5 && px[2] <= 5, "Line after comment at stream boundary must not be skipped")
+}

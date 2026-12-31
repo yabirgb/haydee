@@ -480,14 +480,16 @@ csr_skip_ws_and_comments :: proc(r: ^Content_Stream_Reader) {
 				}
 				if b == '%' {
 					pos += 1
+					ended := false
 					for pos < lim {
 						cb := buf[pos]
 						pos += 1
 						if cb == '\n' || cb == '\r' {
+							ended = true
 							break
 						}
 					}
-					if pos >= lim {
+					if !ended {
 						// Comment reached end of current buffer; continue via slow path in case stream continues
 						r.cur_pos = pos
 						for {
@@ -757,6 +759,52 @@ csr_parse_word_number :: #force_inline proc(w: string, has_dot: bool) -> (iv: i6
 		}
 		if i_val, ok_i := strconv.parse_i64_of_base(w, 10); ok_i {
 			return i_val, 0, 1
+		}
+	} else {
+		// Fast path exact decimal float (up to 15 total digits fits exactly in f64 53-bit significand,
+		// and division by exact power-of-10 table <= 1e15 is IEEE-754 correctly rounded).
+		@(static, rodata)
+		POW10_F64 := [16]f64{
+			1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+			1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+		}
+		start := 0
+		neg := false
+		if b0 == '-' {
+			neg = true
+			start = 1
+		} else if b0 == '+' {
+			start = 1
+		}
+		if start < len(w) {
+			mant: u64 = 0
+			total_dig := 0
+			frac_dig := 0
+			seen_dot := false
+			ok_fast := true
+			#no_bounds_check for i in start..<len(w) {
+				ch := w[i]
+				if ch >= '0' && ch <= '9' {
+					if total_dig >= 15 {
+						ok_fast = false
+						break
+					}
+					mant = mant * 10 + u64(ch - '0')
+					total_dig += 1
+					if seen_dot {
+						frac_dig += 1
+					}
+				} else if ch == '.' && !seen_dot {
+					seen_dot = true
+				} else {
+					ok_fast = false
+					break
+				}
+			}
+			if ok_fast && total_dig > 0 && frac_dig <= 15 {
+				v := f64(mant) / POW10_F64[frac_dig]
+				return 0, (-v if neg else v), 2
+			}
 		}
 	}
 	if r_val, ok_r := strconv.parse_f64(w); ok_r {

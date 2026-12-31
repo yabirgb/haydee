@@ -2042,9 +2042,9 @@ ir_emit_ctm :: proc(eng: ^Engine_Context, m: gfx.Matrix_2D) -> u32 {
 }
 
 @(private)
-ir_add_path :: proc(eng: ^Engine_Context, p: raster.Path) -> (path_id: u32, path_rect: common.Rect, ok: bool) {
+ir_add_path_with_rect :: proc(eng: ^Engine_Context, p: raster.Path, path_rect: common.Rect) -> (path_id: u32, ok: bool) {
 	if eng.ledger == nil || len(p.verbs) == 0 {
-		return 0, {}, false
+		return 0, false
 	}
 	#assert(size_of(raster.Path_Verb) == size_of(ir.Path_Verb))
 	#assert(u8(raster.Path_Verb.Move_To) == u8(ir.Path_Verb.Move_To))
@@ -2056,13 +2056,22 @@ ir_add_path :: proc(eng: ^Engine_Context, p: raster.Path) -> (path_id: u32, path
 	#assert(offset_of(gfx.Vec2, x) == 0 && offset_of(gfx.Vec2, y) == size_of(f64))
 	ir_verbs := transmute([]ir.Path_Verb)p.verbs
 	ir_pts := transmute([]common.Vec2)p.points
-	pbbox := raster.path_compute_bbox(p)
-	path_rect = common.Rect{pbbox.x0, pbbox.y0, pbbox.x1, pbbox.y1}
 	pid, perr := ir.ledger_add_path(eng.ledger, ir_verbs, ir_pts, path_rect)
 	if perr != .None {
+		return 0, false
+	}
+	return pid, true
+}
+
+@(private)
+ir_add_path :: proc(eng: ^Engine_Context, p: raster.Path) -> (path_id: u32, path_rect: common.Rect, ok: bool) {
+	if eng.ledger == nil || len(p.verbs) == 0 {
 		return 0, {}, false
 	}
-	return pid, path_rect, true
+	pbbox := raster.path_compute_bbox(p)
+	path_rect = common.Rect{pbbox.x0, pbbox.y0, pbbox.x1, pbbox.y1}
+	pid, ok_p := ir_add_path_with_rect(eng, p, path_rect)
+	return pid, path_rect, ok_p
 }
 
 @(private)
@@ -2430,6 +2439,7 @@ Stream_Exec_Frame :: struct {
 	csr:              Content_Stream_Reader,
 	operands:         [dynamic]Content_Token,
 	tok_mark:         virtual.Arena_Temp,
+	tok_arena_dirty:  bool,
 	bx_depth:         int,
 	is_form:          bool,
 	track_active:     bool,
@@ -4595,6 +4605,9 @@ emit_ir_path_draw :: proc(
 	engine_maybe_flush_ledger(eng)
 	path_id: u32
 	path_rect: common.Rect
+	m_ir := ir_to_common_mat(ctm)
+	dev_bb: common.Rect
+	have_dev_bb := false
 	if has_pre_path {
 		path_id = pre_path_id
 		path_rect = pre_path_rect
@@ -4607,12 +4620,14 @@ emit_ir_path_draw :: proc(
 			c1 := gfx.matrix_transform_point(ctm, gfx.Vec2{pbb.x1, pbb.y0})
 			c2 := gfx.matrix_transform_point(ctm, gfx.Vec2{pbb.x1, pbb.y1})
 			c3 := gfx.matrix_transform_point(ctm, gfx.Vec2{pbb.x0, pbb.y1})
-			test_bb := gfx.Rect_F64{
+			dev_bb = common.Rect{
 				x0 = min(min(c0.x, c1.x), min(c2.x, c3.x)),
 				y0 = min(min(c0.y, c1.y), min(c2.y, c3.y)),
 				x1 = max(max(c0.x, c1.x), max(c2.x, c3.x)),
 				y1 = max(max(c0.y, c1.y), max(c2.y, c3.y)),
 			}
+			have_dev_bb = true
+			test_bb := dev_bb
 			if kind == .Path_Stroke {
 				scale := max(gfx.matrix_max_scale(ctm), 1.0)
 				w := max(gs.line_width, 1.0)
@@ -4629,7 +4644,7 @@ emit_ir_path_draw :: proc(
 			}
 		}
 		ok_p: bool
-		path_id, path_rect, ok_p = ir_add_path(eng, p)
+		path_id, ok_p = ir_add_path_with_rect(eng, p, path_rect)
 		if !ok_p {
 			return
 		}
@@ -4661,8 +4676,9 @@ emit_ir_path_draw :: proc(
 	if err_s != .None {
 		return
 	}
-	m_ir := ir_to_common_mat(ctm)
-	dev_bb := common.rect_transform(m_ir, path_rect)
+	if !have_dev_bb {
+		dev_bb = common.rect_transform(m_ir, path_rect)
+	}
 	if kind == .Path_Stroke {
 		scale := gfx.matrix_max_scale(ctm)
 		dev_w := max(gs.line_width * scale, 1.0)
@@ -4963,10 +4979,16 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 		}
 
 		if tok.kind != .Keyword {
+			if tok.kind == .String || tok.kind == .Name || tok.kind == .Array || tok.kind == .Dict {
+				f.tok_arena_dirty = true
+			}
 			if len(f.operands) < MAX_OPERAND_STACK {
 				append(&f.operands, tok)
 			}
 			continue
+		}
+		if len(tok.text) > len(f.csr.kw_scratch) {
+			f.tok_arena_dirty = true
 		}
 
 		op := tok.text
@@ -4977,6 +4999,101 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 		pending_form := false
 		pending_form_stm: pdf.Stream_Ref
 		pending_form_owner: pdf.Obj_Ref
+
+		// Fast path for the most frequent 1-byte path/state operators (avoids 75-way string switch).
+		if len(op) == 1 && !eng.in_type3_d1 {
+			handled_fast := true
+			switch op[0] {
+			case 'l':
+				if n_ops >= 2 {
+					x, ok0 := tok_num(operands[n_ops - 2])
+					y, ok1 := tok_num(operands[n_ops - 1])
+					if ok0 && ok1 {
+						append_path_line_decimated(eng, gs, x, y)
+					}
+				}
+			case 'm':
+				if n_ops >= 2 {
+					x, ok0 := tok_num(operands[n_ops - 2])
+					y, ok1 := tok_num(operands[n_ops - 1])
+					if ok0 && ok1 {
+						if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+							raster.path_move_to(&eng.path_builder, x, y)
+						}
+						eng.cur_pt = {x, y}
+						eng.subpath_start = {x, y}
+						eng.has_cur_pt = true
+					}
+				}
+			case 'h':
+				if len(eng.path_builder.verbs) <= MAX_PATH_VERBS {
+					raster.path_close(&eng.path_builder)
+				}
+				eng.cur_pt = eng.subpath_start
+			case 'c':
+				if n_ops >= 6 {
+					x1, ok0 := tok_num(operands[n_ops - 6])
+					y1, ok1 := tok_num(operands[n_ops - 5])
+					x2, ok2 := tok_num(operands[n_ops - 4])
+					y2, ok3 := tok_num(operands[n_ops - 3])
+					x3, ok4 := tok_num(operands[n_ops - 2])
+					y3, ok5 := tok_num(operands[n_ops - 1])
+					if ok0 && ok1 && ok2 && ok3 && ok4 && ok5 {
+						if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+							raster.path_cubic_to(&eng.path_builder, x1, y1, x2, y2, x3, y3)
+						}
+						eng.cur_pt = {x3, y3}
+						eng.has_cur_pt = true
+					}
+				}
+			case 'v':
+				if n_ops >= 4 && eng.has_cur_pt {
+					x2, ok0 := tok_num(operands[n_ops - 4])
+					y2, ok1 := tok_num(operands[n_ops - 3])
+					x3, ok2 := tok_num(operands[n_ops - 2])
+					y3, ok3 := tok_num(operands[n_ops - 1])
+					if ok0 && ok1 && ok2 && ok3 {
+						if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+							raster.path_cubic_to(&eng.path_builder, eng.cur_pt.x, eng.cur_pt.y, x2, y2, x3, y3)
+						}
+						eng.cur_pt = {x3, y3}
+					}
+				}
+			case 'y':
+				if n_ops >= 4 {
+					x1, ok0 := tok_num(operands[n_ops - 4])
+					y1, ok1 := tok_num(operands[n_ops - 3])
+					x3, ok2 := tok_num(operands[n_ops - 2])
+					y3, ok3 := tok_num(operands[n_ops - 1])
+					if ok0 && ok1 && ok2 && ok3 {
+						if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+							raster.path_cubic_to(&eng.path_builder, x1, y1, x3, y3, x3, y3)
+						}
+						eng.cur_pt = {x3, y3}
+						eng.has_cur_pt = true
+					}
+				}
+			case 'f':
+				paint_current_path(eng, true, .Non_Zero, false)
+			case 'S':
+				paint_current_path(eng, false, .Non_Zero, true)
+			case 'q':
+				push_graphics_state(eng)
+			case 'Q':
+				pop_graphics_state(eng)
+			case:
+				handled_fast = false
+			}
+			if handled_fast {
+				clear(&f.operands)
+				if f.tok_arena_dirty {
+					virtual.arena_temp_end(f.tok_mark)
+					f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
+					f.tok_arena_dirty = false
+				}
+				continue
+			}
+		}
 
 		// ISO 32000-1 §9.6.5: inside a Type 3 glyph after `d1`, colour operators shall be ignored.
 		if eng.in_type3_d1 {
@@ -5368,8 +5485,11 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 		}
 
 		clear(&f.operands)
-		virtual.arena_temp_end(f.tok_mark)
-		f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
+		if f.tok_arena_dirty {
+			virtual.arena_temp_end(f.tok_mark)
+			f.tok_mark = virtual.arena_temp_begin(&eng.tok_arena)
+			f.tok_arena_dirty = false
+		}
 		if pending_form {
 			_ = push_form_xobject_frame(eng, frames, pending_form_stm, pending_form_owner, force_no_group = false, track_active = true)
 		}
