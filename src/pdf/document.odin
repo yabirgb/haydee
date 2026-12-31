@@ -202,7 +202,37 @@ init_security_from_trailer :: proc(doc: ^Document) -> Error {
 		}
 		raw_obj, perr := parse_indirect_object_at(&doc.src, entry.offset, ev.num, ev.gen, doc.opts.max_container_depth, doc.opts.max_tokens_per_obj, context.temp_allocator)
 		if perr != .None {
-			return perr
+			// Tolerate damaged /Encrypt dict opener (e.g. `E< /CF ... >>` in PDFBOX-4352-0).
+			recovered := false
+			if perr == .Malformed_Object {
+				win_len := int(min(doc.src.size - entry.offset, i64(4096)))
+				if win_len > 16 {
+					win, werr := make([]u8, win_len, context.temp_allocator)
+					if werr == .None {
+						defer delete(win, context.temp_allocator)
+						if source_read_exact(&doc.src, entry.offset, win) == .None {
+							for k := 1; k + 2 < win_len; k += 1 {
+								if win[k] == '<' && (win[k + 1] == ' ' || win[k + 1] == '/') && win[k - 1] != '<' {
+									win[k - 1] = '<'
+									tmp_src := source_from_bytes(win[k - 1:])
+									tl := lexer_init(&tmp_src, 0, tmp_src.size, doc.opts.max_tokens_per_obj)
+									if ro, ro_err := parse_object(&tl, doc.opts.max_container_depth, false, context.temp_allocator); ro_err == .None {
+										if _, is_rd := ro.(Dict); is_rd {
+											raw_obj = ro
+											recovered = true
+											break
+										}
+										free_object(&ro, context.temp_allocator)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if !recovered {
+				return perr
+			}
 		}
 		d, is_d := raw_obj.(Dict)
 		if !is_d {
@@ -227,7 +257,7 @@ init_security_from_trailer :: proc(doc: ^Document) -> Error {
 		}
 	}
 
-	sh, sh_err := crypt_init_from_dict(enc_dict, var_id0, has_enc_ref, enc_ref, doc_arena_allocator(doc))
+	sh, sh_err := crypt_init_from_dict(enc_dict, var_id0, has_enc_ref, enc_ref, doc_arena_allocator(doc), doc)
 	if sh_err != .None {
 		return sh_err
 	}

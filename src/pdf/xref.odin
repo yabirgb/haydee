@@ -283,6 +283,13 @@ parse_classic_xref_section :: proc(
 			if !ok_add || end_off > doc.src.size {
 				return {}, 0, false, 0, false, .Invalid_XRef
 			}
+			// Real-world off-by-one bug (e.g. pdf.js issue7229):
+			// subsection header says `1 N`, but entry 0 is `0000000000 65535 f` (object 0).
+			if first_obj == 1 && count > 1 && len(subs) == 0 {
+				if e0, e0_err := parse_classic_xref_entry(&doc.src, data_offset); e0_err == .None && e0.kind == .Free && e0.offset == 0 && e0.gen == 65535 {
+					first_obj = 0
+				}
+			}
 			// Eagerly validate small subsections (<= 8192 entries) and at least entry 0 for larger ones.
 			validate_limit := count if count <= 8192 else u32(1)
 			for idx := u32(0); idx < validate_limit; idx += 1 {

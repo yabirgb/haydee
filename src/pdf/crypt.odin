@@ -173,6 +173,7 @@ crypt_init_from_dict :: proc(
 	has_ref: bool,
 	encrypt_ref: Obj_Ref,
 	arena_allocator := context.allocator,
+	doc: ^Document = nil,
 ) -> (sh: Security_Handler, err: Error) {
 	filter_name, ok_filter := dict_get_name(encrypt_dict, "Filter")
 	if !ok_filter || filter_name != "Standard" {
@@ -252,8 +253,8 @@ crypt_init_from_dict :: proc(
 			return {}, .Invalid_Encryption_Dict
 		}
 		sh.key_len_bytes = int(kbits / 8)
-		sh.stm_method = resolve_crypt_filter_method(encrypt_dict, "StmF", .RC4) or_return
-		sh.str_method = resolve_crypt_filter_method(encrypt_dict, "StrF", .RC4) or_return
+		sh.stm_method = resolve_crypt_filter_method(encrypt_dict, "StmF", .RC4, doc) or_return
+		sh.str_method = resolve_crypt_filter_method(encrypt_dict, "StrF", .RC4, doc) or_return
 	case 5:
 		if (sh.r != 5 && sh.r != 6) || len(o_str.bytes) < 48 || len(u_str.bytes) < 48 {
 			return {}, .Invalid_Encryption_Dict
@@ -275,8 +276,8 @@ crypt_init_from_dict :: proc(
 			sh.has_perms = true
 		}
 		sh.key_len_bytes = 32
-		sh.stm_method = resolve_crypt_filter_method(encrypt_dict, "StmF", .AES_256) or_return
-		sh.str_method = resolve_crypt_filter_method(encrypt_dict, "StrF", .AES_256) or_return
+		sh.stm_method = resolve_crypt_filter_method(encrypt_dict, "StmF", .AES_256, doc) or_return
+		sh.str_method = resolve_crypt_filter_method(encrypt_dict, "StrF", .AES_256, doc) or_return
 	case:
 		return {}, .Unsupported_Encryption
 	}
@@ -290,7 +291,32 @@ crypt_init_from_dict :: proc(
 }
 
 @(private)
-resolve_crypt_filter_method :: proc(encrypt_dict: Dict, key: string, default_method: Crypt_Method) -> (Crypt_Method, Error) {
+resolve_raw_dict_obj :: proc(doc: ^Document, obj: Object) -> (d: Dict, owned: Object, ok: bool) {
+	if dd, is_d := obj.(Dict); is_d {
+		return dd, nil, true
+	}
+	if doc == nil {
+		return {}, nil, false
+	}
+	if ref, is_r := obj.(Obj_Ref); is_r {
+		entry, found, lerr := xref_lookup(doc, ref.num)
+		if lerr != .None || !found || entry.kind != .In_Use || entry.gen != ref.gen {
+			return {}, nil, false
+		}
+		raw_obj, perr := parse_indirect_object_at(&doc.src, entry.offset, ref.num, ref.gen, doc.opts.max_container_depth, doc.opts.max_tokens_per_obj, context.temp_allocator)
+		if perr != .None {
+			return {}, nil, false
+		}
+		if dd, is_d := raw_obj.(Dict); is_d {
+			return dd, raw_obj, true
+		}
+		free_object(&raw_obj, context.temp_allocator)
+	}
+	return {}, nil, false
+}
+
+@(private)
+resolve_crypt_filter_method :: proc(encrypt_dict: Dict, key: string, default_method: Crypt_Method, doc: ^Document = nil) -> (Crypt_Method, Error) {
 	cf_name, has_cf_name := dict_get_name(encrypt_dict, key)
 	if !has_cf_name {
 		// Default is Identity (no encryption) per ISO 32000-1 §7.6.1 Table 20 when StmF/StrF is omitted.
@@ -299,13 +325,27 @@ resolve_crypt_filter_method :: proc(encrypt_dict: Dict, key: string, default_met
 	if cf_name == "Identity" {
 		return .None, .None
 	}
-	cf_dict, has_cf_dict := dict_get_dict(encrypt_dict, "CF")
+	cf_raw, has_cf_raw := dict_get(encrypt_dict, "CF")
+	if !has_cf_raw {
+		return default_method, .None
+	}
+	cf_dict, cf_owned, has_cf_dict := resolve_raw_dict_obj(doc, cf_raw)
 	if !has_cf_dict {
 		return default_method, .None
 	}
-	sub, has_sub := dict_get_dict(cf_dict, cf_name)
+	defer if cf_owned != nil {
+		free_object(&cf_owned, context.temp_allocator)
+	}
+	sub_raw, has_sub_raw := dict_get(cf_dict, cf_name)
+	if !has_sub_raw {
+		return .None, .Invalid_Encryption_Dict
+	}
+	sub, sub_owned, has_sub := resolve_raw_dict_obj(doc, sub_raw)
 	if !has_sub {
 		return .None, .Invalid_Encryption_Dict
+	}
+	defer if sub_owned != nil {
+		free_object(&sub_owned, context.temp_allocator)
 	}
 	cfm, has_cfm := dict_get_name(sub, "CFM")
 	if !has_cfm || cfm == "None" {
