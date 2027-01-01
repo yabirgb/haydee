@@ -226,6 +226,15 @@ test_jbig2_synthetic_and_hostile_vectors :: proc(t: ^testing.T) {
 		seg := _jbig2_make_seg(step, 0, {step - 1, step - 1}, 1, pay)
 		defer delete(seg)
 		append(&dobles_stream, ..seg)
+		if step == 2 {
+			// Replace the original dictionary after two exports. Both
+			// references must survive replacement and further re-exports.
+			append(&dobles_stream, ..sd1_seg)
+			prefix, prefix_err := codec.decode_jbig2(dobles_stream[:], 4096)
+			defer delete(prefix)
+			testing.expect_value(t, prefix_err, codec.Error.None)
+			testing.expect_value(t, len(prefix), 64*8)
+		}
 	}
 	dob_o, dob_e := codec.decode_jbig2(dobles_stream[:], 4096)
 	defer delete(dob_o)

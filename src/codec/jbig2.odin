@@ -20,6 +20,9 @@ MAX_JBIG2_CUSTOM_TABLES :: 256
 // ============================================================================
 
 JBIG2_Bitmap :: struct {
+	// Only immutable symbols re-exported by other dictionaries share data.
+	// References never cross decoder states or threads.
+	owners:    ^int,
 	width:     int,
 	height:    int,
 	row_bytes: int,
@@ -76,6 +79,14 @@ bmp_destroy :: proc(bmp: ^JBIG2_Bitmap) {
 _jbig2_bmp_destroy :: proc(bmp: ^JBIG2_Bitmap) {
 	if bmp == nil {
 		return
+	}
+	if bmp.owners != nil {
+		bmp.owners^ -= 1
+		if bmp.owners^ > 0 {
+			bmp^ = {}
+			return
+		}
+		free(bmp.owners, bmp.allocator)
 	}
 	if bmp.data != nil {
 		alloc := bmp.allocator if bmp.allocator.procedure != nil else context.allocator
@@ -2543,11 +2554,19 @@ _jbig2_decode_symbol_dict :: proc(
 	for i in 0 ..< total_syms {
 		if ex_flags[i] {
 			if i < sdnuminsyms {
-				// Clone imported exported bitmap cleanly so segment owns its slice independently.
-				src_b := all_ptrs[i]
-				cb := _jbig2_bmp_create(src_b.width, src_b.height, false, allocator) or_return
-				copy(cb.data, src_b.data)
-				exported[out_idx] = cb
+				// A dictionary can refer to the same segment multiple times.
+				// Retain the pixels even if a later segment replaces the original.
+				src := all_ptrs[i]
+				if src.data != nil {
+					if src.owners == nil {
+						owners, alloc_err := new(int, src.allocator)
+						if alloc_err != nil { return {}, .Allocation_Failed }
+						owners^ = 1
+						src.owners = owners
+					}
+					src.owners^ += 1
+				}
+				exported[out_idx] = src^
 			} else {
 				// Move newly created symbol directly!
 				exported[out_idx] = new_syms[i - sdnuminsyms]
