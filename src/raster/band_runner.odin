@@ -2356,9 +2356,11 @@ render_soa_parallel :: proc(
 			for i in 0..<n_threads {
 				w := &g_band_pool.workers[i]
 				virtual.arena_free_all(&w.arena)
-				virtual.arena_trim(&w.arena, 256 * mem.Kilobyte)
 				virtual.arena_free_all(&w.scratch_arena)
-				virtual.arena_trim(&w.scratch_arena, 128 * mem.Kilobyte)
+				if !cfg.preserve_fb {
+					virtual.arena_trim(&w.arena, 1 * mem.Megabyte)
+					virtual.arena_trim(&w.scratch_arena, 512 * mem.Kilobyte)
+				}
 			}
 			sync.mutex_unlock(&g_band_pool.mu)
 			return Render_Stats{bands_rendered = total_bands, threads_used = n_threads}, .None

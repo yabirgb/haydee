@@ -453,6 +453,9 @@ _render_page_impl :: proc(
 		if fc == nil || fc.eng == nil || fc.ledger == nil {
 			return false
 		}
+		if fc.eng.direct_dot_active {
+			direct_dot_flush(fc.eng)
+		}
 		chunk_cfg := fc.cfg
 		chunk_cfg.preserve_fb = fc.flushed_any
 		_, rerr := raster.render_ledger_parallel(fc.fb, fc.ledger, chunk_cfg)
@@ -460,9 +463,13 @@ _render_page_impl :: proc(
 			return false
 		}
 		fc.flushed_any = true
+		fc.eng.ledger_has_draws = false
 
+		ir_used_before_reset := common.page_ir_arena_used(fc.ir_arena)
 		common.page_ir_arena_reset(fc.ir_arena)
-		common.page_ir_arena_trim(fc.ir_arena, 4 * mem.Megabyte)
+		if ir_used_before_reset > 64 * mem.Megabyte {
+			common.page_ir_arena_trim(fc.ir_arena, 16 * mem.Megabyte)
+		}
 		if ir.ledger_init(fc.ledger, fc.ir_arena, fc.page_bounds, fc.band_h, skip_tile_bucketing = true) != .None {
 			return false
 		}
@@ -499,6 +506,96 @@ _render_page_impl :: proc(
 		return true
 	}
 
+	streaming_build_clip_mask_proc :: proc(raw: rawptr) -> bool {
+		fc := (^Streaming_Flush_Ctx)(raw)
+		if fc == nil || fc.eng == nil || fc.fb == nil {
+			return false
+		}
+		w := fc.fb.width
+		h := fc.fb.height
+		if w <= 0 || h <= 0 || w * h > 16 * 1024 * 1024 {
+			return false
+		}
+		if fc.eng.direct_dot_clip_mask == nil {
+			mbuf, merr := make([]u8, w * h, fc.eng.allocator)
+			if merr != nil {
+				return false
+			}
+			fc.eng.direct_dot_clip_mask = mbuf
+		}
+
+		// Render the exact active clip stack onto a temporary mask framebuffer.
+		mask_fb: raster.Framebuffer
+		if raster.framebuffer_alloc(&mask_fb, w, h, .Straight_RGBA8, fc.eng.allocator, zero_init = false) != .None {
+			return false
+		}
+		defer raster.framebuffer_destroy(&mask_fb, fc.eng.allocator)
+
+		tmp_arena: common.Page_IR_Arena
+		if common.page_ir_arena_init(&tmp_arena) != nil {
+			return false
+		}
+		defer common.page_ir_arena_destroy(&tmp_arena)
+
+		tmp_ledger: ir.Display_Ledger
+		if ir.ledger_init(&tmp_ledger, &tmp_arena, fc.page_bounds, fc.band_h, skip_tile_bucketing = true) != .None {
+			return false
+		}
+		cur_clip := ir.CLIP_NONE
+		for sc in fc.eng.saved_clips {
+			ir_verbs := transmute([]ir.Path_Verb)sc.path.verbs
+			ir_pts := transmute([]common.Vec2)sc.path.points
+			pbb := raster.path_compute_bbox(sc.path)
+			prect := common.Rect{pbb.x0, pbb.y0, pbb.x1, pbb.y1}
+			pid, perr := ir.ledger_add_path(&tmp_ledger, ir_verbs, ir_pts, prect)
+			if perr != .None {
+				return false
+			}
+			m_ir := ir_to_common_mat(sc.ctm)
+			cid, cerr0 := ir.ledger_add_ctm(&tmp_ledger, m_ir)
+			if cerr0 != .None {
+				return false
+			}
+			dbb := common.rect_transform(m_ir, prect)
+			next_c, cerr := ir.ledger_push_clip(&tmp_ledger, cur_clip, pid, sc.rule, dbb, cid, sc.flatness)
+			if cerr != .None {
+				return false
+			}
+			cur_clip = next_c
+			_, _, _ = ir.ledger_emit_clip_path(&tmp_ledger, cur_clip, dbb, cid)
+		}
+		full_rect := make_arena_rect_path(common.page_ir_arena_allocator(&tmp_arena), 0.0, 0.0, f64(w), f64(h))
+		r_pid, rerr0 := ir.ledger_add_path(&tmp_ledger, transmute([]ir.Path_Verb)full_rect.verbs, transmute([]common.Vec2)full_rect.points, fc.page_bounds)
+		if rerr0 != .None {
+			return false
+		}
+		r_sid, rerr1 := ir.ledger_add_style(&tmp_ledger, ir.Style_Input{
+			fill_color = {1.0, 1.0, 1.0, 1.0},
+			fill_rule  = .Non_Zero,
+			blend_mode = .Normal,
+		})
+		if rerr1 != .None {
+			return false
+		}
+		_, _, _ = ir.ledger_add_primitive(&tmp_ledger, .Path_Fill, fc.page_bounds, r_pid, cur_clip, r_sid, ir.SEMANTIC_NONE, {.Non_Zero_Fill}, ir.CTM_IDENTITY)
+
+		mask_cfg := fc.cfg
+		mask_cfg.preserve_fb = false
+		mask_cfg.clear_color = {0.0, 0.0, 0.0, 0.0}
+		if _, rerr := raster.render_ledger_parallel(&mask_fb, &tmp_ledger, mask_cfg); rerr != .None {
+			return false
+		}
+		dst := fc.eng.direct_dot_clip_mask
+		#no_bounds_check for y in 0..<h {
+			row_px := mask_fb.pixels[y * mask_fb.stride:]
+			row_m := dst[y * w:]
+			for x in 0..<w {
+				row_m[x] = row_px[x * 4 + 3]
+			}
+		}
+		return true
+	}
+
 	flush_ctx := Streaming_Flush_Ctx{
 		eng         = &eng,
 		fb          = fb,
@@ -512,6 +609,12 @@ _render_page_impl :: proc(
 	if owns_local_ir && !opts.skip_raster && opts.ledger == nil {
 		eng.flush_fn  = streaming_flush_proc
 		eng.flush_ctx = &flush_ctx
+		if opts.semantic_sink == nil {
+			eng.direct_dot_fb      = fb
+			eng.direct_dot_flushed = &flush_ctx.flushed_any
+			eng.direct_dot_clear   = cfg.clear_color
+			eng.build_clip_mask_fn = streaming_build_clip_mask_proc
+		}
 	}
 
 	if page.has_resources {
@@ -533,10 +636,14 @@ _render_page_impl :: proc(
 		exec_page_annotations(&eng, page)
 	}
 
+	if eng.direct_dot_active {
+		direct_dot_flush(&eng)
+	}
+
 	if !opts.skip_raster {
 		final_cfg := cfg
 		final_cfg.preserve_fb = flush_ctx.flushed_any
-		if !final_cfg.preserve_fb || active_ledger.prim_count > 0 {
+		if !final_cfg.preserve_fb || (eng.ledger_has_draws && active_ledger.prim_count > 0) {
 			_, rerr := raster.render_ledger_parallel(fb, active_ledger, final_cfg)
 			if rerr != .None {
 				raster.framebuffer_destroy(fb, allocator)

@@ -319,6 +319,43 @@ Engine_Context :: struct {
 	last_ir_ctm:        gfx.Matrix_2D,
 	last_ir_ctm_id:     u32,
 
+	// Direct round-dot accumulator for zero-length round-cap strokes (ISO 32000-1 §8.5.3.2)
+	// bypassing Ledger/SoA/BVH when no clips, groups, SMasks, patterns, or dashes are active.
+	direct_dot_fb:          ^raster.Framebuffer,
+	direct_dot_flushed:     ^bool,
+	direct_dot_clear:       gfx.RGBA_F64,
+	direct_dot_buf:         []f32,
+	direct_dot_active:      bool,
+	direct_dot_color:       gfx.RGBA_F64,
+	direct_dot_min_x:       int,
+	direct_dot_min_y:       int,
+	direct_dot_max_x:       int,
+	direct_dot_max_y:       int,
+	direct_dot_ctm_valid:   bool,
+	direct_dot_ctm:         gfx.Matrix_2D,
+	direct_dot_lw:          f64,
+	direct_dot_dev_r:       f64,
+	direct_dot_unit_cov:    f32,
+	direct_dot_conformal:   bool,
+	direct_dot_s_valid:     bool,
+	direct_dot_s_cs:        ^gfx.Color_Space,
+	direct_dot_s_raw:       gfx.Color_Value,
+	direct_dot_s_alpha:     f64,
+	direct_dot_s_rgba:      gfx.RGBA_F64,
+	direct_dot_f_valid:     bool,
+	direct_dot_f_cs:        ^gfx.Color_Space,
+	direct_dot_f_raw:       gfx.Color_Value,
+	direct_dot_f_alpha:     f64,
+	direct_dot_f_rgba:      gfx.RGBA_F64,
+	direct_dot_clip_mask:   []u8,
+	direct_dot_has_clip:    bool,
+	direct_dot_clip_gen:    u64,
+	saved_clips_gen:        u64,
+	ledger_has_draws:       bool,
+	direct_dot_consecutive: int,
+	direct_dot_in_fallback: bool,
+	build_clip_mask_fn:     proc(ctx: rawptr) -> bool,
+
 	// Font caches & fallback registry
 	font_cache:         ^font.Resolved_Font_Cache,
 	owns_font_cache:    bool,
@@ -509,6 +546,14 @@ engine_context_destroy :: proc(eng: ^Engine_Context) {
 	delete(eng.glyph_path_cache)
 	delete(eng.mcid_stack)
 	delete(eng.active_type3)
+	if eng.direct_dot_buf != nil {
+		delete(eng.direct_dot_buf, alloc)
+		eng.direct_dot_buf = nil
+	}
+	if eng.direct_dot_clip_mask != nil {
+		delete(eng.direct_dot_clip_mask, alloc)
+		eng.direct_dot_clip_mask = nil
+	}
 
 	if eng.owns_font_cache && eng.font_cache != nil {
 		font.font_cache_destroy(eng.font_cache)
@@ -1117,6 +1162,9 @@ emit_ir_clip_cmd :: proc(eng: ^Engine_Context, p: raster.Path, rule: ir.Fill_Rul
 		eng.ir_clip_stack[len(eng.ir_clip_stack) - 1] = next_clip
 		_, _, _ = ir.ledger_emit_clip_path(eng.ledger, next_clip, dev_bb, ctm_id)
 		if eng.flush_fn != nil && len(eng.active_patterns) == 0 && eng.smask_depth == 0 && len(eng.saved_clips) < 64 {
+			if eng.direct_dot_active {
+				direct_dot_flush(eng)
+			}
 			c_verbs := make([]raster.Path_Verb, len(p.verbs), eng.arena_alloc)
 			c_pts   := make([]gfx.Vec2, len(p.points), eng.arena_alloc)
 			copy(c_verbs, p.verbs)
@@ -1128,12 +1176,510 @@ emit_ir_clip_cmd :: proc(eng: ^Engine_Context, p: raster.Path, rule: ir.Fill_Rul
 				flatness = flatness,
 				ctm      = ctm,
 			})
+			eng.saved_clips_gen += 1
 		}
 	}
 }
 
 @(private)
+direct_dot_ensure_fb_cleared :: proc(eng: ^Engine_Context) {
+	if eng.direct_dot_fb == nil || eng.direct_dot_flushed == nil || eng.direct_dot_flushed^ {
+		return
+	}
+	fb := eng.direct_dot_fb
+	ca := f32(gfx.clamp01(eng.direct_dot_clear.a))
+	cr := f32(gfx.clamp01(eng.direct_dot_clear.r))
+	cg := f32(gfx.clamp01(eng.direct_dot_clear.g))
+	cb := f32(gfx.clamp01(eng.direct_dot_clear.b))
+	if fb.alpha_mode == .Premul_RGBA8 {
+		cr *= ca; cg *= ca; cb *= ca
+	}
+	r8 := u8(clamp(math.round(cr * 255.0), 0.0, 255.0))
+	g8 := u8(clamp(math.round(cg * 255.0), 0.0, 255.0))
+	b8 := u8(clamp(math.round(cb * 255.0), 0.0, 255.0))
+	a8 := u8(clamp(math.round(ca * 255.0), 0.0, 255.0))
+	px32 := u32(r8) | (u32(g8) << 8) | (u32(b8) << 16) | (u32(a8) << 24)
+	for y in 0..<fb.height {
+		row := ([^]u32)(raw_data(fb.pixels[y * fb.stride:]))[:fb.width]
+		for x in 0..<fb.width {
+			row[x] = px32
+		}
+	}
+	eng.direct_dot_flushed^ = true
+}
+
+@(private)
+direct_dot_flush :: proc(eng: ^Engine_Context) {
+	if eng == nil || !eng.direct_dot_active || eng.direct_dot_fb == nil || eng.direct_dot_buf == nil {
+		return
+	}
+	eng.direct_dot_active = false
+	fb := eng.direct_dot_fb
+	w := fb.width
+	h := fb.height
+	x0 := max(eng.direct_dot_min_x, 0)
+	y0 := max(eng.direct_dot_min_y, 0)
+	x1 := min(eng.direct_dot_max_x, w)
+	y1 := min(eng.direct_dot_max_y, h)
+	if x1 <= x0 || y1 <= y0 {
+		return
+	}
+	direct_dot_ensure_fb_cleared(eng)
+
+	col := eng.direct_dot_color
+	sr := f32(gfx.clamp01(col.r))
+	sg := f32(gfx.clamp01(col.g))
+	sb := f32(gfx.clamp01(col.b))
+	obj_a := f32(gfx.clamp01(col.a))
+	is_straight := fb.alpha_mode == .Straight_RGBA8
+	inv_255 :: f32(1.0 / 255.0)
+
+	buf := eng.direct_dot_buf
+	#no_bounds_check for y in y0..<y1 {
+		b_row := buf[y * w:]
+		p_row := fb.pixels[y * fb.stride:]
+		for x in x0..<x1 {
+			cov := b_row[x]
+			if cov <= 0.0 {
+				continue
+			}
+			b_row[x] = 0.0
+			if cov > 1.0 {
+				cov = 1.0
+			}
+			sa := cov * obj_a
+			if sa <= 0.0 {
+				continue
+			}
+			p_off := x * 4
+			if sa >= 0.999999 {
+				p_row[p_off]     = u8(clamp(math.round(sr * 255.0), 0.0, 255.0))
+				p_row[p_off + 1] = u8(clamp(math.round(sg * 255.0), 0.0, 255.0))
+				p_row[p_off + 2] = u8(clamp(math.round(sb * 255.0), 0.0, 255.0))
+				p_row[p_off + 3] = 255
+			} else {
+				inv := 1.0 - sa
+				da := f32(p_row[p_off + 3]) * inv_255
+				dr := f32(p_row[p_off]) * inv_255
+				dg := f32(p_row[p_off + 1]) * inv_255
+				db := f32(p_row[p_off + 2]) * inv_255
+				if is_straight {
+					dr *= da; dg *= da; db *= da
+				}
+				oa := sa + da * inv
+				or := sr * sa + dr * inv
+				og := sg * sa + dg * inv
+				ob := sb * sa + db * inv
+				if is_straight && oa > 1e-6 {
+					inva := 1.0 / oa
+					or *= inva; og *= inva; ob *= inva
+				}
+				p_row[p_off]     = u8(clamp(math.round(or * 255.0), 0.0, 255.0))
+				p_row[p_off + 1] = u8(clamp(math.round(og * 255.0), 0.0, 255.0))
+				p_row[p_off + 2] = u8(clamp(math.round(ob * 255.0), 0.0, 255.0))
+				p_row[p_off + 3] = u8(clamp(math.round(oa * 255.0), 0.0, 255.0))
+			}
+		}
+	}
+	eng.direct_dot_min_x = w
+	eng.direct_dot_min_y = h
+	eng.direct_dot_max_x = 0
+	eng.direct_dot_max_y = 0
+}
+
+@(private)
+direct_dot_sync_clip :: proc(eng: ^Engine_Context) -> bool {
+	if len(eng.saved_clips) == 0 {
+		eng.direct_dot_has_clip = false
+		eng.direct_dot_clip_gen = eng.saved_clips_gen
+		return true
+	}
+	if eng.build_clip_mask_fn == nil {
+		return false
+	}
+	if eng.direct_dot_clip_gen == eng.saved_clips_gen && eng.direct_dot_clip_mask != nil {
+		eng.direct_dot_has_clip = true
+		return true
+	}
+	if eng.direct_dot_active {
+		direct_dot_flush(eng)
+	}
+	if !eng.build_clip_mask_fn(eng.flush_ctx) {
+		return false
+	}
+	eng.direct_dot_clip_gen = eng.saved_clips_gen
+	eng.direct_dot_has_clip = true
+	return true
+}
+
+@(private)
+direct_dot_stamp_pixel :: #force_inline proc "contextless" (eng: ^Engine_Context, buf: []f32, idx: int, c_in: f32) {
+	c := c_in
+	if eng.direct_dot_has_clip {
+		m := eng.direct_dot_clip_mask[idx]
+		if m == 0 {
+			return
+		}
+		if m < 255 {
+			c *= f32(m) * f32(1.0 / 255.0)
+		}
+	}
+	v := buf[idx] + c
+	buf[idx] = 1.0 if v > 1.0 else v
+}
+
+@(private)
+direct_dot_prepare_target :: proc(eng: ^Engine_Context, col: gfx.RGBA_F64) -> (buf: []f32, w, h: int, ok: bool) {
+	fb := eng.direct_dot_fb
+	w = fb.width
+	h = fb.height
+	if !direct_dot_sync_clip(eng) {
+		return nil, 0, 0, false
+	}
+	// Hysteresis: never ping-pong flush an active ledger for occasional dots/rects.
+	// Once 64 consecutive direct-eligible dots/rects arrive, flush once and switch to direct mode.
+	if eng.ledger_has_draws {
+		eng.direct_dot_consecutive += 1
+		if eng.direct_dot_consecutive < 64 {
+			eng.direct_dot_in_fallback = true
+			return nil, 0, 0, false
+		}
+		if !eng.flush_fn(eng.flush_ctx) {
+			return nil, 0, 0, false
+		}
+		eng.direct_dot_consecutive = 0
+	}
+	if eng.direct_dot_buf == nil {
+		if w <= 0 || h <= 0 || w * h > 16 * 1024 * 1024 {
+			return nil, 0, 0, false
+		}
+		new_buf, berr := make([]f32, w * h, eng.allocator)
+		if berr != nil {
+			return nil, 0, 0, false
+		}
+		eng.direct_dot_buf = new_buf
+		eng.direct_dot_min_x = w
+		eng.direct_dot_min_y = h
+		eng.direct_dot_max_x = 0
+		eng.direct_dot_max_y = 0
+	}
+	if eng.direct_dot_active && eng.direct_dot_color != col {
+		direct_dot_flush(eng)
+	}
+	if !eng.direct_dot_active {
+		eng.direct_dot_color = col
+		eng.direct_dot_active = true
+	}
+	return eng.direct_dot_buf, w, h, true
+}
+
+@(private)
+try_direct_round_dot :: proc(eng: ^Engine_Context, p0: gfx.Vec2) -> bool {
+	fb := eng.direct_dot_fb
+	if fb == nil || eng.tile_ledger != nil || eng.sink != nil || eng.flush_fn == nil {
+		return false
+	}
+	if eng.group_depth > 0 || eng.smask_depth > 0 || len(eng.active_patterns) > 0 ||
+	   eng.pending_clip != .None || eng.oc_hidden_depth > 0 || eng.in_type3_d1 {
+		return false
+	}
+	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+	if ef.stroke_is_pattern || ef.has_smask {
+		return false
+	}
+	gs := gfx.gstate_current(&eng.gstate_stack)
+	if gs.line_cap != .Round || gs.dash_count > 0 || gs.blend_mode != .Normal || gs.alpha_is_shape {
+		return false
+	}
+
+	if !eng.direct_dot_ctm_valid ||
+	   eng.direct_dot_ctm.a != gs.ctm.a || eng.direct_dot_ctm.b != gs.ctm.b ||
+	   eng.direct_dot_ctm.c != gs.ctm.c || eng.direct_dot_ctm.d != gs.ctm.d ||
+	   eng.direct_dot_ctm.e != gs.ctm.e || eng.direct_dot_ctm.f != gs.ctm.f ||
+	   eng.direct_dot_lw != gs.line_width {
+		ctm := gs.ctm
+		eng.direct_dot_ctm = ctm
+		eng.direct_dot_lw = gs.line_width
+		eng.direct_dot_ctm_valid = true
+		hairline := gs.line_width <= 0.0
+		sx := math.hypot(ctm.a, ctm.b)
+		sy := math.hypot(ctm.c, ctm.d)
+		dot_ab := ctm.a * ctm.c + ctm.b * ctm.d
+		conformal := hairline || (sx > 1e-12 && abs(sx - sy) <= 1e-6 * max(sx, sy) && abs(dot_ab) <= 1e-6 * sx * sy)
+		eng.direct_dot_conformal = conformal
+		if conformal {
+			scale := max(gfx.matrix_max_scale(ctm), 1e-12)
+			dr := 0.5 if hairline else 0.5 * gs.line_width * scale
+			eng.direct_dot_dev_r = dr
+			eng.direct_dot_unit_cov = f32(min(1.0, (2.0 * dr) * (2.0 * dr) * (math.PI * 0.25))) if dr <= 0.5 else 1.0
+		}
+	}
+	if !eng.direct_dot_conformal {
+		return false
+	}
+	dr := eng.direct_dot_dev_r
+	if dr <= 0.0 {
+		return true
+	}
+
+	col: gfx.RGBA_F64
+	if eng.direct_dot_s_valid && eng.direct_dot_s_cs == gs.stroke_cs &&
+	   eng.direct_dot_s_alpha == gs.alpha_stroke &&
+	   eng.direct_dot_s_raw.count == gs.stroke_color.count &&
+	   eng.direct_dot_s_raw.components[0] == gs.stroke_color.components[0] &&
+	   eng.direct_dot_s_raw.components[1] == gs.stroke_color.components[1] &&
+	   eng.direct_dot_s_raw.components[2] == gs.stroke_color.components[2] &&
+	   eng.direct_dot_s_raw.components[3] == gs.stroke_color.components[3] &&
+	   gs.stroke_color.count <= 4 {
+		col = eng.direct_dot_s_rgba
+	} else {
+		col = gfx.gstate_resolve_stroke_rgba(gs)
+		if gs.stroke_color.count <= 4 {
+			eng.direct_dot_s_valid = true
+			eng.direct_dot_s_cs = gs.stroke_cs
+			eng.direct_dot_s_raw = gs.stroke_color
+			eng.direct_dot_s_alpha = gs.alpha_stroke
+			eng.direct_dot_s_rgba = col
+		}
+	}
+	if col.a <= 0.0 {
+		return true
+	}
+	buf, w, h, ok_t := direct_dot_prepare_target(eng, col)
+	if !ok_t {
+		return false
+	}
+
+	ctm := gs.ctm
+	cx := ctm.a * p0.x + ctm.c * p0.y + ctm.e
+	cy := ctm.b * p0.x + ctm.d * p0.y + ctm.f
+	if !gfx.is_finite_f64(cx) || !gfx.is_finite_f64(cy) {
+		return true
+	}
+
+	// Ultra-fast single-pixel interior dot path (exact match to stamp_round_dot_cov).
+	if dr <= 0.5 {
+		if cx >= 0.0 && cy >= 0.0 {
+			px := int(cx)
+			py := int(cy)
+			if px < w && py < h && cx - dr >= f64(px) && cx + dr <= f64(px + 1) && cy - dr >= f64(py) && cy + dr <= f64(py + 1) {
+				direct_dot_stamp_pixel(eng, buf, py * w + px, eng.direct_dot_unit_cov)
+				if px < eng.direct_dot_min_x { eng.direct_dot_min_x = px }
+				if py < eng.direct_dot_min_y { eng.direct_dot_min_y = py }
+				if px + 1 > eng.direct_dot_max_x { eng.direct_dot_max_x = px + 1 }
+				if py + 1 > eng.direct_dot_max_y { eng.direct_dot_max_y = py + 1 }
+				return true
+			}
+		}
+		x0 := max(int(math.floor(cx - dr)), 0)
+		x1 := min(int(math.ceil(cx + dr)), w)
+		y0 := max(int(math.floor(cy - dr)), 0)
+		y1 := min(int(math.ceil(cy + dr)), h)
+		if x1 <= x0 || y1 <= y0 {
+			return true
+		}
+		if x0 < eng.direct_dot_min_x { eng.direct_dot_min_x = x0 }
+		if y0 < eng.direct_dot_min_y { eng.direct_dot_min_y = y0 }
+		if x1 > eng.direct_dot_max_x { eng.direct_dot_max_x = x1 }
+		if y1 > eng.direct_dot_max_y { eng.direct_dot_max_y = y1 }
+		#no_bounds_check for py_i in y0..<y1 {
+			fy := max(min(cy + dr, f64(py_i + 1)) - max(cy - dr, f64(py_i)), 0.0)
+			if fy <= 0.0 { continue }
+			row_off := py_i * w
+			for px_i in x0..<x1 {
+				fx := max(min(cx + dr, f64(px_i + 1)) - max(cx - dr, f64(px_i)), 0.0)
+				if fx <= 0.0 { continue }
+				c := f32(min(1.0, fx * fy * (math.PI * 0.25)))
+				direct_dot_stamp_pixel(eng, buf, row_off + px_i, c)
+			}
+		}
+		return true
+	}
+
+	r_out := dr + 0.5
+	r_in := max(dr - 0.5, 0.0)
+	r_in_sq := r_in * r_in
+	r_out_sq := r_out * r_out
+	x0 := max(int(math.floor(cx - r_out)), 0)
+	x1 := min(int(math.ceil(cx + r_out)), w)
+	y0 := max(int(math.floor(cy - r_out)), 0)
+	y1 := min(int(math.ceil(cy + r_out)), h)
+	if x1 <= x0 || y1 <= y0 {
+		return true
+	}
+	if x0 < eng.direct_dot_min_x { eng.direct_dot_min_x = x0 }
+	if y0 < eng.direct_dot_min_y { eng.direct_dot_min_y = y0 }
+	if x1 > eng.direct_dot_max_x { eng.direct_dot_max_x = x1 }
+	if y1 > eng.direct_dot_max_y { eng.direct_dot_max_y = y1 }
+	#no_bounds_check for py_i in y0..<y1 {
+		dy := f64(py_i) + 0.5 - cy
+		dy2 := dy * dy
+		row_off := py_i * w
+		for px_i in x0..<x1 {
+			dx := f64(px_i) + 0.5 - cx
+			d2 := dx * dx + dy2
+			if d2 <= r_in_sq {
+				direct_dot_stamp_pixel(eng, buf, row_off + px_i, 1.0)
+			} else if d2 < r_out_sq {
+				c := f32(clamp(r_out - math.sqrt(d2), 0.0, 1.0))
+				direct_dot_stamp_pixel(eng, buf, row_off + px_i, c)
+			}
+		}
+	}
+	return true
+}
+
+@(private)
+try_direct_round_dot_seg :: proc(eng: ^Engine_Context, p0, p1: gfx.Vec2) -> bool {
+	if p0.x == p1.x && p0.y == p1.y {
+		return try_direct_round_dot(eng, p0)
+	}
+	fb := eng.direct_dot_fb
+	if fb == nil || eng.tile_ledger != nil || eng.sink != nil || eng.flush_fn == nil {
+		return false
+	}
+	gs := gfx.gstate_current(&eng.gstate_stack)
+	ctm := gs.ctm
+	dx0 := ctm.a * p0.x + ctm.c * p0.y + ctm.e
+	dy0 := ctm.b * p0.x + ctm.d * p0.y + ctm.f
+	dx1 := ctm.a * p1.x + ctm.c * p1.y + ctm.e
+	dy1 := ctm.b * p1.x + ctm.d * p1.y + ctm.f
+	seg_dx := dx1 - dx0
+	seg_dy := dy1 - dy0
+	// Only treat sub-0.05 px segments as dots (max geometric deviation < 0.025 px).
+	if seg_dx * seg_dx + seg_dy * seg_dy > 0.0025 {
+		return false
+	}
+	return try_direct_round_dot(eng, gfx.Vec2{0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y)})
+}
+
+@(private)
+try_direct_rect_fill :: proc(eng: ^Engine_Context, p: raster.Path) -> bool {
+	fb := eng.direct_dot_fb
+	if fb == nil || eng.tile_ledger != nil || eng.sink != nil || eng.flush_fn == nil {
+		return false
+	}
+	if eng.group_depth > 0 || eng.smask_depth > 0 || len(eng.active_patterns) > 0 ||
+	   eng.pending_clip != .None || eng.oc_hidden_depth > 0 || eng.in_type3_d1 {
+		return false
+	}
+	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+	if ef.fill_is_pattern || ef.has_smask {
+		return false
+	}
+	gs := gfx.gstate_current(&eng.gstate_stack)
+	if gs.blend_mode != .Normal || gs.alpha_is_shape {
+		return false
+	}
+	ctm := gs.ctm
+	if abs(ctm.b) > 1e-12 || abs(ctm.c) > 1e-12 {
+		return false
+	}
+	nv := len(p.verbs)
+	np := len(p.points)
+	if np < 4 || p.verbs[0] != .Move_To || p.verbs[1] != .Line_To || p.verbs[2] != .Line_To || p.verbs[3] != .Line_To {
+		return false
+	}
+	if nv == 4 && np == 4 {
+		// Implicit close on f (ISO 32000-1 §8.5.3.3)
+	} else if nv == 5 && np == 4 && p.verbs[4] == .Close {
+		// Explicit h f or re f
+	} else if nv == 5 && np == 5 && p.verbs[4] == .Line_To &&
+	          abs(p.points[4].x - p.points[0].x) <= 1e-12 && abs(p.points[4].y - p.points[0].y) <= 1e-12 {
+		// Explicit closing l f
+	} else if nv == 6 && np == 5 && p.verbs[4] == .Line_To && p.verbs[5] == .Close &&
+	          abs(p.points[4].x - p.points[0].x) <= 1e-12 && abs(p.points[4].y - p.points[0].y) <= 1e-12 {
+		// Explicit closing l h f
+	} else {
+		return false
+	}
+	p0, p1, p2, p3 := p.points[0], p.points[1], p.points[2], p.points[3]
+	is_r := (abs(p0.y - p1.y) <= 1e-12 && abs(p1.x - p2.x) <= 1e-12 && abs(p2.y - p3.y) <= 1e-12 && abs(p3.x - p0.x) <= 1e-12) ||
+	        (abs(p0.x - p1.x) <= 1e-12 && abs(p1.y - p2.y) <= 1e-12 && abs(p2.x - p3.x) <= 1e-12 && abs(p3.y - p0.y) <= 1e-12)
+	if !is_r {
+		return false
+	}
+	dx0 := ctm.a * p0.x + ctm.e
+	dx1 := ctm.a * p2.x + ctm.e
+	dy0 := ctm.d * p0.y + ctm.f
+	dy1 := ctm.d * p2.y + ctm.f
+	if dx1 < dx0 { dx0, dx1 = dx1, dx0 }
+	if dy1 < dy0 { dy0, dy1 = dy1, dy0 }
+	if !gfx.is_finite_f64(dx0) || !gfx.is_finite_f64(dx1) || !gfx.is_finite_f64(dy0) || !gfx.is_finite_f64(dy1) {
+		return false
+	}
+	if (dx1 - dx0) > 4.0 || (dy1 - dy0) > 4.0 {
+		return false
+	}
+	col: gfx.RGBA_F64
+	if eng.direct_dot_f_valid && eng.direct_dot_f_cs == gs.fill_cs &&
+	   eng.direct_dot_f_alpha == gs.alpha_fill &&
+	   eng.direct_dot_f_raw.count == gs.fill_color.count &&
+	   eng.direct_dot_f_raw.components[0] == gs.fill_color.components[0] &&
+	   eng.direct_dot_f_raw.components[1] == gs.fill_color.components[1] &&
+	   eng.direct_dot_f_raw.components[2] == gs.fill_color.components[2] &&
+	   eng.direct_dot_f_raw.components[3] == gs.fill_color.components[3] &&
+	   gs.fill_color.count <= 4 {
+		col = eng.direct_dot_f_rgba
+	} else {
+		col = gfx.gstate_resolve_fill_rgba(gs)
+		if gs.fill_color.count <= 4 {
+			eng.direct_dot_f_valid = true
+			eng.direct_dot_f_cs = gs.fill_cs
+			eng.direct_dot_f_raw = gs.fill_color
+			eng.direct_dot_f_alpha = gs.alpha_fill
+			eng.direct_dot_f_rgba = col
+		}
+	}
+	if col.a <= 0.0 || dx1 <= dx0 || dy1 <= dy0 {
+		return true
+	}
+	buf, w, h, ok_t := direct_dot_prepare_target(eng, col)
+	if !ok_t {
+		return false
+	}
+	// Ultra-fast single-pixel rect fast path (skips math.floor/ceil).
+	if dx0 >= 0.0 && dy0 >= 0.0 {
+		px := int(dx0)
+		py := int(dy0)
+		if px < w && py < h && dx1 <= f64(px + 1) && dy1 <= f64(py + 1) {
+			direct_dot_stamp_pixel(eng, buf, py * w + px, f32((dx1 - dx0) * (dy1 - dy0)))
+			if px < eng.direct_dot_min_x { eng.direct_dot_min_x = px }
+			if py < eng.direct_dot_min_y { eng.direct_dot_min_y = py }
+			if px + 1 > eng.direct_dot_max_x { eng.direct_dot_max_x = px + 1 }
+			if py + 1 > eng.direct_dot_max_y { eng.direct_dot_max_y = py + 1 }
+			return true
+		}
+	}
+	x0 := max(int(math.floor(dx0)), 0)
+	x1 := min(int(math.ceil(dx1)), w)
+	y0 := max(int(math.floor(dy0)), 0)
+	y1 := min(int(math.ceil(dy1)), h)
+	if x1 <= x0 || y1 <= y0 {
+		return true
+	}
+	if x0 < eng.direct_dot_min_x { eng.direct_dot_min_x = x0 }
+	if y0 < eng.direct_dot_min_y { eng.direct_dot_min_y = y0 }
+	if x1 > eng.direct_dot_max_x { eng.direct_dot_max_x = x1 }
+	if y1 > eng.direct_dot_max_y { eng.direct_dot_max_y = y1 }
+	#no_bounds_check for py_i in y0..<y1 {
+		fy := max(min(dy1, f64(py_i + 1)) - max(dy0, f64(py_i)), 0.0)
+		if fy <= 0.0 { continue }
+		row_off := py_i * w
+		for px_i in x0..<x1 {
+			fx := max(min(dx1, f64(px_i + 1)) - max(dx0, f64(px_i)), 0.0)
+			if fx <= 0.0 { continue }
+			direct_dot_stamp_pixel(eng, buf, row_off + px_i, f32(fx * fy))
+		}
+	}
+	return true
+}
+
+@(private)
 engine_maybe_flush_ledger :: proc(eng: ^Engine_Context) {
+	if eng.direct_dot_active {
+		direct_dot_flush(eng)
+	}
 	if eng.flush_fn == nil || eng.ledger == nil || eng.ledger.arena == nil {
 		return
 	}
@@ -1154,6 +1700,9 @@ emit_ir_group_begin :: proc(eng: ^Engine_Context, isolated, knockout: bool, alph
 	if !ir_is_unified(eng) {
 		return
 	}
+	if eng.direct_dot_active {
+		direct_dot_flush(eng)
+	}
 	if gid, gerr := ir.ledger_add_group(eng.ledger, ir.Group_Desc{
 		isolated   = isolated,
 		knockout   = knockout,
@@ -1162,6 +1711,7 @@ emit_ir_group_begin :: proc(eng: ^Engine_Context, isolated, knockout: bool, alph
 		bbox       = bbox,
 	}); gerr == .None {
 		_, _, _ = ir.ledger_emit_group_begin(eng.ledger, gid, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1])
+		eng.ledger_has_draws = true
 	}
 }
 
@@ -1246,7 +1796,11 @@ emit_ir_smask_cmd :: proc(eng: ^Engine_Context, kind: ir.Primitive_Kind, sm: gfx
 			tr_proc      = rawptr(sm.tr_proc),
 			tr_user_data = sm.tr_user_data,
 		}); serr == .None {
-			_, _, _ = ir.ledger_emit_smask_begin(eng.ledger, sm_id)
+	if eng.direct_dot_active {
+		direct_dot_flush(eng)
+	}
+	_, _, _ = ir.ledger_emit_smask_begin(eng.ledger, sm_id)
+	eng.ledger_has_draws = true
 		}
 	}
 }
@@ -1317,7 +1871,11 @@ emit_ir_shading_draw :: proc(
 	if alpha_is_shape { flags += {.Alpha_Is_Shape} }
 	if has_shape { flags += {.Has_Shading_Shape} }
 	if has_pattern_base_ctm { flags += {.Has_Pattern_Base_CTM} }
+	if eng.direct_dot_active {
+		direct_dot_flush(eng)
+	}
 	_, _, _ = ir.ledger_add_primitive(eng.ledger, .Shading, dev_bb, sh_id, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1], style_id, ir.SEMANTIC_NONE, flags, ctm_id)
+	eng.ledger_has_draws = true
 }
 
 @(private)
@@ -1367,7 +1925,11 @@ emit_ir_pattern_draw :: proc(
 	if rule == .Non_Zero { flags += {.Non_Zero_Fill} }
 	if alpha_is_shape { flags += {.Alpha_Is_Shape} }
 	if has_base_ctm { flags += {.Has_Pattern_Base_CTM} }
+	if eng.direct_dot_active {
+		direct_dot_flush(eng)
+	}
 	_, _, _ = ir.ledger_add_primitive(eng.ledger, .Fill_Pattern, dev_bb, pat_id, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1], style_id, ir.SEMANTIC_NONE, flags, ctm_id)
+	eng.ledger_has_draws = true
 }
 
 @(private)
@@ -1530,7 +2092,11 @@ pop_graphics_state :: proc(eng: ^Engine_Context) {
 			pop(&eng.ir_clip_stack)
 			cur_depth := len(eng.ir_clip_stack) - 1
 			for len(eng.saved_clips) > 0 && eng.saved_clips[len(eng.saved_clips) - 1].depth > cur_depth {
+				if eng.direct_dot_active {
+					direct_dot_flush(eng)
+				}
 				pop(&eng.saved_clips)
+				eng.saved_clips_gen += 1
 			}
 		}
 	}
@@ -1551,6 +2117,9 @@ emit_ir_path_draw :: proc(
 ) {
 	if eng.ledger == nil || len(p.verbs) == 0 {
 		return
+	}
+	if eng.direct_dot_active {
+		direct_dot_flush(eng)
 	}
 	engine_maybe_flush_ledger(eng)
 	path_id: u32
@@ -1639,6 +2208,12 @@ emit_ir_path_draw :: proc(
 		flags += {.Alpha_Is_Shape}
 	}
 	_, _, _ = ir.ledger_add_primitive(eng.ledger, kind, dev_bb, path_id, eng.ir_clip_stack[len(eng.ir_clip_stack) - 1], style_id, ir.SEMANTIC_NONE, flags, ctm_id)
+	eng.ledger_has_draws = true
+	if eng.direct_dot_in_fallback {
+		eng.direct_dot_in_fallback = false
+	} else {
+		eng.direct_dot_consecutive = 0
+	}
 
 	// Optional tiled semantic IR mirror when caller supplied a bucketed Display_Ledger
 	if eng.tile_ledger != nil && fill_override == nil {
@@ -2100,6 +2675,28 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 								pos += 1
 								f.csr.token_count += 1
 								continue
+							} else if b0 == 'S' && eng.direct_dot_fb != nil {
+								pb_v := eng.path_builder.verbs
+								pb_p := eng.path_builder.points
+								if len(pb_v) == 2 && pb_v[0] == .Move_To && pb_v[1] == .Line_To && len(pb_p) >= 2 {
+									if try_direct_round_dot_seg(eng, pb_p[0], pb_p[1]) {
+										raster.path_builder_reset(&eng.path_builder)
+										eng.has_cur_pt = false
+										ops_raw.len = 0
+										pos += 1
+										f.csr.token_count += 1
+										continue
+									}
+								}
+							} else if b0 == 'f' && eng.direct_dot_fb != nil {
+								if try_direct_rect_fill(eng, raster.path_builder_as_path(&eng.path_builder)) {
+									raster.path_builder_reset(&eng.path_builder)
+									eng.has_cur_pt = false
+									ops_raw.len = 0
+									pos += 1
+									f.csr.token_count += 1
+									continue
+								}
 							}
 						}
 						f.csr.kw_scratch[0] = b0
