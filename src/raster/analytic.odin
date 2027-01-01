@@ -2,6 +2,7 @@ package haydee_raster
 
 import "core:math"
 import "core:mem"
+import "core:simd"
 import "core:slice"
 import gfx "../gfx"
 
@@ -1116,6 +1117,20 @@ rasterize_compact_page_edges_window :: proc(
 	vw_f := f32(vw)
 	acc := scratch.dense_acc[:vw]
 
+	// Reusable L1/L2-friendly differential winding buffer for ultra-dense rows (16 sub-pixels/px,
+	// exact winding rule for both Non_Zero and Even_Odd with zero crossing sorting).
+	// For n_subs == 8, store interleaved [dw_len][8]i32 so all 8 subscanlines accumulate in parallel
+	// via SIMD and vertical/steep edges hit a single cache line.
+	DW_SX :: 16
+	dw_len := vw * DW_SX
+	dw_buf: []i32
+	dw_acc_i32: []i32
+	dw_inited := false
+	defer if dw_inited {
+		delete(dw_buf, context.allocator)
+		delete(dw_acc_i32, context.allocator)
+	}
+
 	for lrow in 0..<vh {
 		row_y0 := f32(band_y0 + vy0 + lrow)
 		row_y1 := row_y0 + 1.0
@@ -1152,11 +1167,19 @@ rasterize_compact_page_edges_window :: proc(
 		row_w_f64 := 1.0 / f64(n_subs)
 		row_w_f32 := f32(row_w_f64)
 
-		mem.zero_slice(acc)
+		use_dw := n_act >= max(vw * 16, 4096) && vw <= 4096
+		sx_scale := f32(DW_SX) if use_dw else f32(1.0)
+		max_xr := vw_f * sx_scale
+		guard_f := f32(0.6) if use_dw else max(f32(1e-3), vw_f * 1e-5)
+
+		if cap(ds.full_edges) < n_act {
+			reserve(&ds.full_edges, n_act)
+		}
 		clear(&ds.full_edges)
 		clear(&ds.part_idx)
 		base_w_left := 0
 		y_sub0 := row_y0 + 0.5 * row_w_f32
+		n_subs_m1_f := f32(n_subs - 1)
 
 		act_slice := active_idx[:n_act]
 		#no_bounds_check for ai in 0..<n_act {
@@ -1174,11 +1197,10 @@ rasterize_compact_page_edges_window :: proc(
 				if xa >= x_hi_f && xb >= x_hi_f {
 					continue
 				}
-				x_rel0 := (e.x0 + (y_sub0 - e.y0) * e.slope) - x_lo_f
-				step_x := e.slope * row_w_f32
-				x_rel_last := x_rel0 + f32(n_subs - 1) * step_x
-				guard_f := max(f32(1e-3), vw_f * 1e-5)
-				if x_rel0 >= guard_f && x_rel0 <= vw_f - guard_f && x_rel_last >= guard_f && x_rel_last <= vw_f - guard_f {
+				x_rel0 := ((e.x0 + (y_sub0 - e.y0) * e.slope) - x_lo_f) * sx_scale
+				step_x := e.slope * row_w_f32 * sx_scale
+				x_rel_last := x_rel0 + n_subs_m1_f * step_x
+				if x_rel0 >= guard_f && x_rel0 <= max_xr - guard_f && x_rel_last >= guard_f && x_rel_last <= max_xr - guard_f {
 					append(&ds.full_edges, Dense_Full_Edge{
 						x_rel   = x_rel0,
 						step_x  = step_x,
@@ -1203,17 +1225,183 @@ rasterize_compact_page_edges_window :: proc(
 
 		n_full := len(ds.full_edges)
 		n_part := len(ds.part_idx)
+		fx := ds.full_edges.x_rel[:n_full]
+		fs := ds.full_edges.step_x[:n_full]
+		fd := ds.full_edges.dir_bit[:n_full]
+		pidx := ds.part_idx[:n_part]
+
+		if use_dw {
+			need_dw := dw_len * 8
+			if !dw_inited {
+				dw_buf = make([]i32, need_dw, context.allocator)
+				dw_acc_i32 = make([]i32, vw, context.allocator)
+				dw_inited = true
+			}
+			dw_max := dw_len - 1
+			if n_subs == 8 {
+				// Single-pass interleaved [dw_len][8]i32: reads fx/fs/fd ONCE instead of 8x!
+				// guard_f = 0.6 guarantees 0 <= int(xr + 0.5) < dw_len for all 8 subscanlines.
+				mem.zero_slice(dw_buf[:need_dw])
+				w_left_s: [8]i32
+				#unroll for s in 0..<8 {
+					w_left_s[s] = i32(base_w_left)
+				}
+				#no_bounds_check for i in 0..<n_full {
+					xr := fx[i] + 0.5
+					st := fs[i]
+					dl := i32(fd[i] << 1) - 1
+					#unroll for s in 0..<8 {
+						dw_buf[(int(xr) << 3) + s] += dl
+						xr += st
+					}
+				}
+				if n_part > 0 {
+					#no_bounds_check for pi in 0..<n_part {
+						e := page_edges[pidx[pi]]
+						y1 := abs(e.y1_signed)
+						delta := i32(1) if e.y1_signed > 0.0 else i32(-1)
+						#unroll for s in 0..<8 {
+							y_sub := row_y0 + (f32(s) + 0.5) * row_w_f32
+							if e.y0 <= y_sub && y_sub < y1 {
+								xc := e.x0 + (y_sub - e.y0) * e.slope
+								if xc <= x_lo_f {
+									w_left_s[s] += delta
+								} else if xc < x_hi_f {
+									idx := int((xc - x_lo_f) * sx_scale + 0.5)
+									if idx < 0 { idx = 0 } else if idx > dw_max { idx = dw_max }
+									dw_buf[(idx << 3) + s] += delta
+								}
+							}
+						}
+					}
+				}
+
+				w0 := simd.i32x4{w_left_s[0], w_left_s[1], w_left_s[2], w_left_s[3]}
+				w1 := simd.i32x4{w_left_s[4], w_left_s[5], w_left_s[6], w_left_s[7]}
+				ones := simd.i32x4{1, 1, 1, 1}
+				zeros := simd.i32x4{0, 0, 0, 0}
+				inv_tot := f32(1.0) / f32(8 * DW_SX)
+				#no_bounds_check for lpx in 0..<vw {
+					base := (lpx * DW_SX) << 3
+					c0 := zeros
+					c1 := zeros
+					if rule == .Non_Zero {
+						for k in 0..<DW_SX {
+							off := base + (k << 3)
+							d0 := simd.from_slice(simd.i32x4, dw_buf[off : off + 4])
+							d1 := simd.from_slice(simd.i32x4, dw_buf[off + 4 : off + 8])
+							w0 += d0
+							w1 += d1
+							c0 -= transmute(simd.i32x4)simd.lanes_ne(w0, zeros)
+							c1 -= transmute(simd.i32x4)simd.lanes_ne(w1, zeros)
+						}
+						tot_vec := c0 + c1
+						row_out[lpx] = f32(simd.reduce_add_ordered(tot_vec)) * inv_tot
+					} else {
+						for k in 0..<DW_SX {
+							off := base + (k << 3)
+							d0 := simd.from_slice(simd.i32x4, dw_buf[off : off + 4])
+							d1 := simd.from_slice(simd.i32x4, dw_buf[off + 4 : off + 8])
+							w0 += d0
+							w1 += d1
+							c0 += w0 & ones
+							c1 += w1 & ones
+						}
+						tot_vec := c0 + c1
+						row_out[lpx] = f32(simd.reduce_add_ordered(tot_vec)) * inv_tot
+					}
+				}
+				continue
+			}
+
+			// n_subs == 16: two passes of 8 interleaved subscanlines
+			mem.zero_slice(dw_acc_i32)
+			for pass in 0..<2 {
+				s_base := pass * 8
+				mem.zero_slice(dw_buf[:need_dw])
+				w_left_s: [8]i32
+				#unroll for s in 0..<8 {
+					w_left_s[s] = i32(base_w_left)
+				}
+				#no_bounds_check for i in 0..<n_full {
+					st := fs[i]
+					xr := fx[i] + 0.5
+					if pass == 1 {
+						xr += 8.0 * st
+					}
+					dl := i32(fd[i] << 1) - 1
+					#unroll for s in 0..<8 {
+						dw_buf[(int(xr) << 3) + s] += dl
+						xr += st
+					}
+				}
+				if n_part > 0 {
+					#no_bounds_check for pi in 0..<n_part {
+						e := page_edges[pidx[pi]]
+						y1 := abs(e.y1_signed)
+						delta := i32(1) if e.y1_signed > 0.0 else i32(-1)
+						#unroll for s in 0..<8 {
+							y_sub := row_y0 + (f32(s_base + s) + 0.5) * row_w_f32
+							if e.y0 <= y_sub && y_sub < y1 {
+								xc := e.x0 + (y_sub - e.y0) * e.slope
+								if xc <= x_lo_f {
+									w_left_s[s] += delta
+								} else if xc < x_hi_f {
+									idx := int((xc - x_lo_f) * sx_scale + 0.5)
+									if idx < 0 { idx = 0 } else if idx > dw_max { idx = dw_max }
+									dw_buf[(idx << 3) + s] += delta
+								}
+							}
+						}
+					}
+				}
+				w0 := simd.i32x4{w_left_s[0], w_left_s[1], w_left_s[2], w_left_s[3]}
+				w1 := simd.i32x4{w_left_s[4], w_left_s[5], w_left_s[6], w_left_s[7]}
+				ones := simd.i32x4{1, 1, 1, 1}
+				zeros := simd.i32x4{0, 0, 0, 0}
+				#no_bounds_check for lpx in 0..<vw {
+					base := (lpx * DW_SX) << 3
+					c0 := zeros
+					c1 := zeros
+					if rule == .Non_Zero {
+						for k in 0..<DW_SX {
+							off := base + (k << 3)
+							d0 := simd.from_slice(simd.i32x4, dw_buf[off : off + 4])
+							d1 := simd.from_slice(simd.i32x4, dw_buf[off + 4 : off + 8])
+							w0 += d0
+							w1 += d1
+							c0 -= transmute(simd.i32x4)simd.lanes_ne(w0, zeros)
+							c1 -= transmute(simd.i32x4)simd.lanes_ne(w1, zeros)
+						}
+						dw_acc_i32[lpx] += simd.reduce_add_ordered(c0 + c1)
+					} else {
+						for k in 0..<DW_SX {
+							off := base + (k << 3)
+							d0 := simd.from_slice(simd.i32x4, dw_buf[off : off + 4])
+							d1 := simd.from_slice(simd.i32x4, dw_buf[off + 4 : off + 8])
+							w0 += d0
+							w1 += d1
+							c0 += w0 & ones
+							c1 += w1 & ones
+						}
+						dw_acc_i32[lpx] += simd.reduce_add_ordered(c0 + c1)
+					}
+				}
+			}
+			inv_tot := f32(1.0) / f32(n_subs * DW_SX)
+			#no_bounds_check for lpx in 0..<vw {
+				row_out[lpx] = f32(dw_acc_i32[lpx]) * inv_tot
+			}
+			continue
+		}
+
+		mem.zero_slice(acc)
 		max_c := n_full + n_part
 		if cap(ds.cross_packed) < max_c {
 			reserve(&ds.cross_packed, max_c)
 		}
 		resize(&ds.cross_packed, max_c)
 		c_packed := ds.cross_packed[:]
-
-		fx := ds.full_edges.x_rel[:n_full]
-		fs := ds.full_edges.step_x[:n_full]
-		fd := ds.full_edges.dir_bit[:n_full]
-		pidx := ds.part_idx[:n_part]
 
 		cnt_pos := ds.px_cnt_pos[:vw]
 
