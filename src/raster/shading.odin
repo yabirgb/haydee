@@ -268,7 +268,12 @@ eval_tensor_patch_pt :: proc "contextless" (pts: [4][4]gfx.Vec2, u, v: f64) -> g
 }
 
 @(private)
+LATTICE_BLOCK :: 32
+
+@(private)
 Lattice_Row_Index :: struct {
+	block_y:        [][2]f64,
+	blocks:         int,
 	cols:           int,
 	num_rows:       int,
 	bytes_per_vert: int,
@@ -287,6 +292,7 @@ destroy_lattice_row_index :: proc(idx: ^Lattice_Row_Index) {
 	if idx == nil {
 		return
 	}
+	delete(idx.block_y, idx.allocator)
 	delete(idx.row_min_y, idx.allocator)
 	delete(idx.row_max_y, idx.allocator)
 	delete(idx.row_min_x, idx.allocator)
@@ -649,6 +655,13 @@ build_lattice_row_index :: proc(
 	fast_16 := desc.bits_per_coord == 16
 	inv_16 := 1.0 / 65535.0
 	row_bytes := cols * bytes_per_vert
+	// Share vertical bounds for short strips of cells across all bands.
+	// Store the linear term so each band adds exactly its own translation.
+	blocks := (cols-1 + LATTICE_BLOCK-1) / LATTICE_BLOCK
+	block_y: [][2]f64
+	if fast_16 && desc.bits_per_comp == 8 && cols >= 128 && blocks*num_rows <= 1024*1024 {
+		block_y = make([][2]f64, blocks*num_rows, alloc)
+	}
 
 	dx_sum, dy_sum := 0.0, 0.0
 	dx_cnt, dy_cnt := 0, 0
@@ -679,7 +692,18 @@ build_lattice_row_index :: proc(
 				xu := f64((u16(data[off]) << 8) | u16(data[off + 1]))
 				yu := f64((u16(data[off + 2]) << 8) | u16(data[off + 3]))
 				dx := ax * xu + cx * yu + ex
-				dy_v := by * xu + dy * yu + fy
+				linear_y := by * xu + dy * yu
+				dy_v := linear_y + fy
+				if block_y != nil {
+					// The shared vertex at a block boundary belongs to both.
+					if c > 0 {
+						b := &block_y[r*blocks + (c-1)/LATTICE_BLOCK]
+						b[0], b[1] = min(b[0], linear_y), max(b[1], linear_y)
+					}
+					if c % LATTICE_BLOCK == 0 && c < cols-1 {
+						block_y[r*blocks + c/LATTICE_BLOCK] = {linear_y, linear_y}
+					}
+				}
 				if dx < rmnx { rmnx = dx }
 				if dx > rmxx { rmxx = dx }
 				if dy_v < rmny { rmny = dy_v }
@@ -742,6 +766,7 @@ build_lattice_row_index :: proc(
 	avg_dx := (dx_sum / f64(dx_cnt)) if dx_cnt > 0 else 1.0
 	avg_dy := (dy_sum / f64(dy_cnt)) if dy_cnt > 0 else 1.0
 	return Lattice_Row_Index{
+		blocks = blocks, block_y = block_y,
 		cols           = cols,
 		num_rows       = num_rows,
 		bytes_per_vert = bytes_per_vert,
@@ -762,7 +787,7 @@ decode_lattice_row_sampled :: proc(
 	idx: ^Lattice_Row_Index,
 	r: int,
 	col_stride: int,
-	s_cols: int,
+	s_cols, first, end: int,
 	sh_to_dev: gfx.Matrix_2D,
 	band_y0: f64,
 	out_pts: []gfx.Vec2,
@@ -791,7 +816,7 @@ decode_lattice_row_sampled :: proc(
 		}
 		data := desc.stream_data
 		last_col := idx.cols - 1
-		#no_bounds_check for sc in 0..<s_cols {
+		#no_bounds_check for sc in first..<end {
 			col := last_col if (sc == s_cols - 1) else (sc * col_stride)
 			off := row_base + col * bpv
 			xu := f64((u16(data[off]) << 8) | u16(data[off + 1]))
@@ -808,7 +833,7 @@ decode_lattice_row_sampled :: proc(
 		return
 	}
 
-	for sc in 0..<s_cols {
+	for sc in first..<end {
 		col := (idx.cols - 1) if (sc == s_cols - 1) else (sc * col_stride)
 		off := row_base + col * bpv
 		c_dst := out_c[sc * nc : (sc + 1) * nc]
@@ -881,6 +906,8 @@ rasterize_lattice_gouraud_band :: proc(
 	// rasterize_shading_band_win zeroes var_mesh_hit immediately before calling us.
 	// Reverse painter's order lets us skip already-hit pixels and stop early once band is full.
 	remaining := rw * (r_win.y1 - r_win.y0)
+	cached_first, cached_end := 0, 0
+	shift := sh_to_dev.b*desc.decode[0] + sh_to_dev.d*desc.decode[2] + (sh_to_dev.f-band_y0)
 	cached_row := -1
 	r1 := idx.num_rows - 1
 	for r1 > 0 && remaining > 0 {
@@ -900,13 +927,28 @@ rasterize_lattice_gouraud_band :: proc(
 			continue
 		}
 
-		if cached_row != r1 {
-			decode_lattice_row_sampled(desc, idx, r1, col_stride, s_cols, sh_to_dev, band_y0, cur_pts, cur_c)
+		first, end := 0, s_cols
+		if idx.block_y != nil && col_stride == 1 {
+			first, end = s_cols, 0
+			for b in 0..<idx.blocks {
+				a := idx.block_y[r0*idx.blocks+b]
+				z := idx.block_y[r1*idx.blocks+b]
+				if max(a[1], z[1])+shift <= f64(r_win.y0) || min(a[0], z[0])+shift >= f64(r_win.y1) { continue }
+				first = min(first, b*LATTICE_BLOCK)
+				end = min(s_cols, (b+1)*LATTICE_BLOCK+1)
+			}
+			if first >= end {
+				r1 = r0
+				continue
+			}
 		}
-		decode_lattice_row_sampled(desc, idx, r0, col_stride, s_cols, sh_to_dev, band_y0, prev_pts, prev_c)
-		cached_row = r0
+		if cached_row != r1 || first < cached_first || end > cached_end {
+			decode_lattice_row_sampled(desc, idx, r1, col_stride, s_cols, first, end, sh_to_dev, band_y0, cur_pts, cur_c)
+		}
+		decode_lattice_row_sampled(desc, idx, r0, col_stride, s_cols, first, end, sh_to_dev, band_y0, prev_pts, prev_c)
+		cached_row, cached_first, cached_end = r0, first, end
 
-		for sc := s_cols - 2; sc >= 0; sc -= 1 {
+		for sc := end - 2; sc >= first; sc -= 1 {
 			p00 := prev_pts[sc]
 			p01 := prev_pts[sc + 1]
 			p10 := cur_pts[sc]

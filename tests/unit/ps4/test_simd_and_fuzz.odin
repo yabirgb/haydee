@@ -473,3 +473,29 @@ test_cross_branch_constant_merge_and_early_trap_abort :: proc(t: ^testing.T) {
 	testing.expect_value(t, lerrs[2], ps4.Eval_Error.Division_By_Zero)
 	testing.expect_value(t, lerrs[3], ps4.Eval_Error.Domain_Math_Error)
 }
+
+@(test)
+test_escape_disk_matches_scalar_orbit :: proc(t: ^testing.T) {
+	fn := ps4.Compiled_Function{
+		domain = []f64{-2, 2, -2, 2},
+		range = []f64{0, 100, 0, 100, 0, 100},
+		escape_loop = {
+			active = true, max_iters = 80, im_scale = 2, iter_step = 1,
+			escape_r2 = 4, ge_thresh = 80, ge_rgb = {80, 80, 80},
+			epilogue_len = 2, epilogue_ops = {0 = {.Dup, 0}, 1 = {.Dup, 0}},
+		},
+	}
+	input := []f64{0.24, 0, -0.15, 0.18}
+	for k in 0..<4 {
+		fn.escape_loop.abs_re = k%2 != 0
+		if k == 2 { fn.escape_loop.escape_r2 = 0.04 }
+		pair: [6]f64
+		testing.expect_value(t, ps4.escape_loop_eval_batch(&fn, input, pair[:]), ps4.Eval_Error.None)
+		for i in 0..<2 {
+			one: [3]f64
+			testing.expect_value(t, ps4.escape_loop_eval_batch(&fn, input[2*i:2*i+2], one[:]), ps4.Eval_Error.None)
+			for j in 0..<3 { testing.expect_value(t, pair[3*i+j], one[j]) }
+			testing.expect_value(t, one[0], f64(80) if k < 2 else f64(1))
+		}
+	}
+}

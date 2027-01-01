@@ -387,3 +387,32 @@ test_dense_edge_right_boundary_wide_window :: proc(t: ^testing.T) {
 	_, rerr := raster.render_bands_parallel(&fb, cmds, raster.Band_Config{band_height = VH, thread_count = 1, clear_color = {1, 1, 1, 1}})
 	testing.expect_value(t, rerr, raster.Render_Error.None)
 }
+
+@(test)
+test_dense_winding_survivors :: proc(t: ^testing.T) {
+	pb: raster.Path_Builder
+	raster.path_builder_init(&pb)
+	defer raster.path_builder_destroy(&pb)
+	// First two rows use eight interleaved samples. Only one rectangle
+	// survives on row two. Check both winding rules at the transition.
+	for _ in 0..<50_000 { raster.path_rect(&pb, 1, 0, 3, 2) }
+	raster.path_rect(&pb, 6, 0, 2, 3)
+	fb: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb, 10, 4), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+	cmds := []raster.Render_Cmd{{
+		kind = .Fill_Path, path = raster.path_builder_as_path(&pb),
+		ctm = gfx.MATRIX_IDENTITY, color = {0, 0, 0, 1}, blend_mode = .Normal,
+	}}
+	for rule in ([2]raster.Fill_Rule{.Even_Odd, .Non_Zero}) {
+		cmds[0].rule = rule
+		_, err := raster.render_bands_parallel(&fb, cmds, {band_height = 4, thread_count = 1, clear_color = {1, 1, 1, 1}})
+		testing.expect_value(t, err, raster.Render_Error.None)
+		for y in 0..<4 {
+			for x in 0..<10 {
+				black := (y < 3 && x >= 6 && x < 8) || (rule == .Non_Zero && y < 2 && x >= 1 && x < 4)
+				testing.expect_value(t, fb.pixels[y*fb.stride+4*x], u8(0) if black else u8(255))
+			}
+		}
+	}
+}

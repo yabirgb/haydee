@@ -233,6 +233,24 @@ pattern_converged_measure :: proc(
 		return gfx.RGBA_F64{0, 0, 0, 0}
 	}
 
+	// A single solid rectangle in a non-overlapping colored cell
+	// integrates exactly. Keep the recursive evaluator for other cells.
+	if len(pat.cmds) == 1 && pat.paint_type == .Colored && bw_pat <= sx && bh_pat <= sy {
+		cmd := &pat.cmds[0]
+		if cmd.kind == .Fill_Path && cmd.blend_mode == .Normal && !cmd.alpha_is_shape {
+			if rect, ok := is_axis_aligned_rect_path(cmd.path, cmd.ctm); ok {
+				r := gfx.rect_intersect(rect, bbox)
+				col := cmd.color
+				col.a = 0
+				if !gfx.rect_is_empty(r) {
+					col.a = gfx.clamp01(cmd.color.a) * ((r.x1-r.x0)/sx) * ((r.y1-r.y0)/sy)
+				}
+				pattern_cache_store(ctx.cache, eff_id, level, col)
+				return col
+			}
+		}
+	}
+
 	RES :: SUBPIXEL_CELL_SAMPLE_RES
 	cell_mark := virtual.arena_temp_begin(arena)
 	defer virtual.arena_temp_end(cell_mark)
@@ -703,11 +721,14 @@ render_pattern_fill_onto_surface :: proc(
 	defer virtual.arena_temp_end(pat_mark)
 	alloc := virtual.arena_allocator(arena)
 
-	pat_surf, ok_ps := band_surface_alloc(band_w, band_h, true, false, 1.0, .Normal, alloc)
+	// Parent and child tiles can coexist at every nesting depth. Give
+	// each layer just its visible rectangle, using local storage offsets
+	// while keeping tile placement in the original device coordinates.
+	pw, ph := vis_win.x1-vis_win.x0, vis_win.y1-vis_win.y0
+	pat_surf, ok_ps := band_surface_alloc(pw, ph, true, false, 1.0, .Normal, alloc)
 	if !ok_ps {
 		return
 	}
-	band_surface_clear_rgba(&pat_surf, gfx.RGBA_F64{0, 0, 0, 0})
 
 	sub_ctx := ctx^
 	sub_ctx.visited_ids[sub_ctx.depth] = eff_id
@@ -770,13 +791,13 @@ render_pattern_fill_onto_surface :: proc(
 				}
 				avg_px := gfx.RGBA_F32{sr * inv_rx, sg * inv_rx, sb_c * inv_rx, sa * inv_rx}
 				avg_ga := sga * inv_rx
-				d_off := row * band_w
+				d_off := (row-vis_win.y0)*pw - vis_win.x0
 				for px in vis_win.x0..<vis_win.x1 {
 					pat_surf.pixels[d_off + px] = avg_px
 					pat_surf.group_alpha[d_off + px] = avg_ga
 				}
 			}
-			composite_pat_pixels_onto_dst(dst_surf, dst_win, vis_win, pat_surf.pixels, pat_surf.group_alpha, Surf_Window{0, 0, band_w, band_h}, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, alpha, blend_mode)
+			composite_pat_pixels_onto_dst(dst_surf, dst_win, vis_win, pat_surf.pixels, pat_surf.group_alpha, vis_win, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, alpha, blend_mode)
 			return
 		}
 	}
@@ -817,12 +838,12 @@ render_pattern_fill_onto_surface :: proc(
 				avg_px := gfx.RGBA_F32{sr * inv_ry, sg * inv_ry, sb_c * inv_ry, sa * inv_ry}
 				avg_ga := sga * inv_ry
 				for row in vis_win.y0..<vis_win.y1 {
-					idx := row * band_w + px
+					idx := (row-vis_win.y0)*pw + lx
 					pat_surf.pixels[idx] = avg_px
 					pat_surf.group_alpha[idx] = avg_ga
 				}
 			}
-			composite_pat_pixels_onto_dst(dst_surf, dst_win, vis_win, pat_surf.pixels, pat_surf.group_alpha, Surf_Window{0, 0, band_w, band_h}, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, alpha, blend_mode)
+			composite_pat_pixels_onto_dst(dst_surf, dst_win, vis_win, pat_surf.pixels, pat_surf.group_alpha, vis_win, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, alpha, blend_mode)
 			return
 		}
 	}
@@ -928,7 +949,7 @@ render_pattern_fill_onto_surface :: proc(
 						span := ox1 - ox0
 						for row in oy0..<oy1 {
 							src_off := (row - ty0) * cw + (ox0 - tx0)
-							dst_off := row * band_w + ox0
+							dst_off := (row-vis_win.y0)*pw + ox0-vis_win.x0
 							copy(pat_surf.pixels[dst_off : dst_off + span], cell_surf.pixels[src_off : src_off + span])
 							copy(pat_surf.group_alpha[dst_off : dst_off + span], cell_surf.group_alpha[src_off : src_off + span])
 						}
@@ -982,7 +1003,7 @@ render_pattern_fill_onto_surface :: proc(
 					if ok_ts {
 						// Copy current pat_surf content inside [tx0..tx1) x [ty0..ty1) so overlapping tiles blend identically
 						for r in ty0..<ty1 {
-							s_off := r * band_w + tx0
+							s_off := (r-vis_win.y0)*pw + tx0-vis_win.x0
 							d_off := (r - ty0) * tw
 							copy(tile_surf.pixels[d_off : d_off + tw], pat_surf.pixels[s_off : s_off + tw])
 							copy(tile_surf.group_alpha[d_off : d_off + tw], pat_surf.group_alpha[s_off : s_off + tw])
@@ -1003,7 +1024,7 @@ render_pattern_fill_onto_surface :: proc(
 						)
 						for r in ty0..<ty1 {
 							s_off := (r - ty0) * tw
-							d_off := r * band_w + tx0
+							d_off := (r-vis_win.y0)*pw + tx0-vis_win.x0
 							copy(pat_surf.pixels[d_off : d_off + tw], tile_surf.pixels[s_off : s_off + tw])
 							copy(pat_surf.group_alpha[d_off : d_off + tw], tile_surf.group_alpha[s_off : s_off + tw])
 						}
@@ -1029,12 +1050,8 @@ render_pattern_fill_onto_surface :: proc(
 			px_copy, e1 := make([]gfx.RGBA_F32, entry_pixels, ctx.band_memo.allocator)
 			ga_copy, e2 := make([]f32, entry_pixels, ctx.band_memo.allocator)
 			if e1 == nil && e2 == nil {
-				for r in 0..<vh {
-					src_off := (vis_win.y0 + r) * band_w + vis_win.x0
-					dst_off := r * vw
-					copy(px_copy[dst_off : dst_off + vw], pat_surf.pixels[src_off : src_off + vw])
-					copy(ga_copy[dst_off : dst_off + vw], pat_surf.group_alpha[src_off : src_off + vw])
-				}
+				copy(px_copy, pat_surf.pixels)
+				copy(ga_copy, pat_surf.group_alpha)
 				if cap(ctx.band_memo.entries) == 0 {
 					ctx.band_memo.entries = make(map[Band_Pattern_Key]Band_Pattern_Entry, 32, ctx.band_memo.allocator)
 				}
@@ -1058,7 +1075,7 @@ render_pattern_fill_onto_surface :: proc(
 		vis_win,
 		pat_surf.pixels,
 		pat_surf.group_alpha,
-		Surf_Window{0, 0, band_w, band_h},
+		vis_win,
 		shape_cov,
 		band_w,
 		band_h,

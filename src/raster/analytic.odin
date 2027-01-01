@@ -1105,7 +1105,7 @@ rasterize_compact_page_edges_window :: proc(
 	ds.cross_packed = make([dynamic]u32, 0, init_cap, context.allocator)
 	ds.sorted_val   = make([dynamic]u16, 0, init_cap, context.allocator)
 	ds.sort_tmp     = make([dynamic]u16, 0, 2048, context.allocator)
-	ds.full_edges   = make(#soa[dynamic]Dense_Full_Edge, 0, init_cap, context.allocator)
+	ds.full_edges   = make(#soa[dynamic]Dense_Full_Edge, 0, min(init_cap, 4096), context.allocator)
 	ds.part_idx     = make([dynamic]int, 0, 64, context.allocator)
 	ds.px_cnt_pos   = make([]u64, vw, context.allocator)
 	ds.px_meta      = make([]u32, 2 * vw + 1, context.allocator)
@@ -1137,15 +1137,6 @@ rasterize_compact_page_edges_window :: proc(
 		row_out := out_cov[lrow * vw : (lrow + 1) * vw]
 
 		if lrow > 0 {
-			// Expire ended edges in-place
-			i := 0
-			#no_bounds_check for i < len(active_idx) {
-				if abs(page_edges[active_idx[i]].y1_signed) <= row_y0 {
-					unordered_remove(&active_idx, i)
-				} else {
-					i += 1
-				}
-			}
 			// Insert edges starting in this row
 			cur := bucket_head[lrow]
 			#no_bounds_check for cur != -1 {
@@ -1172,7 +1163,16 @@ rasterize_compact_page_edges_window :: proc(
 		max_xr := vw_f * sx_scale
 		guard_f := f32(0.6) if use_dw else max(f32(1e-3), vw_f * 1e-5)
 
-		if cap(ds.full_edges) < n_act {
+		fused := use_dw && n_subs == 8
+		need_dw := dw_len * 8
+		if use_dw && !dw_inited {
+			dw_buf = make([]i32, need_dw, context.allocator)
+			dw_acc_i32 = make([]i32, vw, context.allocator)
+			dw_inited = true
+		}
+		if fused {
+			mem.zero_slice(dw_buf)
+		} else if cap(ds.full_edges) < n_act {
 			reserve(&ds.full_edges, n_act)
 		}
 		clear(&ds.full_edges)
@@ -1181,11 +1181,18 @@ rasterize_compact_page_edges_window :: proc(
 		y_sub0 := row_y0 + 0.5 * row_w_f32
 		n_subs_m1_f := f32(n_subs - 1)
 
+		// Keep survivors in the same index array while the edge is hot.
+		// Expiration at the next row must precede all horizontal culling.
+		survivors := 0
 		act_slice := active_idx[:n_act]
 		#no_bounds_check for ai in 0..<n_act {
 			ei := act_slice[ai]
 			e := page_edges[ei]
 			y1 := abs(e.y1_signed)
+			if y1 > row_y1 {
+				act_slice[survivors] = ei
+				survivors += 1
+			}
 			dir_pos := e.y1_signed > 0.0
 			if e.y0 <= row_y0 && y1 >= row_y1 {
 				xa := e.x0 + (row_y0 - e.y0) * e.slope
@@ -1201,6 +1208,17 @@ rasterize_compact_page_edges_window :: proc(
 				step_x := e.slope * row_w_f32 * sx_scale
 				x_rel_last := x_rel0 + n_subs_m1_f * step_x
 				if x_rel0 >= guard_f && x_rel0 <= max_xr - guard_f && x_rel_last >= guard_f && x_rel_last <= max_xr - guard_f {
+					if fused {
+						// Integer winding sums commute. Emit all eight crossings
+						// without a second pass through a per-row edge array.
+						xr := x_rel0 + 0.5
+						delta := i32(1) if dir_pos else i32(-1)
+						#unroll for sub in 0..<8 {
+							dw_buf[(int(xr) << 3) + sub] += delta
+							xr += step_x
+						}
+						continue
+					}
 					append(&ds.full_edges, Dense_Full_Edge{
 						x_rel   = x_rel0,
 						step_x  = step_x,
@@ -1223,6 +1241,7 @@ rasterize_compact_page_edges_window :: proc(
 			append(&ds.part_idx, int(ei))
 		}
 
+		resize(&active_idx, survivors)
 		n_full := len(ds.full_edges)
 		n_part := len(ds.part_idx)
 		fx := ds.full_edges.x_rel[:n_full]
@@ -1231,29 +1250,11 @@ rasterize_compact_page_edges_window :: proc(
 		pidx := ds.part_idx[:n_part]
 
 		if use_dw {
-			need_dw := dw_len * 8
-			if !dw_inited {
-				dw_buf = make([]i32, need_dw, context.allocator)
-				dw_acc_i32 = make([]i32, vw, context.allocator)
-				dw_inited = true
-			}
 			dw_max := dw_len - 1
 			if n_subs == 8 {
-				// Single-pass interleaved [dw_len][8]i32: reads fx/fs/fd ONCE instead of 8x!
-				// guard_f = 0.6 guarantees 0 <= int(xr + 0.5) < dw_len for all 8 subscanlines.
-				mem.zero_slice(dw_buf[:need_dw])
 				w_left_s: [8]i32
 				#unroll for s in 0..<8 {
 					w_left_s[s] = i32(base_w_left)
-				}
-				#no_bounds_check for i in 0..<n_full {
-					xr := fx[i] + 0.5
-					st := fs[i]
-					dl := i32(fd[i] << 1) - 1
-					#unroll for s in 0..<8 {
-						dw_buf[(int(xr) << 3) + s] += dl
-						xr += st
-					}
 				}
 				if n_part > 0 {
 					#no_bounds_check for pi in 0..<n_part {

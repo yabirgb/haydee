@@ -871,6 +871,13 @@ escape_loop_eval_batch :: proc(
 		return .None
 	}
 
+	// For |im_scale| <= 2 the quadratic term has norm <= |z|²,
+	// including the reflected real component. Thus |z| <= 1/2 and
+	// |c| < 1/4 imply an invariant disk. Leave ample rounding margin
+	// and only skip exactly representable integer iteration counts.
+	disk := max_iters > 0 && max_iters <= 1<<30 && esc_r2 > 0.25 && abs(im_scale) <= 2 &&
+	        ep.init_zx*ep.init_zx + ep.init_zy*ep.init_zy < 0.249999999999 &&
+	        ep.init_iter == 0 && iter_step == 1
 	i := 0
 	for i + 1 < n_samples {
 		cx0 := inputs[i * 2]; cy0 := inputs[i * 2 + 1]
@@ -890,7 +897,9 @@ escape_loop_eval_batch :: proc(
 			if cy1 < d2 { cy1 = d2 } else if cy1 > d3 { cy1 = d3 }
 		}
 		iter0, iter1: f64
-		if abs_re {
+		if disk && cx0*cx0 + cy0*cy0 < 0.062499999999 && cx1*cx1 + cy1*cy1 < 0.062499999999 {
+			iter0, iter1 = f64(max_iters), f64(max_iters)
+		} else if abs_re {
 			iter0, iter1 = escape_loop_step_pair(cx0, cy0, cx1, cy1, ep.init_zx, ep.init_zy, ep.init_iter, iter_step, esc_r2, im_scale, max_iters, true)
 		} else {
 			iter0, iter1 = escape_loop_step_pair(cx0, cy0, cx1, cy1, ep.init_zx, ep.init_zy, ep.init_iter, iter_step, esc_r2, im_scale, max_iters, false)
