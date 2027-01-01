@@ -171,7 +171,7 @@ Para integrarse de forma limpia en `devruso-php-caca/pdf-arena`, el binario `hay
   ```
 * **Salida estándar (líneas JSON con `fflush` inmediato, tiempos de reloj monotónico con `time.tick_now()`):**
   ```json
-  {"paso":"motor","nombre":"Haydee","version":"0.4.1"}
+  {"paso":"motor","nombre":"Haydee","version":"0.4.2"}
   {"paso":"abrir","s":0.002100,"paginas":1000000}
   {"paso":"pagina","n":1,"s":0.014500,"pt":[612.000,792.000],"px":[773,1000]}
   ```

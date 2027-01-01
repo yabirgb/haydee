@@ -15,7 +15,7 @@ import perc "../perceptual"
 import raster "../raster"
 import sem "../semantic"
 
-HAYDEE_VERSION :: "0.4.1"
+HAYDEE_VERSION :: "0.4.2"
 
 // Optional hook allowing src/engine to supply extracted Text_Spans, Vector_Rules, and Image_Regions
 // for untagged PDFs (or MCID-tagged spans when StructTreeRoot is present).
