@@ -940,8 +940,9 @@ test_objstm_pinning_under_tiny_eviction_budget :: proc(t: ^testing.T) {
 		pdf.free_page_info(&p)
 	}
 	// Prove continuous LRU eviction ran while root remained pinned (at most 1-2 cached entries remain unpinned).
+	// Note: jumping to KIDS-1 now uses backward /Kids scanning, so it touches O(1) ObjStms instead of all KIDS.
 	testing.expect(t, len(doc.objstm_cache) <= 2)
-	testing.expect(t, doc.objstm_clock >= 48)
+	testing.expect(t, doc.objstm_clock >= 24)
 	for entry in doc.objstm_cache {
 		testing.expect_value(t, entry.pin_count, 0)
 	}

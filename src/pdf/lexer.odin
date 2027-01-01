@@ -102,6 +102,33 @@ lexer_peek_byte_at :: #force_inline proc(l: ^Lexer, offset: i64) -> (u8, bool) {
 
 // Skip PDF whitespace and % comments until next token or limit.
 lexer_skip_ws_and_comments :: proc(l: ^Lexer) {
+	if l.src.kind == .Slice {
+		data := l.src.data
+		pos := int(l.pos)
+		lim := int(min(l.limit, l.src.size))
+		#no_bounds_check for pos < lim {
+			b := data[pos]
+			if b == 0x20 || b == 0x0A || b == 0x0D || b == 0x09 || b == 0x0C || b == 0x00 {
+				pos += 1
+				continue
+			}
+			if b == '%' {
+				pos += 1
+				for pos < lim {
+					cb := data[pos]
+					pos += 1
+					if cb == '\r' || cb == '\n' {
+						break
+					}
+				}
+				continue
+			}
+			l.pos = i64(pos)
+			return
+		}
+		l.pos = i64(pos)
+		return
+	}
 	for l.pos < l.limit {
 		b, ok := source_read_byte(l.src, l.pos)
 		if !ok {
@@ -761,6 +788,24 @@ lexer_skip_value :: proc(l: ^Lexer, max_depth: int = MAX_CONTAINER_DEPTH) -> Err
 
 @(private)
 skip_regular_token :: proc(l: ^Lexer) -> Error {
+	if l.src.kind == .Slice {
+		data := l.src.data
+		pos := int(l.pos)
+		start := pos
+		lim := int(min(l.limit, l.src.size))
+		#no_bounds_check for pos < lim {
+			b := data[pos]
+			if is_pdf_whitespace(b) || is_pdf_delimiter(b) {
+				break
+			}
+			pos += 1
+		}
+		l.pos = i64(pos)
+		if pos == start {
+			return .Malformed_Object
+		}
+		return .None
+	}
 	count := 0
 	for l.pos < l.limit {
 		b, ok := lexer_peek_byte(l)
@@ -922,6 +967,49 @@ lexer_dict_find_value_offset :: proc(l: ^Lexer, target_key: string, max_depth: i
 @(private)
 lex_name_into_stack :: proc(l: ^Lexer, dst: []u8) -> (string, Error) {
 	l.pos += 1 // skip '/'
+	if l.src.kind == .Slice {
+		data := l.src.data
+		pos := int(l.pos)
+		lim := int(min(l.limit, l.src.size))
+		n := 0
+		dst_len := len(dst)
+		#no_bounds_check for pos < lim {
+			b := data[pos]
+			if !is_pdf_regular(b) {
+				break
+			}
+			if n >= dst_len {
+				l.pos = i64(pos)
+				return "", .Malformed_Name
+			}
+			if b == '#' {
+				if pos + 2 >= lim {
+					l.pos = i64(pos)
+					return "", .Malformed_Name
+				}
+				v1, hv1 := hex_val(data[pos + 1])
+				v2, hv2 := hex_val(data[pos + 2])
+				if !hv1 || !hv2 {
+					l.pos = i64(pos)
+					return "", .Malformed_Name
+				}
+				decoded := (v1 << 4) | v2
+				if decoded == 0 {
+					l.pos = i64(pos)
+					return "", .Malformed_Name
+				}
+				dst[n] = decoded
+				n += 1
+				pos += 3
+				continue
+			}
+			dst[n] = b
+			n += 1
+			pos += 1
+		}
+		l.pos = i64(pos)
+		return string(dst[:n]), .None
+	}
 	n := 0
 	for l.pos < l.limit {
 		b, ok := lexer_peek_byte(l)

@@ -108,6 +108,39 @@ step_page_tree :: proc(
 		}
 		var_kids: [PAGE_SMALL_KIDS_CAP]Obj_Ref = node.small_kids
 
+		// When targeting the second half of a /Pages node, walk backwards from the last kid
+		// so jumps near the end (e.g. last page of a 1M-page tree) touch O(1) ObjStms.
+		if rem_idx >= node.count / 2 {
+			rem_from_end := node.count - 1 - rem_idx
+			cum_end: i64 = 0
+			for i := kids_len - 1; i >= 0; i -= 1 {
+				kid := var_kids[i]
+				c_cnt: i64
+				if i == 0 {
+					first_node, fnerr := load_pages_node(doc, kid)
+					if fnerr != .None {
+						return {}, 0, false, {}, fnerr
+					}
+					c_cnt = first_node.count
+				} else {
+					_, c_cnt_p, herr := peek_pages_node_header(doc, kid)
+					if herr != .None {
+						return {}, 0, false, {}, herr
+					}
+					c_cnt = c_cnt_p
+				}
+				next_cum, ok_add := checked_add_i64(cum_end, c_cnt)
+				if !ok_add {
+					return {}, 0, false, {}, .Integer_Overflow
+				}
+				if rem_from_end < next_cum {
+					return kid, c_cnt - 1 - (rem_from_end - cum_end), false, attrs, .None
+				}
+				cum_end = next_cum
+			}
+			return {}, 0, false, {}, .Invalid_Page_Tree
+		}
+
 		cum: i64 = 0
 		for i := 0; i < kids_len; i += 1 {
 			kid := var_kids[i]
@@ -179,6 +212,14 @@ step_page_tree :: proc(
 	}
 	defer if wide_in_stm {
 		objstm_unpin(doc, wide_stm_num)
+	}
+
+	// Fast exact backward scan for wide /Kids arrays when targeting the second half
+	// and no close forward checkpoint exists (no comments allowed; transparent fallback to forward lexer).
+	if rem_idx >= node.count / 2 && (start_byte_off < 0 || (node.count - 1 - rem_idx) < (rem_idx - cum)) {
+		if kid_ref, kid_rem, ok_bw := try_step_wide_kids_backward(doc, var_src, wide_off, wide_end, node.count - 1 - rem_idx); ok_bw {
+			return kid_ref, kid_rem, false, attrs, .None
+		}
 	}
 
 	kl: Lexer
@@ -256,6 +297,182 @@ step_page_tree :: proc(
 	}
 
 	return {}, 0, false, {}, .Invalid_Page_Tree
+}
+
+@(private)
+is_pdf_ws_byte :: #force_inline proc "contextless" (b: u8) -> bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f' || b == 0
+}
+
+// try_step_wide_kids_backward scans a comment-free /Kids [ num gen R ... ] array
+// from its closing ']' right-to-left so jumps to pages in the second half avoid
+// reading and decompressing preceding ObjStms. Returns ok=false on any comment or
+// unexpected token so the caller falls back transparently to the forward lexer.
+@(private)
+try_step_wide_kids_backward :: proc(
+	doc: ^Document,
+	src: ^Source,
+	wide_off, wide_end: i64,
+	rem_from_end: i64,
+) -> (kid_ref: Obj_Ref, kid_rem: i64, ok: bool) {
+	span := wide_end - wide_off
+	if span <= 2 || span > 64 * 1024 * 1024 {
+		return {}, 0, false
+	}
+
+	// Locate '[' and matching ']' in a single linear byte scan, aborting on '%' comments.
+	buf_size :: 65536
+	chunk: [buf_size]u8 = ---
+	pos := wide_off
+	open_pos: i64 = -1
+	close_pos: i64 = -1
+	for pos < wide_end {
+		want := int(min(i64(buf_size), wide_end - pos))
+		got, serr := source_read_at(src, pos, chunk[:want])
+		if serr != .None || got <= 0 {
+			return {}, 0, false
+		}
+		for i := 0; i < got; i += 1 {
+			b := chunk[i]
+			if b == '%' {
+				return {}, 0, false
+			}
+			if open_pos < 0 {
+				if is_pdf_ws_byte(b) {
+					continue
+				}
+				if b != '[' {
+					return {}, 0, false
+				}
+				open_pos = pos + i64(i)
+			} else if b == ']' {
+				close_pos = pos + i64(i)
+				break
+			}
+		}
+		if close_pos >= 0 {
+			break
+		}
+		pos += i64(got)
+	}
+	if open_pos < 0 || close_pos <= open_pos {
+		return {}, 0, false
+	}
+
+	// Walk right-to-left over "num gen R" triples inside (open_pos, close_pos).
+	cur := close_pos
+	win_start: i64 = 0
+	win_end: i64 = 0
+	win_buf: [buf_size]u8 = ---
+
+	read_byte_rev :: proc(src: ^Source, min_pos: i64, cur: ^i64, win_start, win_end: ^i64, win_buf: ^[buf_size]u8) -> (u8, bool) {
+		if cur^ <= min_pos {
+			return 0, false
+		}
+		p := cur^ - 1
+		if p < win_start^ || p >= win_end^ {
+			s := max(min_pos, p + 1 - i64(buf_size))
+			want := int(p + 1 - s)
+			got, serr := source_read_at(src, s, win_buf[:want])
+			if serr != .None || got != want {
+				return 0, false
+			}
+			win_start^ = s
+			win_end^ = p + 1
+		}
+		cur^ = p
+		return win_buf[p - win_start^], true
+	}
+
+	skip_ws_rev :: proc(src: ^Source, min_pos: i64, cur: ^i64, win_start, win_end: ^i64, win_buf: ^[buf_size]u8) -> (u8, bool) {
+		for {
+			b, bok := read_byte_rev(src, min_pos, cur, win_start, win_end, win_buf)
+			if !bok {
+				return 0, false
+			}
+			if !is_pdf_ws_byte(b) {
+				return b, true
+			}
+		}
+	}
+
+	read_uint_rev :: proc(src: ^Source, min_pos: i64, cur: ^i64, win_start, win_end: ^i64, win_buf: ^[buf_size]u8, first_b: u8, max_val: i64) -> (i64, bool) {
+		if first_b < '0' || first_b > '9' {
+			return 0, false
+		}
+		val := i64(first_b - '0')
+		mul: i64 = 10
+		digits := 1
+		for {
+			b, bok := read_byte_rev(src, min_pos, cur, win_start, win_end, win_buf)
+			if !bok {
+				break
+			}
+			if b >= '0' && b <= '9' {
+				if digits >= 18 {
+					return 0, false
+				}
+				val += i64(b - '0') * mul
+				if val > max_val {
+					return 0, false
+				}
+				mul *= 10
+				digits += 1
+			} else if is_pdf_ws_byte(b) {
+				break
+			} else {
+				return 0, false
+			}
+		}
+		return val, true
+	}
+
+	min_pos := open_pos + 1
+	cum_end: i64 = 0
+	for {
+		b, bok := skip_ws_rev(src, min_pos, &cur, &win_start, &win_end, &win_buf)
+		if !bok {
+			break
+		}
+		if b != 'R' {
+			return {}, 0, false
+		}
+		b_ws, ok_ws := read_byte_rev(src, min_pos, &cur, &win_start, &win_end, &win_buf)
+		if !ok_ws || !is_pdf_ws_byte(b_ws) {
+			return {}, 0, false
+		}
+		b_gen, ok_g := skip_ws_rev(src, min_pos, &cur, &win_start, &win_end, &win_buf)
+		if !ok_g {
+			return {}, 0, false
+		}
+		gen_val, ok_gv := read_uint_rev(src, min_pos, &cur, &win_start, &win_end, &win_buf, b_gen, 65535)
+		if !ok_gv {
+			return {}, 0, false
+		}
+		b_num, ok_n := skip_ws_rev(src, min_pos, &cur, &win_start, &win_end, &win_buf)
+		if !ok_n {
+			return {}, 0, false
+		}
+		num_val, ok_nv := read_uint_rev(src, min_pos, &cur, &win_start, &win_end, &win_buf, b_num, i64(max(u32)))
+		if !ok_nv {
+			return {}, 0, false
+		}
+
+		ref := Obj_Ref{num = u32(num_val), gen = u16(gen_val)}
+		_, c_cnt, herr := peek_pages_node_header(doc, ref)
+		if herr != .None {
+			return {}, 0, false
+		}
+		next_cum, ok_add := checked_add_i64(cum_end, c_cnt)
+		if !ok_add {
+			return {}, 0, false
+		}
+		if rem_from_end < next_cum {
+			return ref, c_cnt - 1 - (rem_from_end - cum_end), true
+		}
+		cum_end = next_cum
+	}
+	return {}, 0, false
 }
 
 // get_page resolves page `page_index` (0-based) iteratively using Brent's cycle detection
