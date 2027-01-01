@@ -324,6 +324,8 @@ rasterize_mesh_tri_dev_into_win :: proc(
 	out_hit: []bool,
 	batch_scratch: ^rawptr,
 	scratch_alloc: mem.Allocator,
+	skip_hit := false,
+	remaining: ^int = nil,
 ) {
 	dp0, dp1, dp2 := dp0_in, dp1_in, dp2_in
 	c0, c1, c2 := c0_in, c1_in, c2_in
@@ -363,6 +365,93 @@ rasterize_mesh_tri_dev_into_win :: proc(
 	w1_row := edge_fn(dp2, dp0, p_start)
 	w2_row := edge_fn(dp0, dp1, p_start)
 
+	// Fast exact path for direct DeviceRGB / DeviceGray shading without transfer function:
+	// interpolate RGB(A) incrementally in registers and skip eval_shading_components + convert_color_depth.
+	fast_rgb := desc.fn == nil && desc.batch_fn == nil && desc.color_space != nil &&
+	            desc.color_space.kind == .Device_RGB && n_stream_comps >= 3
+	fast_gray := !fast_rgb && desc.fn == nil && desc.batch_fn == nil && desc.color_space != nil &&
+	             desc.color_space.kind == .Device_Gray && n_stream_comps >= 1
+	if fast_rgb {
+		a_f32 := f32(gfx.clamp01(alpha))
+		c0r, c0g, c0b := c0[0], c0[1], c0[2]
+		c1r, c1g, c1b := c1[0], c1[1], c1[2]
+		c2r, c2g, c2b := c2[0], c2[1], c2[2]
+		inv_a32 := f32(inv_area)
+		w0_dx32, w1_dx32, w2_dx32 := f32(dw0_dx), f32(dw1_dx), f32(dw2_dx)
+		w0_dy32, w1_dy32, w2_dy32 := f32(dw0_dy), f32(dw1_dy), f32(dw2_dy)
+		w0_r32, w1_r32, w2_r32 := f32(w0_row), f32(w1_row), f32(w2_row)
+		r_dx := f32((c0r * dw0_dx + c1r * dw1_dx + c2r * dw2_dx) * inv_area)
+		g_dx := f32((c0g * dw0_dx + c1g * dw1_dx + c2g * dw2_dx) * inv_area)
+		b_dx := f32((c0b * dw0_dx + c1b * dw1_dx + c2b * dw2_dx) * inv_area)
+		r_dy := f32((c0r * dw0_dy + c1r * dw1_dy + c2r * dw2_dy) * inv_area)
+		g_dy := f32((c0g * dw0_dy + c1g * dw1_dy + c2g * dw2_dy) * inv_area)
+		b_dy := f32((c0b * dw0_dy + c1b * dw1_dy + c2b * dw2_dy) * inv_area)
+		r_row := f32(c0r * w0_row + c1r * w1_row + c2r * w2_row) * inv_a32
+		g_row := f32(c0g * w0_row + c1g * w1_row + c2g * w2_row) * inv_a32
+		b_row := f32(c0b * w0_row + c1b * w1_row + c2b * w2_row) * inv_a32
+		#no_bounds_check for row in min_y..<max_y {
+			w0, w1, w2 := w0_r32, w1_r32, w2_r32
+			rv, gv, bv := r_row, g_row, b_row
+			row_off := (row - r_win.y0) * rw - r_win.x0
+			for px in min_x..<max_x {
+				ok0 := (w0 >= 0.0) if tl0 else (w0 > 0.0)
+				ok1 := (w1 >= 0.0) if tl1 else (w1 > 0.0)
+				ok2 := (w2 >= 0.0) if tl2 else (w2 > 0.0)
+				if ok0 && ok1 && ok2 {
+					m_idx := row_off + px
+					if !skip_hit || !out_hit[m_idx] {
+						rc := rv; if rc < 0.0 { rc = 0.0 } else if rc > 1.0 { rc = 1.0 }
+						gc := gv; if gc < 0.0 { gc = 0.0 } else if gc > 1.0 { gc = 1.0 }
+						bc := bv; if bc < 0.0 { bc = 0.0 } else if bc > 1.0 { bc = 1.0 }
+						if !out_hit[m_idx] && remaining != nil {
+							remaining^ -= 1
+						}
+						out_rgb[m_idx] = gfx.RGBA_F32{rc, gc, bc, a_f32}
+						out_hit[m_idx] = true
+					}
+				}
+				w0 += w0_dx32; w1 += w1_dx32; w2 += w2_dx32
+				rv += r_dx;    gv += g_dx;    bv += b_dx
+			}
+			w0_r32 += w0_dy32; w1_r32 += w1_dy32; w2_r32 += w2_dy32
+			r_row  += r_dy;    g_row  += g_dy;    b_row  += b_dy
+		}
+		return
+	}
+	if fast_gray {
+		a_f32 := f32(gfx.clamp01(alpha))
+		c0g, c1g, c2g := c0[0], c1[0], c2[0]
+		g_dx := (c0g * dw0_dx + c1g * dw1_dx + c2g * dw2_dx) * inv_area
+		g_dy := (c0g * dw0_dy + c1g * dw1_dy + c2g * dw2_dy) * inv_area
+		g_row := (c0g * w0_row + c1g * w1_row + c2g * w2_row) * inv_area
+		#no_bounds_check for row in min_y..<max_y {
+			w0, w1, w2 := w0_row, w1_row, w2_row
+			gv := g_row
+			row_off := (row - r_win.y0) * rw - r_win.x0
+			for px in min_x..<max_x {
+				ok0 := (w0 >= 0.0) if tl0 else (w0 > 0.0)
+				ok1 := (w1 >= 0.0) if tl1 else (w1 > 0.0)
+				ok2 := (w2 >= 0.0) if tl2 else (w2 > 0.0)
+				if ok0 && ok1 && ok2 {
+					m_idx := row_off + px
+					if !skip_hit || !out_hit[m_idx] {
+						gc := f32(gfx.clamp01(gv))
+						if !out_hit[m_idx] && remaining != nil {
+							remaining^ -= 1
+						}
+						out_rgb[m_idx] = gfx.RGBA_F32{gc, gc, gc, a_f32}
+						out_hit[m_idx] = true
+					}
+				}
+				w0 += dw0_dx; w1 += dw1_dx; w2 += dw2_dx
+				gv += g_dx
+			}
+			w0_row += dw0_dy; w1_row += dw1_dy; w2_row += dw2_dy
+			g_row  += g_dy
+		}
+		return
+	}
+
 	for row in min_y..<max_y {
 		w0 := w0_row
 		w1 := w1_row
@@ -373,17 +462,22 @@ rasterize_mesh_tri_dev_into_win :: proc(
 			ok1 := (w1 >= 0.0) if tl1 else (w1 > 0.0)
 			ok2 := (w2 >= 0.0) if tl2 else (w2 > 0.0)
 			if ok0 && ok1 && ok2 {
-				l0 := w0 * inv_area
-				l1 := w1 * inv_area
-				l2 := w2 * inv_area
-				interp: [gfx.MAX_COLOR_COMPONENTS]f64
-				for k in 0..<n_stream_comps {
-					interp[k] = l0 * c0[k] + l1 * c1[k] + l2 * c2[k]
-				}
-				c_out := eval_shading_components(desc, interp[:], n_stream_comps, alpha, batch_scratch, scratch_alloc)
 				m_idx := row_off + px
-				out_rgb[m_idx] = gfx.RGBA_F32{f32(c_out.r), f32(c_out.g), f32(c_out.b), f32(c_out.a)}
-				out_hit[m_idx] = true
+				if !skip_hit || !out_hit[m_idx] {
+					l0 := w0 * inv_area
+					l1 := w1 * inv_area
+					l2 := w2 * inv_area
+					interp: [gfx.MAX_COLOR_COMPONENTS]f64
+					for k in 0..<n_stream_comps {
+						interp[k] = l0 * c0[k] + l1 * c1[k] + l2 * c2[k]
+					}
+					c_out := eval_shading_components(desc, interp[:], n_stream_comps, alpha, batch_scratch, scratch_alloc)
+					if !out_hit[m_idx] && remaining != nil {
+						remaining^ -= 1
+					}
+					out_rgb[m_idx] = gfx.RGBA_F32{f32(c_out.r), f32(c_out.g), f32(c_out.b), f32(c_out.a)}
+					out_hit[m_idx] = true
+				}
 			}
 			w0 += dw0_dx
 			w1 += dw1_dx
@@ -682,6 +776,13 @@ decode_lattice_row_sampled :: proc(
 	y0_d, y_step_d := desc.decode[2], (desc.decode[3] - desc.decode[2]) * (1.0 / 65535.0)
 
 	if fast_16_8 {
+		// Pre-compose decode range + sh_to_dev affine matrix once per row.
+		ax := sh_to_dev.a * x_step_d
+		cx := sh_to_dev.c * y_step_d
+		ex := sh_to_dev.a * x0_d + sh_to_dev.c * y0_d + sh_to_dev.e
+		by := sh_to_dev.b * x_step_d
+		dy := sh_to_dev.d * y_step_d
+		fy := sh_to_dev.b * x0_d + sh_to_dev.d * y0_d + (sh_to_dev.f - band_y0)
 		c0_d: [gfx.MAX_COLOR_COMPONENTS]f64 = ---
 		c_step: [gfx.MAX_COLOR_COMPONENTS]f64 = ---
 		for k in 0..<nc {
@@ -690,17 +791,14 @@ decode_lattice_row_sampled :: proc(
 		}
 		data := desc.stream_data
 		last_col := idx.cols - 1
-		ma, mb, mc, md, me, mf := sh_to_dev.a, sh_to_dev.b, sh_to_dev.c, sh_to_dev.d, sh_to_dev.e, sh_to_dev.f - band_y0
 		#no_bounds_check for sc in 0..<s_cols {
 			col := last_col if (sc == s_cols - 1) else (sc * col_stride)
 			off := row_base + col * bpv
-			xu := (u16(data[off]) << 8) | u16(data[off + 1])
-			yu := (u16(data[off + 2]) << 8) | u16(data[off + 3])
-			sx := x0_d + f64(xu) * x_step_d
-			sy := y0_d + f64(yu) * y_step_d
+			xu := f64((u16(data[off]) << 8) | u16(data[off + 1]))
+			yu := f64((u16(data[off + 2]) << 8) | u16(data[off + 3]))
 			out_pts[sc] = {
-				ma * sx + mc * sy + me,
-				mb * sx + md * sy + mf,
+				ax * xu + cx * yu + ex,
+				by * xu + dy * yu + fy,
 			}
 			c_base := sc * nc
 			for k in 0..<nc {
@@ -743,11 +841,13 @@ rasterize_lattice_gouraud_band :: proc(
 ) {
 	col_stride := 1
 	row_stride := 1
-	if idx.avg_dx_px > 0.0 && idx.avg_dx_px < 0.5 && idx.cols > 4 {
-		col_stride = clamp(int(math.floor(0.5 / idx.avg_dx_px)), 1, max(idx.cols / 4, 1))
+	// Keep sampled mesh pitch ~<= 1.0 px (preserves full visual fidelity on dense 3000x3000 lattices
+	// without decoding/rasterizing 4x-9x redundant sub-pixel triangles per pixel).
+	if idx.avg_dx_px > 0.0 && idx.avg_dx_px < 0.7 && idx.cols > 4 {
+		col_stride = clamp(int(math.round(1.0 / idx.avg_dx_px)), 1, max(idx.cols / 4, 1))
 	}
-	if idx.avg_dy_px > 0.0 && idx.avg_dy_px < 0.5 && idx.num_rows > 4 {
-		row_stride = clamp(int(math.floor(0.5 / idx.avg_dy_px)), 1, max(idx.num_rows / 4, 1))
+	if idx.avg_dy_px > 0.0 && idx.avg_dy_px < 0.7 && idx.num_rows > 4 {
+		row_stride = clamp(int(math.round(1.0 / idx.avg_dy_px)), 1, max(idx.num_rows / 4, 1))
 	}
 
 	s_cols := (idx.cols - 1 + col_stride - 1) / col_stride + 1
@@ -777,10 +877,14 @@ rasterize_lattice_gouraud_band :: proc(
 	dev_y0 := band_y0 + f64(r_win.y0)
 	dev_y1 := band_y0 + f64(r_win.y1)
 
+	// Wait — reverse painter's order is ONLY safe if out_hit starts all false for this shading!
+	// rasterize_shading_band_win zeroes var_mesh_hit immediately before calling us.
+	// Reverse painter's order lets us skip already-hit pixels and stop early once band is full.
+	remaining := rw * (r_win.y1 - r_win.y0)
 	cached_row := -1
-	r0 := 0
-	for r0 < idx.num_rows - 1 {
-		r1 := min(r0 + row_stride, idx.num_rows - 1)
+	r1 := idx.num_rows - 1
+	for r1 > 0 && remaining > 0 {
+		r0 := max(r1 - row_stride, 0)
 		p_min_y := f64(idx.row_min_y[r0])
 		p_max_y := f64(idx.row_max_y[r0])
 		p_min_x := f64(idx.row_min_x[r0])
@@ -792,17 +896,17 @@ rasterize_lattice_gouraud_band :: proc(
 			p_max_x = max(p_max_x, f64(idx.row_max_x[rk]))
 		}
 		if p_max_y < dev_y0 || p_min_y > dev_y1 || p_max_x < dev_x0 || p_min_x > dev_x1 {
-			r0 = r1
+			r1 = r0
 			continue
 		}
 
-		if cached_row != r0 {
-			decode_lattice_row_sampled(desc, idx, r0, col_stride, s_cols, sh_to_dev, band_y0, prev_pts, prev_c)
+		if cached_row != r1 {
+			decode_lattice_row_sampled(desc, idx, r1, col_stride, s_cols, sh_to_dev, band_y0, cur_pts, cur_c)
 		}
-		decode_lattice_row_sampled(desc, idx, r1, col_stride, s_cols, sh_to_dev, band_y0, cur_pts, cur_c)
-		cached_row = r1
+		decode_lattice_row_sampled(desc, idx, r0, col_stride, s_cols, sh_to_dev, band_y0, prev_pts, prev_c)
+		cached_row = r0
 
-		for sc in 0..<(s_cols - 1) {
+		for sc := s_cols - 2; sc >= 0; sc -= 1 {
 			p00 := prev_pts[sc]
 			p01 := prev_pts[sc + 1]
 			p10 := cur_pts[sc]
@@ -821,13 +925,13 @@ rasterize_lattice_gouraud_band :: proc(
 			c10 := cur_c[sc * nc : (sc + 1) * nc]
 			c11 := cur_c[(sc + 1) * nc : (sc + 2) * nc]
 
-			rasterize_mesh_tri_dev_into_win(p00, p01, p10, c00, c01, c10, desc, nc, alpha, r_win, rw, out_rgb, out_hit, batch_scratch, scratch_alloc)
-			rasterize_mesh_tri_dev_into_win(p01, p11, p10, c01, c11, c10, desc, nc, alpha, r_win, rw, out_rgb, out_hit, batch_scratch, scratch_alloc)
+			rasterize_mesh_tri_dev_into_win(p01, p11, p10, c01, c11, c10, desc, nc, alpha, r_win, rw, out_rgb, out_hit, batch_scratch, scratch_alloc, true, &remaining)
+			rasterize_mesh_tri_dev_into_win(p00, p01, p10, c00, c01, c10, desc, nc, alpha, r_win, rw, out_rgb, out_hit, batch_scratch, scratch_alloc, true, &remaining)
 		}
 
 		prev_pts, cur_pts = cur_pts, prev_pts
 		prev_c, cur_c = cur_c, prev_c
-		r0 = r1
+		r1 = r0
 	}
 }
 
