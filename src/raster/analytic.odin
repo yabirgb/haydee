@@ -936,11 +936,15 @@ rasterize_dense_row_fallback :: proc(
 				}
 				x_rel0 := (ex0 + (y_sub0 - ey0) * sl) - x_lo
 				step_x := sl * w
-				x_rel15 := x_rel0 + 15.0 * step_x
-				if x_rel0 >= 1e-4 && x_rel0 <= f64(vw) - 1e-4 && x_rel15 >= 1e-4 && x_rel15 <= f64(vw) - 1e-4 {
+				x_rel0_f := f32(x_rel0)
+				step_x_f := f32(step_x)
+				x_rel15_f := x_rel0_f + 15.0 * step_x_f
+				guard_f := max(f32(1e-3), f32(vw) * 1e-5)
+				vw_f := f32(vw)
+				if x_rel0_f >= guard_f && x_rel0_f <= vw_f - guard_f && x_rel15_f >= guard_f && x_rel15_f <= vw_f - guard_f {
 					append(&ds.full_edges, Dense_Full_Edge{
-						x_rel   = f32(x_rel0),
-						step_x  = f32(step_x),
+						x_rel   = x_rel0_f,
+						step_x  = step_x_f,
 						dir_bit = u8(1) if dr > 0 else u8(0),
 					})
 					continue
@@ -1173,7 +1177,8 @@ rasterize_compact_page_edges_window :: proc(
 				x_rel0 := (e.x0 + (y_sub0 - e.y0) * e.slope) - x_lo_f
 				step_x := e.slope * row_w_f32
 				x_rel_last := x_rel0 + f32(n_subs - 1) * step_x
-				if x_rel0 >= 1e-4 && x_rel0 <= vw_f - 1e-4 && x_rel_last >= 1e-4 && x_rel_last <= vw_f - 1e-4 {
+				guard_f := max(f32(1e-3), vw_f * 1e-5)
+				if x_rel0 >= guard_f && x_rel0 <= vw_f - guard_f && x_rel_last >= guard_f && x_rel_last <= vw_f - guard_f {
 					append(&ds.full_edges, Dense_Full_Edge{
 						x_rel   = x_rel0,
 						step_x  = step_x,

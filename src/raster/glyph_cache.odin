@@ -3,6 +3,7 @@ package haydee_raster
 import "base:runtime"
 import "core:math"
 import "core:mem"
+import "core:mem/virtual"
 import "core:sync"
 import "core:thread"
 import gfx "../gfx"
@@ -49,6 +50,23 @@ Global_Glyph_Cache :: struct {
 
 @(private)
 g_glyph_cache: Global_Glyph_Cache
+
+@(fini)
+destroy_global_glyph_cache :: proc "contextless" () {
+	context = runtime.default_context()
+	sync.rw_mutex_lock(&g_glyph_cache.rw)
+	defer sync.rw_mutex_unlock(&g_glyph_cache.rw)
+	if !g_glyph_cache.inited {
+		return
+	}
+	heap := runtime.heap_allocator()
+	for _, ent in g_glyph_cache.entries {
+		delete(ent.alpha, heap)
+	}
+	delete(g_glyph_cache.entries)
+	g_glyph_cache.total_bytes = 0
+	g_glyph_cache.inited = false
+}
 
 @(private)
 Page_Glyph_Plan :: struct {
@@ -100,7 +118,9 @@ rasterize_single_glyph_mask :: proc(
 	flatness: f64,
 	sub_x, sub_y: u8,
 	allocator: mem.Allocator,
+	scratch_allocator := mem.Allocator{},
 ) -> (entry: Glyph_Mask_Entry, ok: bool) {
+	s_alloc := scratch_allocator if scratch_allocator.procedure != nil else runtime.heap_allocator()
 	sub_ctm := gfx.Matrix_2D{
 		a = ctm.a,
 		b = ctm.b,
@@ -144,7 +164,7 @@ rasterize_single_glyph_mask :: proc(
 	local_ctm.e -= f64(x0)
 	local_ctm.f -= f64(y0)
 
-	edges := make([dynamic]Band_Edge, 0, len(path.verbs) * 2 + 16, context.temp_allocator)
+	edges := make([dynamic]Band_Edge, 0, len(path.verbs) * 2 + 16, s_alloc)
 	defer delete(edges)
 	fl := flatness if flatness > 0.0 else 1.0
 	flatten_path_to_band_edges(&edges, path, local_ctm, 0.0, 0.0, w, h, fl)
@@ -153,11 +173,11 @@ rasterize_single_glyph_mask :: proc(
 	}
 
 	scratch: Scanline_Scratch
-	scanline_scratch_init(&scratch, w, context.temp_allocator)
+	scanline_scratch_init(&scratch, w, s_alloc)
 	defer scanline_scratch_destroy(&scratch)
 
-	cov_buf := make([]f32, w * h, context.temp_allocator)
-	defer delete(cov_buf, context.temp_allocator)
+	cov_buf := make([]f32, w * h, s_alloc)
+	defer delete(cov_buf, s_alloc)
 
 	rasterize_band_edges_window(edges[:], rule, w, h, 0, 0, w, h, &scratch, cov_buf, 1.0)
 
@@ -207,14 +227,22 @@ glyph_miss_worker_proc :: proc(task: thread.Task) {
 	arg := (^Glyph_Miss_Worker_Arg)(task.data)
 	defer sync.wait_group_done(arg.wg)
 	heap := runtime.heap_allocator()
+	local_arena: virtual.Arena
+	has_arena := virtual.arena_init_growing(&local_arena, 64 * mem.Kilobyte) == nil
+	defer if has_arena {
+		virtual.arena_destroy(&local_arena)
+	}
+	scratch_alloc := virtual.arena_allocator(&local_arena) if has_arena else heap
 	for {
 		idx := sync.atomic_add(arg.cursor, 1)
 		if idx >= len(arg.jobs) {
 			break
 		}
 		j := &arg.jobs[idx]
-		j.out, j.ok = rasterize_single_glyph_mask(j.path, j.ctm, j.rule, j.flatness, j.key.sub_x, j.key.sub_y, heap)
-		free_all(context.temp_allocator)
+		j.out, j.ok = rasterize_single_glyph_mask(j.path, j.ctm, j.rule, j.flatness, j.key.sub_x, j.key.sub_y, heap, scratch_alloc)
+		if has_arena {
+			virtual.arena_free_all(&local_arena)
+		}
 	}
 }
 

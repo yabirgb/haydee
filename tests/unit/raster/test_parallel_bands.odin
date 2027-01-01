@@ -147,3 +147,53 @@ test_simd_pack_and_invalid_targets :: proc(t: ^testing.T) {
 	testing.expect_value(t, raster.framebuffer_alloc(&bad_fb, 0, 10), raster.Render_Error.Invalid_Target)
 	testing.expect_value(t, raster.framebuffer_alloc(&bad_fb, 1 << 60, 1 << 10), raster.Render_Error.Overflow_Dimensions)
 }
+
+@(test)
+test_glyph_plan_preserves_caller_temp_allocator :: proc(t: ^testing.T) {
+	// Ensure sentinel stored in caller's context.temp_allocator survives parallel glyph miss rasterization.
+	sentinel := make([]u8, 64, context.temp_allocator)
+	for i in 0..<len(sentinel) {
+		sentinel[i] = u8(0xA5 ~ u8(i))
+	}
+
+	// Build >= 16 distinct repeated curved glyph paths to trigger g_band_pool miss workers.
+	W :: 256
+	H :: 256
+	pbs := make([]raster.Path_Builder, 20)
+	defer {
+		for &pb in pbs { raster.path_builder_destroy(&pb) }
+		delete(pbs)
+	}
+	cmds := make([dynamic]raster.Render_Cmd, 0, 40)
+	defer delete(cmds)
+
+	for i in 0..<20 {
+		raster.path_builder_init(&pbs[i])
+		raster.path_move_to(&pbs[i], 0, 0)
+		raster.path_cubic_to(&pbs[i], 12 + f64(i) * 0.25, 0, 16, 12, 16, 16)
+		raster.path_line_to(&pbs[i], 0, 16)
+		raster.path_close(&pbs[i])
+		p := raster.path_builder_as_path(&pbs[i])
+		for rep in 0..<2 {
+			append(&cmds, raster.Render_Cmd{
+				kind       = .Fill_Path,
+				path       = p,
+				rule       = .Non_Zero,
+				ctm        = gfx.Matrix_2D{1, 0, 0, 1, f64(i * 12), f64(rep * 30 + 10)},
+				color      = gfx.RGBA_F64{0.1, 0.2, 0.3, 1.0},
+				blend_mode = .Normal,
+			})
+		}
+	}
+
+	fb: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb, W, H), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	_, err := raster.render_bands_parallel(&fb, cmds[:], raster.Band_Config{band_height = 32, thread_count = 4, clear_color = {1, 1, 1, 1}})
+	testing.expect_value(t, err, raster.Render_Error.None)
+
+	for i in 0..<len(sentinel) {
+		testing.expect_value(t, sentinel[i], u8(0xA5 ~ u8(i)))
+	}
+}

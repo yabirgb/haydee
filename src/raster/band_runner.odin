@@ -2807,7 +2807,7 @@ g_band_pool: Persistent_Band_Pool
 
 @(private)
 ensure_persistent_pool :: proc() -> bool {
-	if g_band_pool.inited {
+	if sync.atomic_load_explicit(&g_band_pool.inited, .Acquire) {
 		return true
 	}
 	if g_band_pool.failed {
@@ -2847,14 +2847,14 @@ ensure_persistent_pool :: proc() -> bool {
 	g_band_pool.workers = workers
 	thread.pool_init(&g_band_pool.pool, runtime.heap_allocator(), max_workers)
 	thread.pool_start(&g_band_pool.pool)
-	g_band_pool.inited = true
+	sync.atomic_store_explicit(&g_band_pool.inited, true, .Release)
 	return true
 }
 
 @(fini)
 destroy_persistent_band_pool :: proc "contextless" () {
 	context = runtime.default_context()
-	if !g_band_pool.inited {
+	if !sync.atomic_load_explicit(&g_band_pool.inited, .Acquire) {
 		return
 	}
 	thread.pool_finish(&g_band_pool.pool)
@@ -2864,7 +2864,7 @@ destroy_persistent_band_pool :: proc "contextless" () {
 		virtual.arena_destroy(&w.scratch_arena)
 	}
 	delete(g_band_pool.workers, runtime.heap_allocator())
-	g_band_pool.inited = false
+	sync.atomic_store_explicit(&g_band_pool.inited, false, .Release)
 }
 
 @(private)
@@ -3025,7 +3025,7 @@ render_soa_parallel :: proc(
 	}
 
 	if n_threads <= 1 {
-		if g_band_pool.inited && sync.mutex_try_lock(&g_band_pool.mu) {
+		if sync.atomic_load_explicit(&g_band_pool.inited, .Acquire) && sync.mutex_try_lock(&g_band_pool.mu) {
 			if g_band_pool.inited {
 				w0 := &g_band_pool.workers[0]
 				for b in 0..<total_bands {

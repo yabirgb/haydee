@@ -330,3 +330,60 @@ test_cubic_bezier_circle_area_and_joins_hairline :: proc(t: ^testing.T) {
 	raster.rasterize_band_edges(edges[:], .Non_Zero, 32, 32, &scratch, cov)
 	testing.expect(t, cov[10 * 32 + 16] > 0.99)
 }
+
+@(test)
+test_dense_edge_right_boundary_wide_window :: proc(t: ^testing.T) {
+	// vw = 2048 > 1024 -> f32(vw) - 1e-4 == f32(vw). Ensure edges near x = 2048 - 1e-5
+	// never cause out-of-bounds cnt_pos[vw] writes in dense fallback or compact page edges.
+	VW :: 2048
+	VH :: 4
+	pb: raster.Path_Builder
+	raster.path_builder_init(&pb)
+	defer raster.path_builder_destroy(&pb)
+
+	for i in 0..<200 {
+		off := f64(i % 13) * 1e-5
+		raster.path_move_to(&pb, f64(VW) - 2e-5 - off, 0.0)
+		raster.path_line_to(&pb, f64(VW) - 5e-6, f64(VH))
+		raster.path_line_to(&pb, f64(VW) - 0.5, f64(VH))
+		raster.path_line_to(&pb, f64(VW) - 0.5, 0.0)
+		raster.path_close(&pb)
+	}
+
+	scratch: raster.Scanline_Scratch
+	raster.scanline_scratch_init(&scratch, VW)
+	defer raster.scanline_scratch_destroy(&scratch)
+	cov := make([]f32, VW * VH)
+	defer delete(cov)
+
+	edges := make([dynamic]raster.Band_Edge, 0, 1024)
+	defer delete(edges)
+	raster.flatten_path_to_band_edges(&edges, raster.path_builder_as_path(&pb), gfx.MATRIX_IDENTITY, 0, 0, VW, VH)
+	raster.rasterize_band_edges(edges[:], .Non_Zero, VW, VH, &scratch, cov)
+	testing.expect(t, cov[VW - 1] >= 0.0 && cov[VW - 1] <= 1.0)
+
+	// Exercise Giant_Path_Edge_Cache -> rasterize_compact_page_edges_window on vw=2048.
+	pb_giant: raster.Path_Builder
+	raster.path_builder_init(&pb_giant)
+	defer raster.path_builder_destroy(&pb_giant)
+	for i in 0..<26_000 {
+		off := f64(i % 13) * 1e-5
+		raster.path_move_to(&pb_giant, f64(VW) - 2e-5 - off, 0.0)
+		raster.path_line_to(&pb_giant, f64(VW) - 5e-6, f64(VH))
+		raster.path_line_to(&pb_giant, f64(VW) - 0.5, f64(VH))
+		raster.path_close(&pb_giant)
+	}
+	fb: raster.Framebuffer
+	testing.expect_value(t, raster.framebuffer_alloc(&fb, VW, VH), raster.Render_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+	cmds := []raster.Render_Cmd{{
+		kind       = .Fill_Path,
+		path       = raster.path_builder_as_path(&pb_giant),
+		rule       = .Non_Zero,
+		ctm        = gfx.MATRIX_IDENTITY,
+		color      = gfx.RGBA_F64{0.1, 0.2, 0.3, 1.0},
+		blend_mode = .Normal,
+	}}
+	_, rerr := raster.render_bands_parallel(&fb, cmds, raster.Band_Config{band_height = VH, thread_count = 1, clear_color = {1, 1, 1, 1}})
+	testing.expect_value(t, rerr, raster.Render_Error.None)
+}
