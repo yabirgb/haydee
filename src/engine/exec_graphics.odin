@@ -1,5 +1,6 @@
 package haydee_engine
 
+import "base:runtime"
 import "core:io"
 import "core:math"
 import "core:mem"
@@ -1905,6 +1906,26 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 		1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
 	}
 
+	push_int_unchecked :: #force_inline proc "contextless" (ops: ^[dynamic]Content_Token, iv: i64) {
+		raw := (^runtime.Raw_Dynamic_Array)(ops)
+		if raw.len < MAX_OPERAND_STACK && raw.len < raw.cap {
+			dst := &(([^]Content_Token)(raw.data))[raw.len]
+			dst.kind = .Int
+			dst.int_val = iv
+			raw.len += 1
+		}
+	}
+
+	push_real_unchecked :: #force_inline proc "contextless" (ops: ^[dynamic]Content_Token, rv: f64) {
+		raw := (^runtime.Raw_Dynamic_Array)(ops)
+		if raw.len < MAX_OPERAND_STACK && raw.len < raw.cap {
+			dst := &(([^]Content_Token)(raw.data))[raw.len]
+			dst.kind = .Real
+			dst.real_val = rv
+			raw.len += 1
+		}
+	}
+
 	for len(frames^) > 0 {
 		f := frames[len(frames^) - 1]
 
@@ -1977,14 +1998,12 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 						break
 					}
 					f.csr.token_count += 1
-					if len(f.operands) < MAX_OPERAND_STACK {
-						if !seen_dot {
-							iv := -i64(mant) if neg else i64(mant)
-							append(&f.operands, Content_Token{kind = .Int, int_val = iv})
-						} else {
-							rv := f64(mant) / FAST_POW10_F64[frac_dig]
-							append(&f.operands, Content_Token{kind = .Real, real_val = (-rv if neg else rv)})
-						}
+					if !seen_dot {
+						iv := -i64(mant) if neg else i64(mant)
+						push_int_unchecked(&f.operands, iv)
+					} else {
+						rv := f64(mant) / FAST_POW10_F64[frac_dig]
+						push_real_unchecked(&f.operands, -rv if neg else rv)
 					}
 					continue
 				}

@@ -6,7 +6,7 @@ import "core:strconv"
 import codec "../codec"
 import pdf "../pdf"
 
-STREAM_CHUNK_BYTES       :: 64 * 1024
+STREAM_CHUNK_BYTES       :: 512 * 1024
 MAX_CONTENT_TOKENS       :: 1_000_000_000
 MAX_INLINE_IMAGE_BYTES   :: 32 * 1024 * 1024
 STREAM_FLATE_MAX_UNPACK  :: 2 * 1024 * 1024 * 1024
