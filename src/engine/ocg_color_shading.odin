@@ -8,6 +8,15 @@ import raster "../raster"
 // ---------- OCG / OCMD Visibility (ISO 32000-1 §8.11) ----------
 
 @(private)
+resolved_name :: proc(eng: ^Engine_Context, d: pdf.Dict, key: string) -> (string, bool) {
+	obj, found := pdf.dict_get(d, key)
+	if !found { return "", false }
+	value, _, ok := resolve_to_arena(eng, obj)
+	name, valid := value.(pdf.Name)
+	return string(name), ok && valid
+}
+
+@(private)
 init_oc_properties :: proc(eng: ^Engine_Context) {
 	doc := eng.doc
 	if doc == nil || doc.root_ref.num == 0 {
@@ -189,7 +198,7 @@ eval_visibility_expression_iterative :: proc(eng: ^Engine_Context, root_expr: pd
 				cur = ro
 			} else if d, is_d := ro.(pdf.Dict); is_d {
 				v := ocg_is_visible(eng, r)
-				if tp, has_tp := pdf.dict_get_name(d, "Type"); has_tp && tp == "OCMD" {
+				if tp, has_tp := resolved_name(eng, d, "Type"); has_tp && tp == "OCMD" {
 					v = eval_oc_dict_visible(eng, r)
 				}
 				eng.ve_memo[ref_key] = v
@@ -325,13 +334,13 @@ eval_oc_dict_visible :: proc(eng: ^Engine_Context, prop_obj: pdf.Object, depth :
 	}
 
 	res := true
-	tp, _ := pdf.dict_get_name(d, "Type")
+	tp, _ := resolved_name(eng, d, "Type")
 	if tp == "OCMD" {
 		if ve_obj, has_ve := pdf.dict_get(d, "VE"); has_ve {
 			res = eval_visibility_expression_iterative(eng, ve_obj)
 		} else {
 			policy := "AnyOn"
-			if p_nm, has_p := pdf.dict_get_name(d, "P"); has_p {
+			if p_nm, has_p := resolved_name(eng, d, "P"); has_p {
 				policy = p_nm
 			}
 
@@ -343,7 +352,7 @@ eval_oc_dict_visible :: proc(eng: ^Engine_Context, prop_obj: pdf.Object, depth :
 						if arr, is_arr := ro.(pdf.Array); is_arr {
 							res = eval_ocmd_array(eng, arr, policy, depth + 1)
 						} else if sd, is_sd := ro.(pdf.Dict); is_sd {
-							sub_tp, _ := pdf.dict_get_name(sd, "Type")
+							sub_tp, _ := resolved_name(eng, sd, "Type")
 							vis := eval_oc_dict_visible(eng, single_ref, depth + 1) if sub_tp == "OCMD" else ocg_is_visible(eng, single_ref)
 							switch policy {
 							case "AnyOn", "AllOn":   res = vis

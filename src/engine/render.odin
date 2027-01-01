@@ -456,7 +456,10 @@ _render_page_impl :: proc(
 		if fc.eng.direct_dot_active {
 			direct_dot_flush(fc.eng)
 		}
+		// Keep the page group transparent until the final pass. Paper
+		// must not participate in blends against an unpainted region.
 		chunk_cfg := fc.cfg
+		chunk_cfg.clear_color = {}
 		chunk_cfg.preserve_fb = fc.flushed_any
 		_, rerr := raster.render_ledger_parallel(fc.fb, fc.ledger, chunk_cfg)
 		if rerr != .None {
@@ -474,6 +477,8 @@ _render_page_impl :: proc(
 			return false
 		}
 		fc.eng.last_ir_ctm_valid = false
+		// The rebuilt ledger contains no soft masks, including saved q frames.
+		for &frame in fc.eng.eng_frames { frame.raster_smask_id = 0 }
 		for _, &gp in fc.eng.glyph_path_cache {
 			gp.has_ir_path = false
 		}
@@ -612,7 +617,7 @@ _render_page_impl :: proc(
 		if opts.semantic_sink == nil {
 			eng.direct_dot_fb      = fb
 			eng.direct_dot_flushed = &flush_ctx.flushed_any
-			eng.direct_dot_clear   = cfg.clear_color
+			eng.direct_dot_clear   = {}
 			eng.build_clip_mask_fn = streaming_build_clip_mask_proc
 		}
 	}
@@ -643,12 +648,12 @@ _render_page_impl :: proc(
 	if !opts.skip_raster {
 		final_cfg := cfg
 		final_cfg.preserve_fb = flush_ctx.flushed_any
-		if !final_cfg.preserve_fb || (eng.ledger_has_draws && active_ledger.prim_count > 0) {
-			_, rerr := raster.render_ledger_parallel(fb, active_ledger, final_cfg)
-			if rerr != .None {
-				raster.framebuffer_destroy(fb, allocator)
-				return {}, .Render_Failed
-			}
+		// Even a final chunk with no draws must composite the accumulated
+		// page over the requested paper color.
+		_, rerr := raster.render_ledger_parallel(fb, active_ledger, final_cfg)
+		if rerr != .None {
+			raster.framebuffer_destroy(fb, allocator)
+			return {}, .Render_Failed
 		}
 	}
 

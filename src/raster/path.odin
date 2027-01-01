@@ -803,7 +803,7 @@ stroke_polyline_segments :: proc(
 	}
 
 	// Segment quads (culling strictly off-band segments before building polygons)
-	dev_margin := dev_radius + 2.0
+	dev_margin := dev_radius * (1.5 if style.line_cap == .Square else 1.0) + 2.0
 	for s in segs {
 		ay := (s.p0.y if in_device_space else (ctm.b * s.p0.x + ctm.d * s.p0.y + ctm.f)) - band_y0
 		by := (s.p1.y if in_device_space else (ctm.b * s.p1.x + ctm.d * s.p1.y + ctm.f)) - band_y0
@@ -1032,7 +1032,7 @@ emit_dashed_subpath :: proc(
 	// while huge off-band dashed paths (e.g. abismo) still render exact dashes in visible bands.
 	total_len := 0.0
 	visible_len := 0.0
-	dev_margin := dev_radius * max(style.miter_limit, 1.0) + 2.0
+	dev_margin := dev_radius * max(style.miter_limit, 1.5 if style.line_cap == .Square else 1.0) + 2.0
 	y_lo := -dev_margin
 	y_hi := band_h + dev_margin
 	seg_count := len(pts) if closed else (len(pts) - 1)
@@ -1219,6 +1219,21 @@ flatten_stroke_with_dot_cov :: proc(
 
 	dm := analyze_dash_pattern(style, ctm_scale)
 	coverage_scale = 1.0
+	// The phase restarts at each move. A line shorter than one period
+	// can lie entirely inside a dash or a gap, so averaging is invalid.
+	if dm.has_dash && dm.is_subpixel && !hairline && len(path.verbs) == len(path.points) &&
+	   len(path.verbs)%2 == 0 && len(path.verbs) <= MAX_DASH_SEGMENTS / len(style.dash_pattern) {
+		short_lines := true
+		for i := 0; i < len(path.verbs); i += 2 {
+			a, b := path.points[i], path.points[i+1]
+			if path.verbs[i] != .Move_To || path.verbs[i+1] != .Line_To ||
+			   math.hypot(b.x-a.x, b.y-a.y) > dm.period {
+				short_lines = false
+				break
+			}
+		}
+		if short_lines { dm.is_subpixel = false }
+	}
 	if dm.has_dash && dm.is_subpixel {
 		coverage_scale = dm.fraction
 	}
@@ -1301,7 +1316,7 @@ flatten_stroke_with_dot_cov :: proc(
 		}
 		// Fast per-subpath device-space band culling before hypot/stroke/join expansion!
 		// Crucial for giant multi-subpath strokes (e.g. abismo with 1M+ subpaths in one path).
-		dev_margin := dev_radius * max(style.miter_limit, 1.0) + 2.0
+		dev_margin := dev_radius * max(style.miter_limit, 1.5 if style.line_cap == .Square else 1.0) + 2.0
 		sub_x0 := max(f64)
 		sub_y0 := max(f64)
 		sub_x1 := -max(f64)

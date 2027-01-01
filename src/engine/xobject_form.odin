@@ -136,6 +136,7 @@ render_form_offscreen_rgba :: proc(
 	eng.ir_clip_stack = make([dynamic]u32, 0, 16, runtime.heap_allocator())
 	append(&eng.ir_clip_stack, ir.CLIP_NONE)
 	saved_ctm_valid := eng.last_ir_ctm_valid
+	saved_ctm, saved_id := eng.last_ir_ctm, eng.last_ir_ctm_id
 	eng.last_ir_ctm_valid = false
 	saved_sink := eng.sink
 	eng.sink = nil
@@ -208,6 +209,7 @@ render_form_offscreen_rgba :: proc(
 		delete(eng.ir_clip_stack)
 		eng.ir_clip_stack = saved_clip_stack
 		eng.last_ir_ctm_valid = saved_ctm_valid
+		eng.last_ir_ctm, eng.last_ir_ctm_id = saved_ctm, saved_id
 		eng.tile_ledger = saved_tile_ledger
 		eng.ledger = saved_ledger
 		common.page_ir_arena_destroy(&off_ir_arena)
@@ -345,6 +347,7 @@ push_form_xobject_frame :: proc(
 	}
 
 	has_group := false
+	cmyk_group := false
 	isolated := false
 	knockout := false
 	if !force_no_group {
@@ -354,6 +357,8 @@ push_form_xobject_frame :: proc(
 					isolated, _ = pdf.dict_get_bool(g_dict, "I")
 					knockout, _ = pdf.dict_get_bool(g_dict, "K")
 					has_group = true
+					cs, _ := resolved_name(eng, g_dict, "CS")
+					cmyk_group = isolated && !knockout && cs == "DeviceCMYK"
 				}
 			}
 		}
@@ -380,7 +385,7 @@ push_form_xobject_frame :: proc(
 
 		// 1. Subpixel Form Convergence Cache (<= 0.5 px): render once onto 32x32, emit 1 rect (or cull if empty).
 		if max_local_dim <= SUBPIXEL_FORM_THRESHOLD && max_dev_dim <= SUBPIXEL_FORM_THRESHOLD {
-			skey := Subpixel_Form_Key{ref_key = ref_key, color_key = col_key}
+			skey := Subpixel_Form_Key{ref_key = ref_key, color_key = col_key, line_width = gs_cur.line_width, default_cs = current_default_cs_key(eng)}
 			conv, hit_sub := eng.form_subpixel_cache[skey]
 			if !hit_sub {
 				px_u8, saw_non_norm, is_empty, ok_sub := render_form_offscreen_rgba(
@@ -453,7 +458,7 @@ push_form_xobject_frame :: proc(
 				if last_ep == 0 {
 					sc.form_last_epoch[ref_key] = sc.page_epoch
 				}
-				skey := Form_Raster_Key{ref_key = ref_key, tex_w = tex_w, tex_h = tex_h, color_key = col_key}
+				skey := Form_Raster_Key{ref_key = ref_key, tex_w = tex_w, tex_h = tex_h, color_key = col_key, line_width = gs_cur.line_width, default_cs = current_default_cs_key(eng)}
 				cached_sess, hit_sess := sc.form_entries[skey]
 				if !hit_sess && cross_page && len(sc.owned_form_samps) < SESSION_FORM_CACHE_MAX_ENTRIES {
 					need_bytes := tex_w * tex_h * 4
@@ -527,7 +532,7 @@ push_form_xobject_frame :: proc(
 		if should_cache_raster {
 			tex_w := bucket_form_raster_dim(px_w)
 			tex_h := bucket_form_raster_dim(px_h)
-			rkey := Form_Raster_Key{ref_key = ref_key, tex_w = tex_w, tex_h = tex_h, color_key = col_key}
+			rkey := Form_Raster_Key{ref_key = ref_key, tex_w = tex_w, tex_h = tex_h, color_key = col_key, line_width = gs_cur.line_width, default_cs = current_default_cs_key(eng)}
 			cached_samp, hit_rc := eng.form_raster_cache[rkey]
 			if !hit_rc {
 				need_bytes := tex_w * tex_h * size_of(gfx.RGBA_F64)
@@ -655,6 +660,8 @@ push_form_xobject_frame :: proc(
 		}
 		eng.group_count += 1
 		eng.group_depth += 1
+		frame := &eng.eng_frames[len(eng.eng_frames)-1]
+		frame.cmyk_group, frame.cmyk_opaque = cmyk_group, false
 		ir_bb := common.Rect{dev_bb.x0, dev_bb.y0, dev_bb.x1, dev_bb.y1} if has_bb else (eng.ledger.bounds if eng.ledger != nil else common.RECT_EMPTY)
 		emit_ir_group_begin(eng, isolated, knockout, gs.alpha_fill, gs.blend_mode, ir_bb)
 		// Inside a transparency group, outer ca/BM belong to the group composite itself
@@ -901,33 +908,73 @@ ledger_to_render_cmds_arena :: proc(l: ^ir.Display_Ledger, alloc: mem.Allocator)
 }
 
 @(private)
+Pattern_Job :: struct {
+	stm: pdf.Stream_Ref,
+	owner: pdf.Obj_Ref,
+	target: ^raster.Tiling_Pattern_Desc,
+	resources: [dynamic]pdf.Dict,
+	parents: [dynamic]pdf.Obj_Ref,
+}
+
+// Materialized commands reference descriptors by pointer. Allocate a
+// descriptor when selected and fill it before raster dispatch. This avoids
+// keeping an interpreter, text state and ledger on the stack per level.
+@(private)
 compile_tiling_pattern :: proc(
 	eng: ^Engine_Context,
 	stm: pdf.Stream_Ref,
 	owner: pdf.Obj_Ref,
 ) -> (^raster.Tiling_Pattern_Desc, bool) {
+	MAX_PATTERN_ANCESTORS :: 256
+	if len(eng.active_patterns) >= MAX_PATTERN_ANCESTORS || ref_in_obj_list(eng.active_patterns[:], owner) { return nil, false }
+	key := (u64(owner.num)<<16) | u64(owner.gen)
 	if owner.num != 0 {
-		ref_key := (u64(owner.num) << 16) | u64(owner.gen)
-		if cached_pat, hit := eng.pattern_cache[ref_key]; hit {
-			return cached_pat, true
-		}
-		for a in eng.active_patterns {
-			if a.num == owner.num && a.gen == owner.gen {
-				return nil, false
-			}
-		}
+		if cached, hit := eng.pattern_cache[key]; hit { return cached, true }
 	}
-	if len(eng.active_patterns) >= raster.MAX_PATTERN_DEPTH {
-		return nil, false
+	jobs: [dynamic]Pattern_Job
+	root := eng.pattern_jobs == nil
+	if root {
+		jobs = make([dynamic]Pattern_Job, 0, 8, eng.allocator)
+		eng.pattern_jobs = &jobs
 	}
+	defer if root {
+		eng.pattern_jobs = nil
+		delete(jobs)
+	}
+	if len(eng.pattern_jobs^) >= raster.MAX_PATTERN_CALLS_PER_BAND { return nil, false }
+	target := new(raster.Tiling_Pattern_Desc, eng.arena_alloc)
+	res := make([dynamic]pdf.Dict, 0, len(eng.res_stack)+1, eng.allocator)
+	append(&res, ..eng.res_stack[:])
+	parents := make([dynamic]pdf.Obj_Ref, 0, len(eng.active_patterns)+1, eng.allocator)
+	append(&parents, ..eng.active_patterns[:])
+	append(eng.pattern_jobs, Pattern_Job{stm, owner, target, res, parents})
+	_, own_resources := pdf.dict_get(stm.dict, "Resources")
+	if owner.num != 0 && (own_resources || len(eng.res_stack)<=1) { eng.pattern_cache[key] = target }
+	if !root { return target, true }
+	saved_res, saved_parents := eng.res_stack, eng.active_patterns
+	for i := 0; i < len(jobs); i += 1 {
+		job := jobs[i]
+		eng.res_stack, eng.active_patterns = job.resources, job.parents
+		eng.res_epoch += 1
+		compile_pattern_cell(eng, job.stm, job.owner, job.target)
+		delete(eng.res_stack)
+		delete(eng.active_patterns)
+	}
+	eng.res_stack, eng.active_patterns = saved_res, saved_parents
+	eng.res_epoch += 1
+	for i := len(jobs)-1; i >= 0; i -= 1 { raster.flatten_identity_pattern(jobs[i].target) }
+	return target, len(target.cmds)>0
+}
 
+@(private)
+compile_pattern_cell :: proc(eng: ^Engine_Context, stm: pdf.Stream_Ref, owner: pdf.Obj_Ref, pat: ^raster.Tiling_Pattern_Desc) {
 	paint_type_i, _ := pdf.dict_get_int(stm.dict, "PaintType")
 	tiling_type_i, _ := pdf.dict_get_int(stm.dict, "TilingType")
 	x_step, ok_xs := pdf.dict_get_number(stm.dict, "XStep")
 	y_step, ok_ys := pdf.dict_get_number(stm.dict, "YStep")
 	bbox, ok_bb := read_rect_f64(eng, stm.dict, "BBox")
 	if !ok_xs || !ok_ys || !ok_bb || abs(x_step) <= 1e-300 || abs(y_step) <= 1e-300 {
-		return nil, false
+		return
 	}
 
 	pat_matrix := read_matrix_2d(eng, stm.dict, "Matrix", gfx.MATRIX_IDENTITY)
@@ -935,12 +982,12 @@ compile_tiling_pattern :: proc(
 	// Compile pattern stream commands into an isolated Display_Ledger, then materialize Tiling_Pattern_Desc.cmds.
 	pat_ir_arena: common.Page_IR_Arena
 	if common.page_ir_arena_init(&pat_ir_arena) != nil {
-		return nil, false
+		return
 	}
 	pat_ledger: ir.Display_Ledger
 	if ir.ledger_init(&pat_ledger, &pat_ir_arena, common.Rect{-1e6, -1e6, 1e6, 1e6}, 1e6, skip_tile_bucketing = true) != .None {
 		common.page_ir_arena_destroy(&pat_ir_arena)
-		return nil, false
+		return
 	}
 	saved_ledger := eng.ledger
 	eng.ledger = &pat_ledger
@@ -952,6 +999,7 @@ compile_tiling_pattern :: proc(
 	saved_sink := eng.sink
 	eng.sink = nil
 	saved_ctm_valid := eng.last_ir_ctm_valid
+	saved_ctm, saved_id := eng.last_ir_ctm, eng.last_ir_ctm_id
 	eng.last_ir_ctm_valid = false
 	saved_active_xo := eng.active_xobjects
 	eng.active_xobjects = make([dynamic]pdf.Obj_Ref, 0, 16, eng.allocator)
@@ -968,6 +1016,7 @@ compile_tiling_pattern :: proc(
 		eng.ir_clip_stack = saved_clip_stack
 		eng.sink = saved_sink
 		eng.last_ir_ctm_valid = saved_ctm_valid
+		eng.last_ir_ctm, eng.last_ir_ctm_id = saved_ctm, saved_id
 		eng.tile_ledger = saved_tile_ledger
 		eng.ledger = saved_ledger
 		common.page_ir_arena_destroy(&pat_ir_arena)
@@ -1029,7 +1078,6 @@ compile_tiling_pattern :: proc(
 
 	pat_cmds := ledger_to_render_cmds_arena(&pat_ledger, eng.arena_alloc)
 
-	pat, _ := new(raster.Tiling_Pattern_Desc, eng.arena_alloc)
 	pat^ = raster.Tiling_Pattern_Desc{
 		id          = u64(owner.num) << 16 | u64(owner.gen),
 		paint_type  = .Uncolored if paint_type_i == 2 else .Colored,
@@ -1040,10 +1088,4 @@ compile_tiling_pattern :: proc(
 		pat_matrix  = pat_matrix,
 		cmds        = pat_cmds,
 	}
-	if owner.num != 0 && (has_res || len(eng.res_stack) <= 1) {
-		ref_key := (u64(owner.num) << 16) | u64(owner.gen)
-		eng.pattern_cache[ref_key] = pat
-	}
-	return pat, true
 }
-

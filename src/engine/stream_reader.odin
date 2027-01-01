@@ -45,7 +45,13 @@ Content_Token :: struct {
 	more_array_chunks: bool,
 }
 
+Flate_Stage :: struct {
+	decoder: codec.Flate_Decoder,
+	stream: codec.Codec_Stream,
+}
+
 Content_Stream_Reader :: struct {
+	flate_prefix: []Flate_Stage,
 	doc:           ^pdf.Document,
 	refs:          []pdf.Object,
 	ref_idx:       int,
@@ -190,6 +196,7 @@ content_stream_reader_destroy :: proc(r: ^Content_Stream_Reader) {
 	if r.use_flate_stm {
 		inflate_close(r)
 		codec.codec_stream_destroy(&r.flate_cs)
+		close_flate_prefix(r)
 	}
 	if r.owns_resolved_root {
 		pdf.free_object(&r.resolved_root, r.allocator)
@@ -207,11 +214,21 @@ csr_close_current_stream :: proc(r: ^Content_Stream_Reader) {
 	if r.use_flate_stm {
 		inflate_close(r)
 		codec.codec_stream_destroy(&r.flate_cs)
+		close_flate_prefix(r)
 		r.use_flate_stm = false
 	}
 	r.use_raw_win = false
 	r.cur_pos = 0
 	r.cur_len = 0
+}
+
+@(private)
+close_flate_prefix :: proc(r: ^Content_Stream_Reader) {
+	for i := len(r.flate_prefix)-1; i >= 0; i -= 1 {
+		codec.codec_stream_destroy(&r.flate_prefix[i].stream)
+	}
+	delete(r.flate_prefix, r.allocator)
+	r.flate_prefix = nil
 }
 
 @(private)
@@ -280,10 +297,15 @@ csr_open_next_stream :: proc(r: ^Content_Stream_Reader) -> bool {
 			return true
 		}
 
-		// Streaming FlateDecode without predictor on unencrypted stream -> 64 KB chunks!
+		// Compose bounded stream readers instead of materializing intermediate
+		// outputs. Limit nesting since a refill calls into the preceding stage.
 		specs, ok_specs := build_codec_filters_from_dict(r.doc, stm.dict, context.temp_allocator)
-		if ok_specs && len(specs) == 1 && specs[0].kind == .FlateDecode &&
-		   specs[0].params.flate.predictor.predictor <= 1 && !r.doc.security.enabled {
+		n := len(specs)
+		streamable := ok_specs && n > 0 && n <= 8 && !r.doc.security.enabled
+		for sp in specs {
+			if sp.kind != .FlateDecode || sp.params.flate.predictor.predictor > 1 { streamable = false; break }
+		}
+		if streamable {
 			cleanup_codec_filter_specs(specs, context.temp_allocator)
 			delete(specs, context.temp_allocator)
 			length, lerr := pdf.resolve_stream_length(r.doc, stm, owner)
@@ -301,9 +323,23 @@ csr_open_next_stream :: proc(r: ^Content_Stream_Reader) -> bool {
 					rem = length,
 				}
 				flate_cap := max(int(r.doc.opts.max_stream_unpack), STREAM_FLATE_MAX_UNPACK)
+				input := source_window_as_io_reader(&r.flate_src_io)
+				if n > 1 {
+					r.flate_prefix = make([]Flate_Stage, n-1, r.allocator)
+					for &stage in r.flate_prefix {
+						if codec.flate_init(&stage.decoder, input, flate_cap, .Zlib, r.allocator, ignore_checksum = true) != .None {
+							codec.flate_destroy(&stage.decoder)
+							streamable = false
+							break
+						}
+						stage.stream = codec.flate_stream(&stage.decoder)
+						input = codec.codec_stream_as_io_reader(&stage.stream)
+					}
+					if !streamable { close_flate_prefix(r); continue }
+				}
 				ferr := codec.flate_init(
 					&r.flate_dec,
-					source_window_as_io_reader(&r.flate_src_io),
+					input,
 					flate_cap,
 					.Zlib,
 					r.allocator,
@@ -312,7 +348,7 @@ csr_open_next_stream :: proc(r: ^Content_Stream_Reader) -> bool {
 				if ferr == .None {
 					r.flate_cs = codec.flate_stream(&r.flate_dec)
 					r.use_flate_stm = true
-					inflate_start(r, stm.data_offset, int(length), flate_cap)
+					if n == 1 { inflate_start(r, stm.data_offset, int(length), flate_cap) }
 					if r.need_sep {
 						r.pending_sep = true
 					}
@@ -320,6 +356,7 @@ csr_open_next_stream :: proc(r: ^Content_Stream_Reader) -> bool {
 					return true
 				}
 				codec.flate_destroy(&r.flate_dec)
+				close_flate_prefix(r)
 			}
 			continue
 		}

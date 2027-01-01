@@ -69,7 +69,7 @@ Band_Config :: struct {
 	band_height:  int, // default 32
 	thread_count: int, // 0 = auto core count; 1 = single-threaded inline
 	clear_color:  gfx.RGBA_F64,
-	preserve_fb:  bool, // when true, composite over existing fb.pixels instead of clear_color
+	preserve_fb:  bool, // use existing fb.pixels as the backdrop before applying clear_color
 }
 
 Render_Error :: enum u8 {
@@ -130,7 +130,6 @@ framebuffer_destroy :: proc(fb: ^Framebuffer, allocator := context.allocator) {
 	fb^ = {}
 }
 
-@(private)
 is_axis_aligned_rect_path :: proc(path: Path, ctm: gfx.Matrix_2D) -> (r: gfx.Rect_F64, ok: bool) {
 	if abs(ctm.b) > 1e-12 || abs(ctm.c) > 1e-12 {
 		return {}, false
@@ -1835,49 +1834,6 @@ exec_tile_cmds_with_clip :: proc(
 	)
 }
 
-@(private="file")
-pack_band_over_fb_rgba8 :: proc(src_row: []gfx.RGBA_F32, dst_bytes: []u8, alpha_mode: Output_Alpha_Mode) {
-	inv255 := f32(1.0 / 255.0)
-	for i in 0..<len(src_row) {
-		p := src_row[i]
-		if p.a <= 0.0 {
-			continue
-		}
-		off := i * 4
-		if p.a >= 1.0 - 1e-6 {
-			dst_bytes[off + 0] = u8(clamp(int(p.r * 255.0 + 0.5), 0, 255))
-			dst_bytes[off + 1] = u8(clamp(int(p.g * 255.0 + 0.5), 0, 255))
-			dst_bytes[off + 2] = u8(clamp(int(p.b * 255.0 + 0.5), 0, 255))
-			dst_bytes[off + 3] = 255
-			continue
-		}
-		da := f32(dst_bytes[off + 3]) * inv255
-		dr := f32(dst_bytes[off + 0]) * inv255
-		dg := f32(dst_bytes[off + 1]) * inv255
-		db := f32(dst_bytes[off + 2]) * inv255
-		if alpha_mode == .Straight_RGBA8 {
-			dr *= da
-			dg *= da
-			db *= da
-		}
-		inv_sa := 1.0 - p.a
-		or := p.r + dr * inv_sa
-		og := p.g + dg * inv_sa
-		ob := p.b + db * inv_sa
-		oa := p.a + da * inv_sa
-		if alpha_mode == .Straight_RGBA8 && oa > 1e-6 {
-			inv_oa := 1.0 / oa
-			or *= inv_oa
-			og *= inv_oa
-			ob *= inv_oa
-		}
-		dst_bytes[off + 0] = u8(clamp(int(or * 255.0 + 0.5), 0, 255))
-		dst_bytes[off + 1] = u8(clamp(int(og * 255.0 + 0.5), 0, 255))
-		dst_bytes[off + 2] = u8(clamp(int(ob * 255.0 + 0.5), 0, 255))
-		dst_bytes[off + 3] = u8(clamp(int(oa * 255.0 + 0.5), 0, 255))
-	}
-}
-
 @(private)
 render_single_band_soa :: proc(
 	fb: ^Framebuffer,
@@ -1971,7 +1927,19 @@ render_single_band_soa :: proc(
 	if !ok_root {
 		return
 	}
-	// Note: band_surface_alloc already zero-initializes pixels and group_alpha via `make`.
+	// Later chunks blend against the pixels already painted. Compositing
+	// an isolated chunk over the framebuffer afterwards loses the backdrop
+	// required by non-Normal blend modes (ISO 32000-1, 11.3).
+	if preserve_fb {
+		for y in 0..<band_h {
+			row := fb.pixels[(band_y0_i+y)*fb.stride:]
+			for x in 0..<band_w {
+				a := f32(row[4*x+3])/255
+				scale := (a if fb.alpha_mode == .Straight_RGBA8 else f32(1))/255
+				root_surf.pixels[y*band_w+x] = {f32(row[4*x])*scale, f32(row[4*x+1])*scale, f32(row[4*x+2])*scale, a}
+			}
+		}
+	}
 
 	band_memo: Band_Pattern_Memo
 	band_pattern_memo_init(&band_memo)
@@ -2005,11 +1973,7 @@ render_single_band_soa :: proc(
 		dst_y := band_y0_i + row
 		dst_off := dst_y * fb.stride
 		row_px := root_surf.pixels[row * band_w : (row + 1) * band_w]
-		if preserve_fb {
-			pack_band_over_fb_rgba8(row_px, fb.pixels[dst_off : dst_off + band_w * 4], fb.alpha_mode)
-		} else {
-			pack_band_over_paper_rgba8(row_px, clear_color, fb.pixels[dst_off : dst_off + band_w * 4], fb.alpha_mode)
-		}
+		pack_band_over_paper_rgba8(row_px, clear_color, fb.pixels[dst_off : dst_off + band_w * 4], fb.alpha_mode)
 	}
 }
 

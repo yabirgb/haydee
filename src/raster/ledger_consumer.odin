@@ -504,7 +504,7 @@ prepare_stroke_bounds :: proc(ctx: rawptr, job: int) {
 			}
 			scale := gfx.matrix_max_scale(eff_ctm)
 			dev_w := max(ss.line_width * scale, 1.0)
-			miter := max(ss.miter_limit, 1.0) if ss.line_join == .Miter else (1.5 if ss.line_cap == .Square else 1.0)
+			miter := max(ss.miter_limit if ss.line_join == .Miter else 1.0, 1.5 if ss.line_cap == .Square else 1.0)
 			margin := 0.5 * dev_w * miter + 2.0
 			dbb.x0 -= margin
 			dbb.y0 -= margin

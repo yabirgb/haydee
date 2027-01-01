@@ -769,7 +769,7 @@ _load_type0_cmap_with_usecmap :: proc(
 	enc_owner: pdf.Obj_Ref,
 	allocator: runtime.Allocator,
 ) -> (err: Font_Error) {
-	MAX_USECMAP_DEPTH :: 16
+	MAX_USECMAP_DEPTH :: 64
 	chain: [MAX_USECMAP_DEPTH]_CMap_Chain_Entry
 	visited: [MAX_USECMAP_DEPTH]pdf.Obj_Ref
 	chain_len := 1

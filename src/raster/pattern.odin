@@ -580,22 +580,6 @@ render_pattern_fill_onto_surface :: proc(
 		}
 	}
 
-	// Subpixel measure convergence fast path
-	if pattern_is_subpixel(pat, pat_to_dev, ctx.in_converged_eval) {
-		conv := pattern_converged_measure(pat, u32(ctx.depth), ctx, arena, scratch_arena)
-		if conv.a <= 0.0 && !dst_surf.knockout {
-			return
-		}
-		final_col := gfx.RGBA_F64{
-			r = gfx.clamp01(uncolored_color.r) if pat.paint_type == .Uncolored else conv.r,
-			g = gfx.clamp01(uncolored_color.g) if pat.paint_type == .Uncolored else conv.g,
-			b = gfx.clamp01(uncolored_color.b) if pat.paint_type == .Uncolored else conv.b,
-			a = gfx.clamp01(conv.a * alpha),
-		}
-		emit_converged_pattern(dst_surf, dst_win, dst_w, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, has_legacy_smask, final_col, blend_mode)
-		return
-	}
-
 	// Band-local visible rect intersection with shape's device bbox & dst_win -> culling in pattern space
 	band_rect := gfx.Rect_F64{f64(dst_win.x0), f64(band_y0_i + dst_win.y0), f64(dst_win.x1), f64(band_y0_i + dst_win.y1)}
 	vis_dev := gfx.rect_intersect(band_rect, shape_bbox_dev)
@@ -609,6 +593,25 @@ render_pattern_fill_onto_surface :: proc(
 		y1 = min(int(math.ceil(vis_dev.y1)) - band_y0_i, dst_win.y1),
 	}
 	if surf_window_empty(vis_win) {
+		return
+	}
+
+	if paint_rect_pattern(pat, pat_to_dev, dst_surf, dst_win, vis_win, band_y0_i, band_w, band_h,
+	                      shape_cov, smask_cov, clip, smask_ref, alpha, blend_mode, arena) { return }
+
+	// Subpixel measure convergence fast path
+	if pattern_is_subpixel(pat, pat_to_dev, ctx.in_converged_eval) {
+		conv := pattern_converged_measure(pat, u32(ctx.depth), ctx, arena, scratch_arena)
+		if conv.a <= 0.0 && !dst_surf.knockout {
+			return
+		}
+		final_col := gfx.RGBA_F64{
+			r = gfx.clamp01(uncolored_color.r) if pat.paint_type == .Uncolored else conv.r,
+			g = gfx.clamp01(uncolored_color.g) if pat.paint_type == .Uncolored else conv.g,
+			b = gfx.clamp01(uncolored_color.b) if pat.paint_type == .Uncolored else conv.b,
+			a = gfx.clamp01(conv.a * alpha),
+		}
+		emit_converged_pattern(dst_surf, dst_win, dst_w, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, has_legacy_smask, final_col, blend_mode)
 		return
 	}
 
@@ -1085,4 +1088,112 @@ render_pattern_fill_onto_surface :: proc(
 		alpha,
 		blend_mode,
 	)
+}
+
+// Integral over [x, x+1) of a periodic interval train. Split the pixel
+// into whole periods and at most two fragments, including negative origins.
+@(private)
+periodic_coverage :: proc "contextless" (x, start, extent, step: f64) -> f64 {
+	if extent >= step { return 1 }
+	phase := x-start - math.floor((x-start)/step)*step
+	whole := math.floor(1/step)
+	end := phase + (1-whole*step)
+	return clamp(whole*extent + min(end, extent)-min(phase, extent) + clamp(end-step, 0, extent), 0, 1)
+}
+
+// Integrate disjoint rectangular marks within non-overlapping cells.
+// Their blend functions see the page backdrop, not a transparent tile.
+// A pixel straddling several marks receives their area-weighted sum.
+@(private)
+paint_rect_pattern :: proc(
+	pat: ^Tiling_Pattern_Desc, m: gfx.Matrix_2D, dst: ^Band_Surface, win, vis: Surf_Window,
+	band_y, band_w, band_h: int, shape, smask: []f32, clip: ^Band_Clip_State,
+	sm: ^SMask_Ref, alpha: f64, mode: gfx.Blend_Mode, arena: ^virtual.Arena,
+) -> bool {
+	if pat.paint_type != .Colored || m.b != 0 || m.c != 0 || dst.knockout ||
+	   mode != .Normal || len(pat.cmds) > 16 { return false }
+	sx, sy := abs(m.a*pat.x_step), abs(m.d*pat.y_step)
+	if sx < 1e-10 || sy < 1e-10 || !gfx.is_finite_f64(sx) || !gfx.is_finite_f64(sy) ||
+	   pat.bbox.x1-pat.bbox.x0 > abs(pat.x_step) || pat.bbox.y1-pat.bbox.y0 > abs(pat.y_step) { return false }
+	rects: [16]gfx.Rect_F64
+	marks: [16]^Render_Cmd
+	n := 0
+	for &cmd in pat.cmds {
+		if cmd.kind == .Save_State || cmd.kind == .Restore_State { continue }
+		if cmd.kind != .Fill_Path || cmd.alpha_is_shape { return false }
+		r, ok := is_axis_aligned_rect_path(cmd.path, cmd.ctm)
+		if !ok { return false }
+		r = gfx.rect_intersect(r, pat.bbox)
+		if gfx.rect_is_empty(r) { continue }
+		for prev in rects[:n] {
+			if !gfx.rect_is_empty(gfx.rect_intersect(prev, r)) { return false }
+		}
+		rects[n], marks[n] = r, &cmd
+		n += 1
+	}
+	if n == 0 { return false }
+	// Keep the established source-over treatment of antialiased tile
+	// boundaries for ordinary, resolved Normal cells. Below two samples
+	// per period the coverage of adjacent copies must be integrated.
+	if sx >= 2 && sy >= 2 {
+		needs_backdrop := false
+		for cmd in marks[:n] {
+			if cmd.blend_mode != .Normal { needs_backdrop = true; break }
+		}
+		if !needs_backdrop { return false }
+	}
+	mark := virtual.arena_temp_begin(arena)
+	defer virtual.arena_temp_end(mark)
+	alloc := virtual.arena_allocator(arena)
+	w, h := vis.x1-vis.x0, vis.y1-vis.y0
+	src, ok := band_surface_alloc(w, h, true, false, 1, .Normal, alloc)
+	if !ok { return false }
+	x_cov := make([]f64, w, alloc)
+	for cmd, i in marks[:n] {
+		r := gfx.matrix_transform_rect(m, rects[i])
+		for &v, x in x_cov { v = periodic_coverage(f64(vis.x0+x), r.x0, r.x1-r.x0, sx) }
+		for y in vis.y0..<vis.y1 {
+			ay := periodic_coverage(f64(y+band_y), r.y0, r.y1-r.y0, sy)*cmd.color.a
+			if ay <= 0 { continue }
+			for ax, x in x_cov {
+				if ax <= 0 { continue }
+				c := [3]f64{cmd.color.r, cmd.color.g, cmd.color.b}
+				if cmd.blend_mode != .Normal {
+					p := dst.pixels[(y-win.y0)*(win.x1-win.x0)+x+vis.x0-win.x0]
+					if p.a > 0 {
+						b := gfx.blend_rgb(cmd.blend_mode, {f64(p.r)/f64(p.a), f64(p.g)/f64(p.a), f64(p.b)/f64(p.a)}, c)
+						c += (b-c)*f64(p.a)
+					}
+				}
+				k := (y-vis.y0)*w+x
+				a := ax*ay
+				src.pixels[k].r += f32(a*c[0])
+				src.pixels[k].g += f32(a*c[1])
+				src.pixels[k].b += f32(a*c[2])
+				src.group_alpha[k] += f32(a)
+			}
+		}
+	}
+	composite_pat_pixels_onto_dst(dst, win, vis, src.pixels, src.group_alpha, vis, shape, band_w, band_h, clip, smask, sm, alpha, mode)
+	return true
+}
+
+// Inlining is exact when a colored tile simply forwards its whole cell
+// to the same grid with no transform, overlap, opacity or blend change.
+flatten_identity_pattern :: proc(pat: ^Tiling_Pattern_Desc) {
+	cmds := pat.cmds
+	if len(cmds) == 3 && cmds[0].kind == .Save_State && cmds[2].kind == .Restore_State {
+		cmds = cmds[1:2]
+	}
+	if len(cmds) != 1 || pat.paint_type != .Colored { return }
+	cmd := &cmds[0]
+	sub := cmd.pattern
+	if cmd.kind != .Fill_Pattern || sub == nil || sub.paint_type != .Colored ||
+	   cmd.color.a != 1 || cmd.blend_mode != .Normal || cmd.alpha_is_shape ||
+	   sub.pat_matrix != gfx.MATRIX_IDENTITY || (cmd.has_pattern_base_ctm && cmd.pattern_base_ctm != gfx.MATRIX_IDENTITY) ||
+	   sub.bbox != pat.bbox || sub.x_step != pat.x_step || sub.y_step != pat.y_step ||
+	   pat.bbox.x1-pat.bbox.x0 > abs(pat.x_step) || pat.bbox.y1-pat.bbox.y0 > abs(pat.y_step) { return }
+	if r, ok := is_axis_aligned_rect_path(cmd.path, cmd.ctm); ok && r == pat.bbox {
+		pat.cmds = sub.cmds
+	}
 }

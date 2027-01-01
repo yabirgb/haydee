@@ -1,6 +1,7 @@
 package haydee_engine
 
 import "base:runtime"
+import "core:io"
 import "core:math"
 import "core:mem"
 import common "../common"
@@ -317,14 +318,6 @@ decode_image_to_sampler :: proc(
 			decode_arr[2 * j + 1] = hi
 		}
 	}
-	if dec_obj, has_dec := pdf.dict_get(dict, "Decode"); has_dec {
-		if d_vals, ok_dv := parse_f64_array(eng.doc, dec_obj, 2 * n_comps, heap); ok_dv {
-			if len(d_vals) >= 2 * n_comps {
-				copy(decode_arr, d_vals[:2 * n_comps])
-			}
-			delete(d_vals, heap)
-		}
-	}
 
 	// Compute exact raw uncompressed size using u64 to safely handle > 2^31 gigapixel images
 	bits_per_row, ov1 := pdf.checked_mul_u64(u64(w64), u64(n_comps * bpc))
@@ -346,6 +339,19 @@ decode_image_to_sampler :: proc(
 		delete(specs, heap)
 	}
 
+	// ISO 32000-1 Table 89: JPX ignores Decode except on stencil masks.
+	jpx := len(specs) > 0 && specs[len(specs)-1].kind == .JPXDecode
+	if dec_obj, has_dec := pdf.dict_get(dict, "Decode"); has_dec && (!jpx || im_mask) {
+		if d_vals, ok_dv := parse_f64_array(eng.doc, dec_obj, 2 * n_comps, heap); ok_dv {
+			if len(d_vals) >= 2 * n_comps {
+				copy(decode_arr, d_vals[:2 * n_comps])
+			}
+			delete(d_vals, heap)
+		}
+	}
+
+	_, soft_mask := pdf.dict_get(dict, "SMask")
+	_, hard_mask := pdf.dict_get(dict, "Mask")
 	// Giant image streaming downsampler (gigapixel.pdf): stream row-by-row or pre-decode to DCT downscale when > 16 MiB
 	if !is_inline && total_raw_u64 > IMAGE_STREAM_THRESHOLD {
 		// DCT giant image (including multi-filter e.g. [/FlateDecode /DCTDecode]): decode pre-filters then IDCT downscale
@@ -381,7 +387,7 @@ decode_image_to_sampler :: proc(
 		}
 		if all_streamable && !eng.doc.security.enabled {
 			if row_bytes_u64 <= MAX_GIANT_ROW_BYTES && w64 <= i64(max(i32)) && h64 <= i64(max(i32)) {
-				if samp, ok_s := stream_giant_image_rows(eng, stm, owner, int(w64), int(h64), giant_dst_w, giant_dst_h, n_comps, bpc, int(row_bytes_u64), specs, cs, decode_arr, im_mask); ok_s {
+				if samp, ok_s := stream_giant_image_rows(eng, stm, owner, int(w64), int(h64), giant_dst_w, giant_dst_h, n_comps, bpc, int(row_bytes_u64), specs, cs, decode_arr, im_mask, soft_mask || hard_mask, ctm, depth); ok_s {
 					if owner.num != 0 {
 						ref_key := (u64(owner.num) << 16) | u64(owner.gen)
 						eng.image_cache[Image_Cache_Key{owner_key = ref_key, dst_w = dst_w, dst_h = dst_h, default_cs_key = current_default_cs_key(eng)}] = Cached_Image_Entry{samp = samp, is_mask = im_mask}
@@ -488,7 +494,7 @@ Giant_Row_Ctx :: struct {
 	box_acc_r:      []u64,
 	box_acc_g:      []u64,
 	box_acc_b:      []u64,
-	box_acc_cnt:    []u32,
+	box_acc_cnt:    []u64,
 }
 
 @(private)
@@ -527,10 +533,6 @@ sample_giant_row_into_rgba :: proc(ctx: ^Giant_Row_Ctx, sy: int, row: []u8) {
 		if ctx.box_cur_dy != target_y {
 			flush_giant_box_row(ctx)
 			ctx.box_cur_dy = target_y
-		} else if (sy & 6) != 0 && ctx.box_rows_acc >= 2 {
-			// Sample paired even+odd rows (sy % 8 in {0, 1}) so 1-px checkerboards average
-			// with exact 50/50 parity while cutting emitter-thread box work by 4x.
-			return
 		}
 		rlen := len(row)
 		if ctx.n_comps == 3 {
@@ -551,7 +553,7 @@ sample_giant_row_into_rgba :: proc(ctx: ^Giant_Row_Ctx, sy: int, row: []u8) {
 				ctx.box_acc_r[dx] += sr
 				ctx.box_acc_g[dx] += sg
 				ctx.box_acc_b[dx] += sb
-				ctx.box_acc_cnt[dx] += cnt
+				ctx.box_acc_cnt[dx] += u64(cnt)
 			}
 		} else {
 			for dx in 0..<ctx.dst_w {
@@ -567,7 +569,7 @@ sample_giant_row_into_rgba :: proc(ctx: ^Giant_Row_Ctx, sy: int, row: []u8) {
 				ctx.box_acc_r[dx] += sg
 				ctx.box_acc_g[dx] += sg
 				ctx.box_acc_b[dx] += sg
-				ctx.box_acc_cnt[dx] += cnt
+				ctx.box_acc_cnt[dx] += u64(cnt)
 			}
 		}
 		ctx.box_rows_acc += 1
@@ -597,7 +599,9 @@ stream_giant_image_rows :: proc(
 	specs: []codec.Filter_Spec,
 	cs: ^gfx.Color_Space,
 	decode_arr: []f64,
-	im_mask: bool,
+	im_mask, masked: bool,
+	ctm: gfx.Matrix_2D,
+	depth: int,
 ) -> (^Image_Sampler_Ctx, bool) {
 	if row_bytes <= 0 || row_bytes > MAX_GIANT_ROW_BYTES || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
 		return nil, false
@@ -614,18 +618,33 @@ stream_giant_image_rows :: proc(
 	}
 
 	MAX_GIANT_DECODED_BYTES :: u64(16) * 1024 * 1024 * 1024
-	tot_u64, ov_tot := pdf.checked_mul_u64(u64(row_bytes), u64(src_h))
+	tot_u64, ok_tot := pdf.checked_mul_u64(u64(row_bytes), u64(src_h))
 	pred_extra := u64(src_h) if has_pred else 0
-	if ov_tot {
+	if !ok_tot || tot_u64 > MAX_GIANT_DECODED_BYTES {
 		tot_u64 = MAX_GIANT_DECODED_BYTES
 	}
 	cap_ceiling := min(MAX_GIANT_DECODED_BYTES, u64(max(int)))
 	flate_cap := int(min(tot_u64 + pred_extra + 1024, cap_ceiling))
 	pred_cap := int(min(tot_u64 + 1024, cap_ceiling))
 
+	use_box := !masked && bpc == 8 && !im_mask && cs != nil &&
+		((n_comps == 3 && cs.kind == .Device_RGB && decode_arr[0] == 0.0 && decode_arr[1] == 1.0 && decode_arr[2] == 0.0 && decode_arr[3] == 1.0 && decode_arr[4] == 0.0 && decode_arr[5] == 1.0) ||
+		 (n_comps == 1 && cs.kind == .Device_Gray && decode_arr[0] == 0.0 && decode_arr[1] == 1.0))
+	boxes: []u64
+	if use_box { boxes = make([]u64, 4*dst_w, eng.allocator) }
+	defer delete(boxes, eng.allocator)
+	row_ctx := Giant_Row_Ctx{
+		src_w = src_w, src_h = src_h, dst_w = dst_w, dst_h = dst_h,
+		n_comps = n_comps, bpc = bpc, cs = cs, decode_arr = decode_arr,
+		im_mask = im_mask, use_box_rgb8 = use_box, box_cur_dy = -1,
+	}
+	if use_box {
+		row_ctx.box_acc_r, row_ctx.box_acc_g = boxes[:dst_w], boxes[dst_w:2*dst_w]
+		row_ctx.box_acc_b, row_ctx.box_acc_cnt = boxes[2*dst_w:3*dst_w], boxes[3*dst_w:]
+	}
 	can_par_slice := eng.doc.src.kind == .Slice && stm.data_offset >= 0 && stm.data_offset + length <= i64(len(eng.doc.src.data))
 	can_par_reader := eng.doc.src.kind == .Reader_At && eng.doc.src.reader_proc != nil && stm.data_offset >= 0 && stm.data_offset + length <= eng.doc.src.size
-	if has_flate && length >= codec.DEFAULT_PARALLEL_FLATE_MIN_BYTES && (can_par_slice || can_par_reader) {
+	if !masked && has_flate && length >= codec.DEFAULT_PARALLEL_FLATE_MIN_BYTES && (can_par_slice || can_par_reader) {
 		pred := specs[0].params.flate.predictor
 		if pred.predictor <= 1 {
 			pred = codec.Predictor_Params{
@@ -641,35 +660,7 @@ stream_giant_image_rows :: proc(
 			int((pred_row_bits + 7) / 8) == row_bytes
 		if pred_ok {
 			if rgba_buf, aerr := make([]gfx.RGBA_F64, dst_w * dst_h, eng.allocator); aerr == .None {
-				use_box := bpc == 8 && !im_mask && cs != nil &&
-					((n_comps == 3 && cs.kind == .Device_RGB && decode_arr[0] == 0.0 && decode_arr[1] == 1.0 && decode_arr[2] == 0.0 && decode_arr[3] == 1.0 && decode_arr[4] == 0.0 && decode_arr[5] == 1.0) ||
-					 (n_comps == 1 && cs.kind == .Device_Gray && decode_arr[0] == 0.0 && decode_arr[1] == 1.0))
-				row_ctx := Giant_Row_Ctx{
-					src_w        = src_w,
-					src_h        = src_h,
-					dst_w        = dst_w,
-					dst_h        = dst_h,
-					n_comps      = n_comps,
-					bpc          = bpc,
-					cs           = cs,
-					decode_arr   = decode_arr,
-					im_mask      = im_mask,
-					rgba_buf     = rgba_buf,
-					use_box_rgb8 = use_box,
-					box_cur_dy   = -1,
-				}
-				if use_box {
-					row_ctx.box_acc_r = make([]u64, dst_w, eng.allocator)
-					row_ctx.box_acc_g = make([]u64, dst_w, eng.allocator)
-					row_ctx.box_acc_b = make([]u64, dst_w, eng.allocator)
-					row_ctx.box_acc_cnt = make([]u32, dst_w, eng.allocator)
-				}
-				defer if use_box {
-					delete(row_ctx.box_acc_r, eng.allocator)
-					delete(row_ctx.box_acc_g, eng.allocator)
-					delete(row_ctx.box_acc_b, eng.allocator)
-					delete(row_ctx.box_acc_cnt, eng.allocator)
-				}
+				row_ctx.rgba_buf = rgba_buf
 				on_giant_row :: proc(raw_ctx: rawptr, row_index: int, row: []u8) -> codec.Error {
 					ctx := (^Giant_Row_Ctx)(raw_ctx)
 					if row_index < 0 || row_index >= ctx.src_h {
@@ -709,6 +700,8 @@ stream_giant_image_rows :: proc(
 					return samp, true
 				}
 				delete(rgba_buf, eng.allocator)
+				row_ctx.next_dst_y, row_ctx.box_rows_acc, row_ctx.box_cur_dy = 0, 0, -1
+				mem.zero_slice(boxes)
 			}
 		}
 	}
@@ -795,6 +788,15 @@ stream_giant_image_rows :: proc(
 		}
 	}
 
+	// Masks and Matte operate on original samples. Feed the regular
+	// sampler one row at a time, retaining neither a full image nor a
+	// second copy of the mask.
+	if masked {
+		samp, _, ok := pack_decoded_bytes_to_sampler(eng, src_w, src_h, n_comps, bpc,
+			dst_w, dst_h, nil, cs, decode_arr, im_mask, stm.dict, owner, ctm, depth, &active_io)
+		return samp, ok
+	}
+
 	row_buf := make([]u8, row_bytes, heap)
 	defer delete(row_buf, heap)
 
@@ -803,19 +805,7 @@ stream_giant_image_rows :: proc(
 		return nil, false
 	}
 
-	row_ctx := Giant_Row_Ctx{
-		src_w      = src_w,
-		src_h      = src_h,
-		dst_w      = dst_w,
-		dst_h      = dst_h,
-		n_comps    = n_comps,
-		bpc        = bpc,
-		cs         = cs,
-		decode_arr = decode_arr,
-		im_mask    = im_mask,
-		rgba_buf   = rgba_buf,
-	}
-
+	row_ctx.rgba_buf = rgba_buf
 	for sy in 0..<src_h {
 		// Read one source row
 		filled := 0
@@ -834,6 +824,7 @@ stream_giant_image_rows :: proc(
 		sample_giant_row_into_rgba(&row_ctx, sy, row_buf)
 	}
 
+	if use_box { flush_giant_box_row(&row_ctx) }
 	append(&eng.owned_img_bufs, rgba_buf)
 	samp, _ := new(Image_Sampler_Ctx, eng.arena_alloc)
 	samp^ = Image_Sampler_Ctx{
@@ -886,6 +877,7 @@ pack_decoded_bytes_to_sampler :: proc(
 	owner: pdf.Obj_Ref,
 	ctm: gfx.Matrix_2D,
 	depth: int,
+	rows: ^io.Stream = nil,
 ) -> (sampler: ^Image_Sampler_Ctx, is_imagemask: bool, ok: bool) {
 	if w <= 0 || h <= 0 || n_comps <= 0 || n_comps > gfx.MAX_COLOR_COMPONENTS || len(decode_arr) < 2 * n_comps {
 		return nil, false, false
@@ -1010,14 +1002,28 @@ pack_decoded_bytes_to_sampler :: proc(
 	prev_raw: [gfx.MAX_COLOR_COMPONENTS]u32
 	prev_col: gfx.RGBA_F64
 
+	row_buffer: []u8
+	if rows != nil { row_buffer = make([]u8, row_bytes, heap) }
+	defer delete(row_buffer, heap)
+	current := -1
 	for dy in 0..<out_h {
 		sy := int((i64(dy) * i64(h)) / i64(out_h))
-		row_off := sy * row_bytes
-		if row_off >= len(decoded) {
-			break
+		row_slice: []u8
+		if rows != nil {
+			for current < sy {
+				n, _ := io.read_full(rows^, row_buffer)
+				if n != row_bytes {
+					delete(rgba_buf, eng.allocator)
+					return nil, false, false
+				}
+				current += 1
+			}
+			row_slice = row_buffer
+		} else {
+			row_off := sy * row_bytes
+			if row_off >= len(decoded) { break }
+			row_slice = decoded[row_off:min(row_off + row_bytes, len(decoded))]
 		}
-		row_end := min(row_off + row_bytes, len(decoded))
-		row_slice := decoded[row_off:row_end]
 		dst_row_off := dy * out_w
 
 		if use_lut1 && smask_sampler == nil && mask_img_sampler == nil {

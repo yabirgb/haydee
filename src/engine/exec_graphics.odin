@@ -187,6 +187,8 @@ session_image_cache_put :: proc(
 }
 
 Subpixel_Form_Key :: struct {
+	line_width: f64,
+	default_cs: u64,
 	ref_key:   u64,
 	color_key: u64,
 }
@@ -201,6 +203,8 @@ Form_Raster_Key :: struct {
 	tex_w:     int,
 	tex_h:     int,
 	color_key: u64,
+	line_width: f64,
+	default_cs: u64,
 }
 
 Cached_ExtGState :: struct {
@@ -247,6 +251,13 @@ Image_Sampler_Ctx :: struct {
 }
 
 Engine_State_Frame :: struct {
+	// An isolated DeviceCMYK group may have a known uniform opaque
+	// backdrop. Keep inks until after the separable blend operation.
+	cmyk_group:         bool,
+	cmyk_opaque:        bool,
+	cmyk_rect:          gfx.Rect_F64,
+	cmyk_inks:          [4]f64,
+	cmyk_after:         u32,
 	fill_is_pattern:     bool,
 	stroke_is_pattern:   bool,
 	fill_pattern:        ^raster.Tiling_Pattern_Desc,
@@ -254,6 +265,7 @@ Engine_State_Frame :: struct {
 	fill_shading_pat:    ^raster.Shading_Desc,
 	stroke_shading_pat:  ^raster.Shading_Desc,
 	fill_pat_matrix:     gfx.Matrix_2D,
+	fill_pat_state:      ^Cached_ExtGState,
 	stroke_pat_matrix:   gfx.Matrix_2D,
 	fill_pat_base_ctm:   gfx.Matrix_2D,
 	stroke_pat_base_ctm: gfx.Matrix_2D,
@@ -293,6 +305,7 @@ Engine_Context :: struct {
 	active_xobjects:    [dynamic]pdf.Obj_Ref,
 	active_smask_refs:  [dynamic]pdf.Obj_Ref,
 	active_patterns:    [dynamic]pdf.Obj_Ref,
+	pattern_jobs:       ^[dynamic]Pattern_Job,
 	active_type3:       [dynamic]Type3_Active_Key,
 	type3_depth:        int,
 	in_type3_d1:        bool,
@@ -823,9 +836,18 @@ parse_blend_mode_name :: proc(name: string) -> (gfx.Blend_Mode, bool) {
 }
 
 @(private)
+resolved_number :: proc(eng: ^Engine_Context, d: pdf.Dict, key: string) -> (f64, bool) {
+	obj, found := pdf.dict_get(d, key)
+	if !found { return 0, false }
+	value, _, ok := resolve_to_arena(eng, obj)
+	if !ok { return 0, false }
+	return pdf.obj_as_f64(value)
+}
+
+@(private)
 parse_cached_extgstate :: proc(eng: ^Engine_Context, d: pdf.Dict) -> Cached_ExtGState {
 	c := Cached_ExtGState{}
-	if lw, ok := pdf.dict_get_number(d, "LW"); ok {
+	if lw, ok := resolved_number(eng, d, "LW"); ok {
 		c.has_lw = true
 		c.lw = lw
 	}
@@ -837,19 +859,19 @@ parse_cached_extgstate :: proc(eng: ^Engine_Context, d: pdf.Dict) -> Cached_ExtG
 		c.has_lj = true
 		c.lj = gfx.Line_Join(lj)
 	}
-	if ml, ok := pdf.dict_get_number(d, "ML"); ok {
+	if ml, ok := resolved_number(eng, d, "ML"); ok {
 		c.has_ml = true
 		c.ml = ml
 	}
-	if fl, ok := pdf.dict_get_number(d, "FL"); ok {
+	if fl, ok := resolved_number(eng, d, "FL"); ok {
 		c.has_fl = true
 		c.fl = fl
 	}
-	if ca_fill, ok := pdf.dict_get_number(d, "ca"); ok {
+	if ca_fill, ok := resolved_number(eng, d, "ca"); ok {
 		c.has_ca_fill = true
 		c.ca_fill = ca_fill
 	}
-	if ca_stroke, ok := pdf.dict_get_number(d, "CA"); ok {
+	if ca_stroke, ok := resolved_number(eng, d, "CA"); ok {
 		c.has_ca_stroke = true
 		c.ca_stroke = ca_stroke
 	}
@@ -2141,7 +2163,7 @@ emit_ir_path_draw :: proc(
 			if kind == .Path_Stroke {
 				scale := max(gfx.matrix_max_scale(ctm), 1.0)
 				w := max(gs.line_width, 1.0)
-				miter := max(gs.miter_limit, 1.0)
+				miter := max(gs.miter_limit, 1.5 if gs.line_cap == .Square else 1.0)
 				margin := 0.5 * w * scale * miter + 2.0
 				test_bb.x0 -= margin
 				test_bb.y0 -= margin
@@ -2169,6 +2191,29 @@ emit_ir_path_draw :: proc(
 		fill_c = fill_override^ if fill_override != nil else gfx.gstate_resolve_fill_rgba(gs)
 		strk_c = gfx.gstate_resolve_stroke_rgba(gs)
 	}
+	mode := gs.blend_mode
+	ef := &eng.eng_frames[len(eng.eng_frames)-1]
+	if ef.cmyk_group && kind == .Path_Fill && fill_override == nil &&
+	   gs.fill_cs == &gfx.DEVICE_CMYK_CS && gs.fill_color.count == 4 &&
+	   gs.alpha_fill == 1 && !gs.alpha_is_shape && !ef.has_smask && gfx.blend_mode_is_separable(mode) {
+		// ISO 32000-1 §11.3.5.1. On a fully covered rectangle the
+		// backdrop is constant, so no per-pixel ink buffer is needed.
+		r, rect := raster.is_axis_aligned_rect_path(p, ctm)
+		known := ef.cmyk_opaque && ef.cmyk_after == eng.ledger.prim_count &&
+		         r.x0 >= ef.cmyk_rect.x0 && r.y0 >= ef.cmyk_rect.y0 &&
+		         r.x1 <= ef.cmyk_rect.x1 && r.y1 <= ef.cmyk_rect.y1
+		if rect && (mode == .Normal || known) && r.x0 == math.floor(r.x0) && r.y0 == math.floor(r.y0) &&
+		   r.x1 == math.floor(r.x1) && r.y1 == math.floor(r.y1) {
+			for &ink, i in ef.cmyk_inks {
+				src := gfx.clamp01(gs.fill_color.components[i])
+				ink = src if mode == .Normal else 1-gfx.blend_channel(mode, 1-ink, 1-src)
+			}
+			ef.cmyk_opaque, ef.cmyk_rect = true, r
+			ef.cmyk_after = eng.ledger.prim_count+1
+			fill_c = gfx.color_to_srgb_rgba(gs.fill_cs, gfx.color_value_slice(ef.cmyk_inks[:]), 1)
+			mode = .Normal
+		}
+	}
 	style_id, err_s := ir.ledger_add_style(eng.ledger, ir.Style_Input{
 		fill_color     = {f32(fill_c.r), f32(fill_c.g), f32(fill_c.b), f32(fill_c.a)},
 		stroke_color   = {f32(strk_c.r), f32(strk_c.g), f32(strk_c.b), f32(strk_c.a)},
@@ -2179,7 +2224,7 @@ emit_ir_path_draw :: proc(
 		line_cap       = ir.Line_Cap(gs.line_cap),
 		line_join      = ir.Line_Join(gs.line_join),
 		fill_rule      = rule,
-		blend_mode     = gfx_to_ir_blend_mode(gs.blend_mode),
+		blend_mode     = gfx_to_ir_blend_mode(mode),
 		flatness       = gs.flatness,
 		alpha_is_shape = gs.alpha_is_shape,
 	})
@@ -2192,7 +2237,7 @@ emit_ir_path_draw :: proc(
 	if kind == .Path_Stroke || kind == .Path_Fill_Stroke {
 		scale := gfx.matrix_max_scale(ctm)
 		dev_w := max(gs.line_width * scale, 1.0)
-		miter := max(gs.miter_limit, 1.0)
+		miter := max(gs.miter_limit, 1.5 if gs.line_cap == .Square else 1.0)
 		margin := 0.5 * dev_w * miter + 2.0
 		dev_bb.x0 -= margin
 		dev_bb.y0 -= margin
@@ -2240,6 +2285,42 @@ emit_ir_path_draw :: proc(
 	}
 }
 
+// Independent line subpaths in a single stroke form a union. Remove
+// repeated segments before splitting into paint operations, otherwise
+// fractional edge coverage is applied once per chunk.
+@(private)
+unique_stroke_lines :: proc(p: raster.Path) -> raster.Path {
+	if len(p.points) != len(p.verbs) || len(p.verbs)%2 != 0 { return p }
+	for v, i in p.verbs {
+		if v != (.Move_To if i%2 == 0 else .Line_To) { return p }
+	}
+	seen := make(map[[2]gfx.Vec2]bool)
+	defer delete(seen)
+	n := 0
+	for i := 0; i < len(p.points); i += 2 {
+		line := [2]gfx.Vec2{p.points[i], p.points[i+1]}
+		if line in seen { continue }
+		// Keep memory bounded on paths made entirely of distinct segments.
+		if len(seen) < 65_536 { seen[line] = true }
+		p.points[n], p.points[n+1] = line[0], line[1]
+		n += 2
+	}
+	return {verbs = p.verbs[:n], points = p.points[:n]}
+}
+
+@(private)
+clip_is_rect_collection :: proc(p: raster.Path) -> bool {
+	if len(p.verbs)%5 != 0 || len(p.points) != len(p.verbs)/5*4 { return false }
+	for i := 0; i < len(p.verbs); i += 5 {
+		j := i/5*4
+		if p.verbs[i] != .Move_To || p.verbs[i+1] != .Line_To || p.verbs[i+2] != .Line_To ||
+		   p.verbs[i+3] != .Line_To || p.verbs[i+4] != .Close { return false }
+		a, b, c, d := p.points[j], p.points[j+1], p.points[j+2], p.points[j+3]
+		if a.y != b.y || b.x != c.x || c.y != d.y || d.x != a.x { return false }
+	}
+	return true
+}
+
 @(private)
 paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fill_Rule, do_stroke: bool) {
 	gs := gfx.gstate_current(&eng.gstate_stack)
@@ -2279,7 +2360,13 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 			if do_fill {
 				if ef.fill_is_pattern && ef.fill_shading_pat != nil {
 					pat_ctm := gfx.matrix_multiply(ef.fill_pat_matrix, ef.fill_pat_base_ctm)
-					emit_ir_shading_draw(eng, ef.fill_shading_pat, gs.ctm, gs.alpha_fill, gs.blend_mode, gs.alpha_is_shape, p, ir.Fill_Rule(rule), true, true, pat_ctm, gs.flatness)
+					alpha, mode, ais := gs.alpha_fill, gs.blend_mode, gs.alpha_is_shape
+					if state := ef.fill_pat_state; state != nil {
+						if state.has_bm { mode = state.bm }
+						if state.has_ca_fill { alpha = gfx.clamp01(state.ca_fill) }
+						if state.has_ais { ais = state.ais }
+					}
+					emit_ir_shading_draw(eng, ef.fill_shading_pat, gs.ctm, alpha, mode, ais, p, ir.Fill_Rule(rule), true, true, pat_ctm, gs.flatness)
 				} else if ef.fill_is_pattern && ef.fill_pattern != nil {
 					c_pat := ef.fill_uncol_rgba
 					c_pat.a = gs.alpha_fill
@@ -2296,7 +2383,7 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 				   len(p.verbs) > 32_768 && gs.alpha_stroke >= 1.0 - 1e-6 &&
 				   gs.blend_mode == .Normal && !gs.alpha_is_shape && !ef.has_smask &&
 				   len(gfx.gstate_dash_slice(gs)) == 0 {
-					emit_chunked_stroke_path(eng, p, gs, gs.ctm)
+					emit_chunked_stroke_path(eng, unique_stroke_lines(p), gs, gs.ctm)
 				} else {
 					emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, gs, gs.ctm)
 				}
@@ -2308,7 +2395,7 @@ paint_current_path :: proc(eng: ^Engine_Context, do_fill: bool, rule: raster.Fil
 	}
 
 	if eng.pending_clip != .None && len(p.verbs) > 0 {
-		if !do_fill && !do_stroke && len(p.verbs) > MAX_CLIP_VERBS {
+		if !do_fill && !do_stroke && len(p.verbs) > MAX_CLIP_VERBS && !clip_is_rect_collection(p) {
 			// Bound pathological multi-million-point clip paths (e.g. recorte_millones) in-place before reset
 			eng.path_builder.verbs[MAX_CLIP_VERBS - 1] = .Close
 			pt_cap := min(len(p.points), MAX_CLIP_VERBS)
@@ -3330,6 +3417,7 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 				if is_p {
 					ef.fill_is_pattern = true
 					ef.fill_pattern = nil
+					ef.fill_pat_state = nil
 					ef.fill_shading_pat = nil
 					if base_cs != nil {
 						gfx.gstate_set_fill_cs(gs, base_cs)
@@ -3499,6 +3587,7 @@ apply_sc_scn :: proc(eng: ^Engine_Context, is_fill: bool, is_scn: bool, operands
 		if is_fill {
 			ef.fill_is_pattern = true
 			ef.fill_pattern = nil
+			ef.fill_pat_state = nil
 			ef.fill_shading_pat = nil
 		} else {
 			ef.stroke_is_pattern = true
@@ -3539,6 +3628,13 @@ apply_sc_scn :: proc(eng: ^Engine_Context, is_fill: bool, is_scn: bool, operands
 								cur_base := eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]
 								if is_fill {
 									ef.fill_shading_pat = sh_desc
+									if state, has_state := pdf.dict_get(pd, "ExtGState"); has_state {
+										obj, _, ok := resolve_to_arena(eng, state)
+										if dict, valid := obj.(pdf.Dict); ok && valid {
+											ef.fill_pat_state = new(Cached_ExtGState, eng.arena_alloc)
+											ef.fill_pat_state^ = parse_cached_extgstate(eng, dict)
+										}
+									}
 									ef.fill_pat_matrix = pmat
 									ef.fill_pat_base_ctm = cur_base
 								} else {
