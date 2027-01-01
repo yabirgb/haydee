@@ -149,3 +149,28 @@ test_100k_chained_clips_o_row_width_memory :: proc(t: ^testing.T) {
 	// Top edge pixel row 4 (y >= 4.25 -> 6/8 = 0.75) at interior x=30
 	testing.expect(t, abs(raster.band_clip_row_coverage(&cs, 4, 30) - 0.75) < 1e-6)
 }
+
+@(test)
+test_paired_crossings_match_general_scan :: proc(t: ^testing.T) {
+	// Coincident opposite crossings cancel, forcing the general converter
+	// without changing either fill rule. The first pair crosses mid-band.
+	edges := []raster.Band_Edge{
+		{1.0625, 0, 13.0625, 8, 1}, {14.9375, 0, 2.9375, 8, -1},
+		{7, 0, 7, 8, 1}, {7, 0, 7, 8, -1},
+	}
+	rules := []raster.Fill_Rule{.Even_Odd, .Non_Zero}
+	for rule in rules {
+		states: [2]raster.Band_Clip_State
+		for &cs, i in states {
+			raster.band_clip_init(&cs, 16, 8)
+			raster.band_clip_apply_rect(&cs, 2.25, 0, 12.75, 8)
+			raster.band_clip_apply_edges(&cs, edges[:2+2*i], rule)
+		}
+		for y in 0..<8 {
+			for x in 0..<16 {
+				testing.expect_value(t, raster.band_clip_row_coverage(&states[0], y, x), raster.band_clip_row_coverage(&states[1], y, x))
+			}
+		}
+		for &cs in states { raster.band_clip_destroy(&cs) }
+	}
+}

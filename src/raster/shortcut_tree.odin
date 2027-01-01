@@ -329,6 +329,7 @@ Shortcut_BVH_Node :: struct {
 
 @(private)
 Shortcut_Scope_Meta :: struct {
+	empty_clip_end:        i32,
 	match_idx:             i32,
 	subtree_bbox:          gfx.Rect_F64,
 	subtree_unbounded:     bool,
@@ -543,6 +544,19 @@ shortcut_plan_build_soa :: proc(hot: ^Hot_Cmd_SoA, allocator := context.allocato
 					}
 				}
 			}
+		}
+	}
+
+	// Within each layer, intersection can only shrink. Once a band's
+	// clip is empty, skip the rest of the paint/clip core in one jump.
+	// State changes (including q/Q, masks and groups) delimit the layer.
+	// Prefix and suffix draws retain their normal independent dispatch.
+	end_layer := n
+	for i := n-1; i >= 0; i -= 1 {
+		if kinds[i] == .Clip_Path {
+			plan.scopes[i].empty_clip_end = i32(end_layer)
+		} else if !is_pure_draw_cmd_kind(kinds[i]) {
+			end_layer = i
 		}
 	}
 

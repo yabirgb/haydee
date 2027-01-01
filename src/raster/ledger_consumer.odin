@@ -291,6 +291,16 @@ ledger_to_soa :: proc(
 			rule := ir_rule_to_raster(cn.rule)
 			tmp_cmd := Render_Cmd{kind = .Clip_Path, path = path, rule = rule}
 			dbb, is_r, _ := compute_cmd_bbox_for_ctm(tmp_cmd, c_ctm)
+			// No command can observe the intermediate clip between two
+			// adjacent W n operations. Both band backends use device bounds
+			// for rects, including inverted bounds for a disjoint intersection.
+			last := len(kinds_dyn)-1
+			if is_r && last >= 0 && kinds_dyn[last] == .Clip_Path && hot_flag_has(flags_dyn[last], .Is_Rect) {
+				prev := &bboxes_dyn[last]
+				prev.x0, prev.y0 = max(prev.x0, dbb.x0), max(prev.y0, dbb.y0)
+				prev.x1, prev.y1 = min(prev.x1, dbb.x1), min(prev.y1, dbb.y1)
+				continue
+			}
 			f: u8 = hot_flag_bit(.Is_Rect) if is_r else 0
 			cur_clip_layer = next_clip_layer
 			next_clip_layer += 1

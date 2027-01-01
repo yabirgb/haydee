@@ -850,7 +850,30 @@ band_clip_apply_edges :: proc(
 		min_r := bw_f
 		max_r := 0.0
 
-		for sr in 0..<8 {
+		// Two opposite crossings spanning all sample rows enclose exactly
+		// one interval under either rule. Clamp after sorting, including
+		// crossings outside the active span. Keep the same recurrence as
+		// the general scan converter to preserve sample-boundary ties.
+		paired := len(active_edges) == 2 && active_edges[0].dir != 0 && active_edges[0].dir == -active_edges[1].dir &&
+		          active_edges[0].y0 <= row_y0 && active_edges[1].y0 <= row_y0 &&
+		          active_edges[0].y1 >= row_y1 && active_edges[1].y1 >= row_y1 &&
+		          w_left_sr == [8]int{}
+		if paired {
+			a, b := active_edges[0], active_edges[1]
+			for sr in 0..<8 {
+				l := max(min(a.xc, b.xc), px_lo_f)
+				r := min(max(a.xc, b.xc), px_hi_f)
+				a.xc += a.x_step
+				b.xc += b.x_step
+				if r <= l { continue }
+				iv_l[sr], iv_r[sr] = l, r
+				min_l, max_l = min(min_l, l), max(max_l, l)
+				min_r, max_r = min(min_r, r), max(max_r, r)
+				any_iv = true
+			}
+		}
+
+		for sr := 0; !paired && sr < 8; sr += 1 {
 			yc := row_y0 + (f64(sr) + 0.5) * 0.125
 			clear(&cs.scratch_crossings)
 			w_left := w_left_sr[sr]

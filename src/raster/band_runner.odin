@@ -223,12 +223,8 @@ pending_clip_fill_save :: proc(pf: ^Pending_Clip_Fill, surf: ^Band_Surface, cs: 
 			continue
 		}
 		row := band_clip_active_row(cs, r)
-		cnt: i32 = 0
-		for sp in row {
-			append(&pf.spans, sp)
-			cnt += 1
-		}
-		pf.row_lens[r] = cnt
+		append(&pf.spans, ..row)
+		pf.row_lens[r] = i32(len(row))
 	}
 }
 
@@ -1583,7 +1579,7 @@ exec_cmds_onto_surface_soa :: proc(
 		case .Clip_Path:
 			if cur_clip.kind == .Empty {
 				virtual.arena_temp_end(cmd_tmp)
-				cmd_idx += 1
+				cmd_idx = int(plan.scopes[cmd_idx].empty_clip_end) if use_plan else cmd_idx + 1
 				continue
 			}
 			r := bboxes[cmd_idx]

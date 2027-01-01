@@ -828,6 +828,10 @@ render_single_band_rgba8 :: proc(
 
 	cmd_idx := 0
 	for cmd_idx < hot.count {
+		if use_plan && cur_clip.kind == .Empty && kinds[cmd_idx] == .Clip_Path {
+			cmd_idx = int(plan.scopes[cmd_idx].empty_clip_end)
+			continue
+		}
 		if use_plan && plan.run_by_cmd[cmd_idx] >= 0 {
 			run_idx := int(plan.run_by_cmd[cmd_idx])
 			active_win := clip_intersect_surf_window(root_win, &cur_clip)
