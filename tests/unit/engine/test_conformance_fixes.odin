@@ -318,7 +318,9 @@ test_cs_resource_overrides_abbrev_and_default_cs :: proc(t: ^testing.T) {
 	testing.expect(t, tr[0] <= 5 && tr[1] >= 245 && tr[2] <= 5, "/DefaultRGB redirected rg cleanly without infinite recursion")
 
 	bl := px_rgba(&fb, 16, 48)
-	testing.expect(t, bl[2] >= 245 && bl[0] <= 5 && bl[1] <= 5, "Inline image [/I /RGB ...] retained inline abbreviations")
+	// Inline image [/I /RGB 0 <0000FF>] expands /RGB -> /DefaultRGB per ISO 32000-1 §8.6.5.6,
+	// mapping (0, 0, 1) via { 3 1 roll pop 0 } -> (1, 0, 0) pure red!
+	testing.expect(t, bl[0] >= 245 && bl[1] <= 5 && bl[2] <= 5, "Inline image [/I /RGB ...] retained inline abbreviations and honored /DefaultRGB")
 }
 
 @(test)
@@ -427,8 +429,9 @@ test_compound_fill_stroke_knockout_and_type3_tr3 :: proc(t: ^testing.T) {
 	testing.expect(t, abs(int(ko_px[1]) - 102) <= 5 && abs(int(ko_px[2]) - 153) <= 5, "Knockout stroke blended cleanly against initial blue backdrop")
 
 	// Type 3 'A' at PDF [10..38, 10..38] -> dev x=24, y=76
+	// ISO 32000-1 §9.3.6: Tr=3 (Invisible) IS honored for Type 3 fonts, so blue backdrop remains visible.
 	t3_px := px_rgba(&fb, 24, 76)
-	testing.expect(t, t3_px[0] >= 250 && t3_px[1] <= 5 && t3_px[2] <= 5, "Type 3 glyph rendered despite 3 Tr invisible text mode")
+	testing.expect(t, t3_px[0] <= 5 && t3_px[1] <= 5 && t3_px[2] >= 250, "Type 3 glyph hidden in 3 Tr invisible text mode")
 }
 
 @(test)

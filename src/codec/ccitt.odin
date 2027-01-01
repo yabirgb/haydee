@@ -1138,18 +1138,14 @@ _ccitt_decode_next_row :: proc(d: ^CCITT_Decoder) -> Error {
 
 			use_1d := true
 			if p.k > 0 {
-				if p.end_of_line || d.rows_decoded == 0 {
-					tag, ok, terr := _ccitt_read_bit(d)
-					if terr != .None {
-						return terr
-					}
-					if !ok {
-						return .Truncated_Input
-					}
-					use_1d = tag == 1
-				} else {
-					use_1d = (d.rows_decoded % p.k) == 0
+				tag, ok, terr := _ccitt_read_bit(d)
+				if terr != .None {
+					return terr
 				}
+				if !ok {
+					return .Truncated_Input
+				}
+				use_1d = tag == 1
 			}
 
 			is_eol_only: bool

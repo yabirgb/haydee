@@ -7,6 +7,7 @@ import codec "../codec"
 import common "../common"
 import font "../font"
 import gfx "../gfx"
+import ir "../ir"
 import pdf "../pdf"
 import raster "../raster"
 import sem "../semantic"
@@ -279,6 +280,8 @@ Subpixel_Ascii_Glyph :: struct {
 Text_Engine_State :: struct {
 	in_text_obj:         bool,
 	in_tk_group:         bool,
+	tk_bt_prim_idx:      u32,
+	tk_bt_ledger:        ^ir.Display_Ledger,
 	tm:                  gfx.Matrix_2D,
 	tlm:                 gfx.Matrix_2D,
 	clip_pb:             raster.Path_Builder,
@@ -305,6 +308,8 @@ text_state_init :: proc(ts: ^Text_Engine_State, arena_alloc, std_alloc: mem.Allo
 text_state_reset :: proc "contextless" (ts: ^Text_Engine_State) {
 	ts.in_text_obj = false
 	ts.in_tk_group = false
+	ts.tk_bt_prim_idx = 0
+	ts.tk_bt_ledger = nil
 	ts.tm = gfx.MATRIX_IDENTITY
 	ts.tlm = gfx.MATRIX_IDENTITY
 	ts.has_clip_pb = false
@@ -375,6 +380,8 @@ text_exec_operator :: proc(
 				if ts.has_clip_pb {
 					text_flush_clip(eng)
 				}
+				ts.tk_bt_ledger = eng.ledger
+				ts.tk_bt_prim_idx = eng.ledger.prim_count if eng.ledger != nil else 0
 			}
 			ts.in_text_obj = true
 			ts.tm = gfx.MATRIX_IDENTITY
@@ -454,6 +461,8 @@ text_exec_operator :: proc(
 			if ts.has_clip_pb {
 				text_flush_clip(eng)
 			}
+			ts.tk_bt_ledger = eng.ledger
+			ts.tk_bt_prim_idx = eng.ledger.prim_count if eng.ledger != nil else 0
 		}
 		ts.in_text_obj = true
 		ts.tm = gfx.MATRIX_IDENTITY
@@ -906,7 +915,11 @@ _text_show_bytes :: proc(eng: ^Engine_Context, raw: []u8) {
 	if ts.in_text_obj && !ts.in_tk_group && gs.text_knockout &&
 	   eng.oc_hidden_depth == 0 && eng.ledger != nil && (has_fill || has_stroke) &&
 	   (gs.alpha_fill < 1.0 || gs.alpha_stroke < 1.0 || gs.blend_mode != .Normal) {
-		emit_ir_group_begin(eng, false, true, 1.0, .Normal, common.RECT_EMPTY)
+		if ts.tk_bt_ledger == eng.ledger && ts.tk_bt_prim_idx < eng.ledger.prim_count && !eng.ledger.bucket_on_emit {
+			emit_ir_group_begin_at(eng, ts.tk_bt_prim_idx, false, true, 1.0, .Normal, common.RECT_EMPTY)
+		} else {
+			emit_ir_group_begin(eng, false, true, 1.0, .Normal, common.RECT_EMPTY)
+		}
 		ts.in_tk_group = true
 	}
 
@@ -950,10 +963,14 @@ _text_show_bytes :: proc(eng: ^Engine_Context, raw: []u8) {
 			sem_bbox = gfx.rect_union(sem_bbox, gbox_dev)
 		}
 
-		// Render glyph (ISO 32000-1 §9.3.6: Tr does not affect Type 3 fonts; elide subpixel < 0.02px outline draws).
+		// Render glyph (ISO 32000-1 §9.3.6: only Tr=3 (Invisible) affects Type 3 fonts; elide subpixel < 0.02px outline draws).
 		if rf.subtype == .Type3 {
-			if eng.oc_hidden_depth == 0 {
-				_exec_type3_glyph(eng, rf, code.bytes[0], t_glyph_to_user)
+			if eng.oc_hidden_depth == 0 && mode != .Invisible {
+				t3_wx, t3_wy, has_t3_adv := _exec_type3_glyph(eng, rf, code.bytes[0], t_glyph_to_user)
+				if has_t3_adv && abs(adv_text.x) < 1e-12 && abs(adv_text.y) < 1e-12 {
+					adv_text.x = rf.font_matrix.a * t3_wx + rf.font_matrix.c * t3_wy
+					adv_text.y = rf.font_matrix.b * t3_wx + rf.font_matrix.d * t3_wy
+				}
 			}
 		} else if !subpixel_elide && (mode != .Invisible || has_clip) && eng.ledger != nil && int(eng.ledger.prim_count) < MAX_RENDER_CMDS {
 			emitted_color := false
@@ -1327,13 +1344,12 @@ _emit_glyph_fill :: proc(
 	cur_gs := gfx.gstate_current(&eng.gstate_stack)
 	cur_ef := &eng.eng_frames[len(eng.eng_frames) - 1]
 	if cur_ef.fill_is_pattern && cur_ef.fill_shading_pat != nil {
-		pat_ctm := gfx.matrix_multiply(cur_ef.fill_pat_matrix, eng.base_ctm_stack[len(eng.base_ctm_stack) - 1])
+		pat_ctm := gfx.matrix_multiply(cur_ef.fill_pat_matrix, cur_ef.fill_pat_base_ctm)
 		emit_ir_shading_draw(eng, cur_ef.fill_shading_pat, ctm, cur_gs.alpha_fill, cur_gs.blend_mode, cur_gs.alpha_is_shape, p, .Non_Zero, true, true, pat_ctm, cur_gs.flatness)
 	} else if cur_ef.fill_is_pattern && cur_ef.fill_pattern != nil {
 		c_pat := cur_ef.fill_uncol_rgba
 		c_pat.a = cur_gs.alpha_fill
-		base_ctm := eng.base_ctm_stack[len(eng.base_ctm_stack) - 1]
-		emit_ir_pattern_draw(eng, p, .Non_Zero, ctm, cur_gs.flatness, c_pat, cur_gs.blend_mode, cur_gs.alpha_is_shape, cur_ef.fill_pattern, true, base_ctm)
+		emit_ir_pattern_draw(eng, p, .Non_Zero, ctm, cur_gs.flatness, c_pat, cur_gs.blend_mode, cur_gs.alpha_is_shape, cur_ef.fill_pattern, true, cur_ef.fill_pat_base_ctm)
 	} else {
 		use_cached := cached.has_ir_path && eng.ledger == eng.root_ledger
 		emit_ir_path_draw(eng, p, .Path_Fill, .Non_Zero, cur_gs, ctm, nil, cached.ir_path_id, cached.ir_path_rect, use_cached)
@@ -1352,7 +1368,12 @@ _emit_glyph_stroke :: proc(
 	}
 	ensure_smask_synced(eng)
 	cur_gs := gfx.gstate_current(&eng.gstate_stack)
-	emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, cur_gs, ctm)
+	cur_ef := &eng.eng_frames[len(eng.eng_frames) - 1]
+	if cur_ef.stroke_is_pattern && (cur_ef.stroke_shading_pat != nil || cur_ef.stroke_pattern != nil) {
+		emit_ir_patterned_stroke(eng, p, cur_gs, cur_ef, ctm)
+	} else {
+		emit_ir_path_draw(eng, p, .Path_Stroke, .Non_Zero, cur_gs, ctm)
+	}
 }
 
 @(private="file")
@@ -1416,28 +1437,37 @@ _exec_type3_glyph :: proc(
 	rf: ^font.Resolved_Font,
 	code: u8,
 	t_glyph_to_user: gfx.Matrix_2D,
-) {
+) -> (d_wx, d_wy: f64, has_d_adv: bool) {
 	if eng.type3_depth >= MAX_TYPE3_DEPTH || eng.total_type3_calls >= MAX_TYPE3_CALLS || eng.ledger == nil || int(eng.ledger.prim_count) >= MAX_RENDER_CMDS {
-		return
+		return 0, 0, false
 	}
 	for act in eng.active_type3 {
 		if act.rf == rf && act.code == code {
-			return // Cyclic Type 3 glyph recursion (`type3_anidado`)
+			return 0, 0, false // Cyclic Type 3 glyph recursion (`type3_anidado`)
 		}
 	}
 	gp, has_gp := font.font_type3_charproc(rf, code)
 	if !has_gp {
-		return
+		return 0, 0, false
 	}
 
 	eng.total_type3_calls += 1
 	eng.type3_depth += 1
 	saved_d1 := eng.in_type3_d1
+	saved_d_valid := eng.type3_d_valid
+	saved_d_wx := eng.type3_d_wx
+	saved_d_wy := eng.type3_d_wy
 	eng.in_type3_d1 = false
+	eng.type3_d_valid = false
+	eng.type3_d_wx = 0.0
+	eng.type3_d_wy = 0.0
 	append(&eng.active_type3, Type3_Active_Key{rf = rf, code = code})
 	defer {
 		pop(&eng.active_type3)
 		eng.in_type3_d1 = saved_d1
+		eng.type3_d_valid = saved_d_valid
+		eng.type3_d_wx = saved_d_wx
+		eng.type3_d_wy = saved_d_wy
 		eng.type3_depth -= 1
 	}
 
@@ -1453,7 +1483,7 @@ _exec_type3_glyph :: proc(
 	// CTM_char = FontMatrix * T_glyph_to_user * CTM_outer
 	next_ctm := gfx.matrix_multiply(fm, gfx.matrix_multiply(t_glyph_to_user, gs.ctm))
 	if !gfx.matrix_is_finite(next_ctm) {
-		return
+		return 0, 0, false
 	}
 	gs.ctm = next_ctm
 
@@ -1473,10 +1503,12 @@ _exec_type3_glyph :: proc(
 	saved_ts := eng.text_state
 	text_state_reset(&eng.text_state)
 	raster.path_builder_init(&eng.text_state.clip_pb, eng.arena_alloc)
-	eng.text_state.scratch_outline = saved_ts.scratch_outline
-	eng.text_state.has_scratch     = saved_ts.has_scratch
+	eng.text_state.scratch_outline     = saved_ts.scratch_outline
+	eng.text_state.has_scratch         = saved_ts.has_scratch
+	eng.text_state.colr_layers_scratch = saved_ts.colr_layers_scratch
 	defer {
-		saved_ts.scratch_outline = eng.text_state.scratch_outline
+		saved_ts.scratch_outline     = eng.text_state.scratch_outline
+		saved_ts.colr_layers_scratch = eng.text_state.colr_layers_scratch
 		eng.text_state = saved_ts
 	}
 
@@ -1504,4 +1536,5 @@ _exec_type3_glyph :: proc(
 	} else {
 		exec_content_stream(eng, pdf.Object(gp.stream))
 	}
+	return eng.type3_d_wx, eng.type3_d_wy, eng.type3_d_valid
 }

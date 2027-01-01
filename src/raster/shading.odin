@@ -190,7 +190,7 @@ read_mesh_vertex :: proc "contextless" (
 ) -> (v: Mesh_Vertex, ok: bool) {
 	if has_flag {
 		f_raw := bit_reader_read(r, b_flag) or_return
-		v.flag = u8(f_raw)
+		v.flag = u8(f_raw) & 3
 	}
 	x_raw := bit_reader_read(r, b_coord) or_return
 	y_raw := bit_reader_read(r, b_coord) or_return
@@ -943,8 +943,8 @@ stream_shading_mesh_to_sink :: proc(
 			if !ok_f {
 				break
 			}
-			flag := u8(f_raw)
-			if flag > 3 || (flag != 0 && !has_prev) {
+			flag := u8(f_raw) & 3
+			if flag != 0 && !has_prev {
 				return .Invalid_Shading
 			}
 

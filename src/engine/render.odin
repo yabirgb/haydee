@@ -517,8 +517,13 @@ _render_page_impl :: proc(
 		}
 	}
 
-	// Execute page content streams
+	// Execute page content streams inside an isolated graphics state so annotations
+	// never inherit leftover clips, CTM, or SMask from the page content stream (ISO 32000-1 §12.5.5).
+	push_graphics_state(&eng)
 	exec_content_stream(&eng, page.contents)
+	for len(eng.gstate_stack.items) > 1 {
+		pop_graphics_state(&eng)
+	}
 
 	// Execute visible /AP /N annotation appearances
 	if opts.render_annots {

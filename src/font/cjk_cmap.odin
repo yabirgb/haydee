@@ -97,6 +97,8 @@ cjk_cmap_lookup_info :: proc "contextless" (name: string) -> (info: CJK_CMap_Inf
 
 	case "90ms-RKSJ-H":
 		return CJK_CMap_Info{"90ms-RKSJ-H", .RKSJ_90ms, .Japan1, .Horizontal, false, false, -1}, true
+	case "90pv-RKSJ-H":
+		return CJK_CMap_Info{"90pv-RKSJ-H", .RKSJ_90ms, .Japan1, .Horizontal, false, false, -1}, true
 	case "90msp-RKSJ-H":
 		return CJK_CMap_Info{"90msp-RKSJ-H", .RKSJ_90ms, .Japan1, .Horizontal, false, false, 18}, true
 	case "83pv-RKSJ-H":
@@ -140,10 +142,14 @@ cjk_cmap_lookup_info :: proc "contextless" (name: string) -> (info: CJK_CMap_Inf
 		return CJK_CMap_Info{"B5pc-H", .B5pc, .CNS1, .Horizontal, false, false, -1}, true
 	case "ETen-B5-H":
 		return CJK_CMap_Info{"ETen-B5-H", .B5pc, .CNS1, .Horizontal, false, false, -1}, true
+	case "ETenms-B5-H":
+		return CJK_CMap_Info{"ETenms-B5-H", .B5pc, .CNS1, .Horizontal, false, false, -1}, true
 	case "B5pc-V":
 		return CJK_CMap_Info{"B5pc-V", .B5pc, .CNS1, .Vertical, false, false, -1}, true
 	case "ETen-B5-V":
 		return CJK_CMap_Info{"ETen-B5-V", .B5pc, .CNS1, .Vertical, false, false, -1}, true
+	case "ETenms-B5-V":
+		return CJK_CMap_Info{"ETenms-B5-V", .B5pc, .CNS1, .Vertical, false, false, -1}, true
 	case "CNS-EUC-H":
 		return CJK_CMap_Info{"CNS-EUC-H", .B5pc, .CNS1, .Horizontal, false, false, 30}, true
 	case "CNS-EUC-V":
@@ -396,7 +402,7 @@ _cjk_cmap_populate :: proc(
 		_cmap_add_codespace(cm, {0xA1, 0x40}, {0xFE, 0x7E}) or_return
 		_cmap_add_codespace(cm, {0xA1, 0xA1}, {0xFE, 0xFE}) or_return
 		_cmap_add_cid_range(cm, 0x20, 0x7E, 1, 1) or_return
-		if info.name == "ETen-B5-H" || info.name == "ETen-B5-V" {
+		if info.name == "ETen-B5-H" || info.name == "ETen-B5-V" || info.name == "ETenms-B5-H" || info.name == "ETenms-B5-V" {
 			_add_cjk_cid_table(cm, CJK_ETEN_B5_H_RANGES[:]) or_return
 			if info.wmode == .Vertical {
 				_add_cjk_cid_table(cm, CJK_ETEN_B5_V_OVERRIDES[:]) or_return

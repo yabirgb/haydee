@@ -7,9 +7,9 @@ import codec "../codec"
 import pdf "../pdf"
 
 STREAM_CHUNK_BYTES       :: 64 * 1024
-MAX_CONTENT_TOKENS       :: 200_000_000
+MAX_CONTENT_TOKENS       :: 1_000_000_000
 MAX_INLINE_IMAGE_BYTES   :: 32 * 1024 * 1024
-STREAM_FLATE_MAX_UNPACK  :: 512 * 1024 * 1024
+STREAM_FLATE_MAX_UNPACK  :: 2 * 1024 * 1024 * 1024
 MAX_ARRAY_CHUNK          :: 4096
 
 Content_Token_Kind :: enum u8 {
@@ -986,6 +986,9 @@ token_to_pdf_object :: proc(r: ^Content_Stream_Reader, alloc: mem.Allocator) -> 
 				} else if w == "-" || w == "+" || w == "." {
 					// Degenerate zero-digit number token inside array (e.g. bug1953099 `-(e)` in TJ)
 					val = f64(0.0)
+				} else if len(stack) > 0 && stack[len(stack) - 1].kind == .Array {
+					// Tolerate stray operators/keywords inside content-stream arrays (e.g. operator-in-TJ-array)
+					continue
 				} else {
 					return nil, false
 				}

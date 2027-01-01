@@ -1329,6 +1329,66 @@ ledger_emit_group_begin :: proc(
 	return ledger_add_primitive(l, .Begin_Group, desc.bbox, group_id, clip_id, style_id, SEMANTIC_NONE, {.Force_Emit})
 }
 
+// Inserts a Begin_Group primitive at `at_id` (shifting [at_id ..< prim_count) right by 1).
+// Used for lazy ISO 32000-1 §9.3.8 Text Knockout groups when a BT..ET starts opaque and later turns translucent.
+@(require_results)
+ledger_insert_group_begin_at :: proc(
+	l: ^Display_Ledger,
+	at_id: u32,
+	group_id: u32,
+	clip_id: u32 = CLIP_NONE,
+	style_id: u32 = STYLE_NONE,
+) -> (prim_id: u32, emitted: bool, err: IR_Error) {
+	if l == nil || l.bucket_on_emit || at_id >= l.prim_count {
+		return ledger_emit_group_begin(l, group_id, clip_id, style_id)
+	}
+	last_id, ok_em, e := ledger_emit_group_begin(l, group_id, clip_id, style_id)
+	if e != .None || !ok_em {
+		return last_id, ok_em, e
+	}
+	// Save newly appended Begin_Group fields
+	lc := l.prim_chunks[last_id / PRIMS_PER_CHUNK]
+	ls := last_id % PRIMS_PER_CHUNK
+	bg_kind    := lc.kinds[ls]
+	bg_flags   := lc.flags[ls]
+	bg_bbox    := lc.bboxes[ls]
+	bg_clip    := lc.clip_ids[ls]
+	bg_style   := lc.style_ids[ls]
+	bg_ctm     := lc.ctm_ids[ls]
+	bg_payload := lc.payload_ids[ls]
+	bg_sem     := lc.semantic_ids[ls]
+
+	// Shift [at_id ..< last_id) -> [at_id + 1 ..= last_id]
+	for idx := last_id; idx > at_id; idx -= 1 {
+		dst_c := l.prim_chunks[idx / PRIMS_PER_CHUNK]
+		dst_s := idx % PRIMS_PER_CHUNK
+		src_c := l.prim_chunks[(idx - 1) / PRIMS_PER_CHUNK]
+		src_s := (idx - 1) % PRIMS_PER_CHUNK
+		dst_c.kinds[dst_s]        = src_c.kinds[src_s]
+		dst_c.flags[dst_s]        = src_c.flags[src_s]
+		dst_c.bboxes[dst_s]       = src_c.bboxes[src_s]
+		dst_c.clip_ids[dst_s]     = src_c.clip_ids[src_s]
+		dst_c.style_ids[dst_s]    = src_c.style_ids[src_s]
+		dst_c.ctm_ids[dst_s]      = src_c.ctm_ids[src_s]
+		dst_c.payload_ids[dst_s]  = src_c.payload_ids[src_s]
+		dst_c.semantic_ids[dst_s] = src_c.semantic_ids[src_s]
+		dst_c.z_orders[dst_s]     = idx
+	}
+
+	ac := l.prim_chunks[at_id / PRIMS_PER_CHUNK]
+	as := at_id % PRIMS_PER_CHUNK
+	ac.kinds[as]        = bg_kind
+	ac.flags[as]        = bg_flags
+	ac.bboxes[as]       = bg_bbox
+	ac.clip_ids[as]     = bg_clip
+	ac.style_ids[as]    = bg_style
+	ac.ctm_ids[as]      = bg_ctm
+	ac.payload_ids[as]  = bg_payload
+	ac.semantic_ids[as] = bg_sem
+	ac.z_orders[as]     = at_id
+	return at_id, true, .None
+}
+
 @(require_results)
 ledger_emit_group_end :: proc(
 	l: ^Display_Ledger,

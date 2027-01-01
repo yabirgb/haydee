@@ -934,17 +934,34 @@ emit_dashed_subpath :: proc(
 		return false
 	}
 
-	// Build flat expanded pattern array
-	pat_buf: [128]f64
+	// Build flat expanded pattern array (stack buffer for <= 128, temp heap slice for long patterns like guion_mil)
+	pat_stack: [128]f64
+	pat_dyn: []f64
+	defer if len(pat_dyn) > 0 {
+		delete(pat_dyn, context.temp_allocator)
+	}
+	pat_buf: []f64
 	pat_len := 0
 	if (len(style.dash_pattern) & 1) == 0 {
-		pat_len = min(len(style.dash_pattern), 128)
+		pat_len = len(style.dash_pattern)
+		if pat_len <= len(pat_stack) {
+			pat_buf = pat_stack[:pat_len]
+		} else {
+			pat_dyn = make([]f64, pat_len, context.temp_allocator)
+			pat_buf = pat_dyn
+		}
 		for i in 0..<pat_len {
 			pat_buf[i] = max(gfx.sanitize_f64(style.dash_pattern[i], 0.0), 0.0)
 		}
 	} else {
-		n_raw := min(len(style.dash_pattern), 64)
+		n_raw := len(style.dash_pattern)
 		pat_len = n_raw * 2
+		if pat_len <= len(pat_stack) {
+			pat_buf = pat_stack[:pat_len]
+		} else {
+			pat_dyn = make([]f64, pat_len, context.temp_allocator)
+			pat_buf = pat_dyn
+		}
 		for i in 0..<n_raw {
 			val := max(gfx.sanitize_f64(style.dash_pattern[i], 0.0), 0.0)
 			pat_buf[i] = val

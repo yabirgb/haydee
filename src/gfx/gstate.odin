@@ -83,7 +83,8 @@ Graphics_State :: struct {
 	line_join:        Line_Join,
 	miter_limit:      f64,
 	dash_array:       [MAX_DASH_ARRAY_LEN]f64,
-	dash_count:       u8,
+	dash_overflow:    []f64,
+	dash_count:       u32,
 	dash_phase:       f64,
 
 	flatness:         f64,
@@ -261,7 +262,24 @@ gstate_set_dash :: proc "contextless" (gs: ^Graphics_State, pattern: []f64, phas
 	for v, i in pattern {
 		gs.dash_array[i] = v
 	}
-	gs.dash_count = u8(len(pattern))
+	gs.dash_overflow = nil
+	gs.dash_count = u32(len(pattern))
+	gs.dash_phase = phase
+	return .None
+}
+
+// Sets an arena-backed dash array of arbitrary length (> MAX_DASH_ARRAY_LEN, e.g. guion_mil).
+gstate_set_dash_overflow :: proc "contextless" (gs: ^Graphics_State, pattern: []f64, phase: f64) -> Gfx_Error {
+	if gs == nil || !is_finite_f64(phase) {
+		return .Invalid_Number
+	}
+	for v in pattern {
+		if !is_finite_f64(v) || v < 0.0 {
+			return .Invalid_Number
+		}
+	}
+	gs.dash_overflow = pattern
+	gs.dash_count = u32(len(pattern))
 	gs.dash_phase = phase
 	return .None
 }
@@ -269,6 +287,9 @@ gstate_set_dash :: proc "contextless" (gs: ^Graphics_State, pattern: []f64, phas
 gstate_dash_slice :: #force_inline proc "contextless" (gs: ^Graphics_State) -> []f64 {
 	if gs == nil || gs.dash_count == 0 {
 		return nil
+	}
+	if len(gs.dash_overflow) >= int(gs.dash_count) {
+		return gs.dash_overflow[:gs.dash_count]
 	}
 	return gs.dash_array[:gs.dash_count]
 }
