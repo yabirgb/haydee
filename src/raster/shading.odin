@@ -304,7 +304,7 @@ Mesh_Stream_Sink :: struct {
 	rw:             int,
 	n_stream_comps: int,
 	alpha:          f64,
-	out_rgb:        []gfx.RGBA_F64,
+	out_rgb:        []gfx.RGBA_F32,
 	out_hit:        []bool,
 	batch_scratch:  ^rawptr,
 	scratch_alloc:  mem.Allocator,
@@ -320,7 +320,7 @@ rasterize_mesh_tri_dev_into_win :: proc(
 	alpha: f64,
 	r_win: Surf_Window,
 	rw: int,
-	out_rgb: []gfx.RGBA_F64,
+	out_rgb: []gfx.RGBA_F32,
 	out_hit: []bool,
 	batch_scratch: ^rawptr,
 	scratch_alloc: mem.Allocator,
@@ -351,32 +351,47 @@ rasterize_mesh_tri_dev_into_win :: proc(
 	tl1 := is_top_left_edge(dp2, dp0)
 	tl2 := is_top_left_edge(dp0, dp1)
 
-	for row in min_y..<max_y {
-		py := f64(row) + 0.5
-		for px in min_x..<max_x {
-			p := gfx.Vec2{f64(px) + 0.5, py}
-			w0 := edge_fn(dp1, dp2, p)
-			w1 := edge_fn(dp2, dp0, p)
-			w2 := edge_fn(dp0, dp1, p)
+	dw0_dx := dp1.y - dp2.y
+	dw1_dx := dp2.y - dp0.y
+	dw2_dx := dp0.y - dp1.y
+	dw0_dy := dp2.x - dp1.x
+	dw1_dy := dp0.x - dp2.x
+	dw2_dy := dp1.x - dp0.x
 
+	p_start := gfx.Vec2{f64(min_x) + 0.5, f64(min_y) + 0.5}
+	w0_row := edge_fn(dp1, dp2, p_start)
+	w1_row := edge_fn(dp2, dp0, p_start)
+	w2_row := edge_fn(dp0, dp1, p_start)
+
+	for row in min_y..<max_y {
+		w0 := w0_row
+		w1 := w1_row
+		w2 := w2_row
+		row_off := (row - r_win.y0) * rw - r_win.x0
+		for px in min_x..<max_x {
 			ok0 := (w0 >= 0.0) if tl0 else (w0 > 0.0)
 			ok1 := (w1 >= 0.0) if tl1 else (w1 > 0.0)
 			ok2 := (w2 >= 0.0) if tl2 else (w2 > 0.0)
-			if !(ok0 && ok1 && ok2) {
-				continue
+			if ok0 && ok1 && ok2 {
+				l0 := w0 * inv_area
+				l1 := w1 * inv_area
+				l2 := w2 * inv_area
+				interp: [gfx.MAX_COLOR_COMPONENTS]f64
+				for k in 0..<n_stream_comps {
+					interp[k] = l0 * c0[k] + l1 * c1[k] + l2 * c2[k]
+				}
+				c_out := eval_shading_components(desc, interp[:], n_stream_comps, alpha, batch_scratch, scratch_alloc)
+				m_idx := row_off + px
+				out_rgb[m_idx] = gfx.RGBA_F32{f32(c_out.r), f32(c_out.g), f32(c_out.b), f32(c_out.a)}
+				out_hit[m_idx] = true
 			}
-
-			l0 := w0 * inv_area
-			l1 := w1 * inv_area
-			l2 := w2 * inv_area
-			interp: [gfx.MAX_COLOR_COMPONENTS]f64
-			for k in 0..<n_stream_comps {
-				interp[k] = l0 * c0[k] + l1 * c1[k] + l2 * c2[k]
-			}
-			m_idx := (row - r_win.y0) * rw + (px - r_win.x0)
-			out_rgb[m_idx] = eval_shading_components(desc, interp[:], n_stream_comps, alpha, batch_scratch, scratch_alloc)
-			out_hit[m_idx] = true
+			w0 += dw0_dx
+			w1 += dw1_dx
+			w2 += dw2_dx
 		}
+		w0_row += dw0_dy
+		w1_row += dw1_dy
+		w2_row += dw2_dy
 	}
 }
 
@@ -663,40 +678,50 @@ decode_lattice_row_sampled :: proc(
 	bpv := idx.bytes_per_vert
 	row_base := r * idx.cols * bpv
 	fast_16_8 := desc.bits_per_coord == 16 && desc.bits_per_comp == 8
-	x0_d, x_span_d := desc.decode[0], (desc.decode[1] - desc.decode[0])
-	y0_d, y_span_d := desc.decode[2], (desc.decode[3] - desc.decode[2])
-	inv_16 := 1.0 / 65535.0
-	inv_8 := 1.0 / 255.0
+	x0_d, x_step_d := desc.decode[0], (desc.decode[1] - desc.decode[0]) * (1.0 / 65535.0)
+	y0_d, y_step_d := desc.decode[2], (desc.decode[3] - desc.decode[2]) * (1.0 / 65535.0)
+
+	if fast_16_8 {
+		c0_d: [gfx.MAX_COLOR_COMPONENTS]f64 = ---
+		c_step: [gfx.MAX_COLOR_COMPONENTS]f64 = ---
+		for k in 0..<nc {
+			c0_d[k] = desc.decode[4 + k * 2]
+			c_step[k] = (desc.decode[5 + k * 2] - c0_d[k]) * (1.0 / 255.0)
+		}
+		data := desc.stream_data
+		last_col := idx.cols - 1
+		ma, mb, mc, md, me, mf := sh_to_dev.a, sh_to_dev.b, sh_to_dev.c, sh_to_dev.d, sh_to_dev.e, sh_to_dev.f - band_y0
+		#no_bounds_check for sc in 0..<s_cols {
+			col := last_col if (sc == s_cols - 1) else (sc * col_stride)
+			off := row_base + col * bpv
+			xu := (u16(data[off]) << 8) | u16(data[off + 1])
+			yu := (u16(data[off + 2]) << 8) | u16(data[off + 3])
+			sx := x0_d + f64(xu) * x_step_d
+			sy := y0_d + f64(yu) * y_step_d
+			out_pts[sc] = {
+				ma * sx + mc * sy + me,
+				mb * sx + md * sy + mf,
+			}
+			c_base := sc * nc
+			for k in 0..<nc {
+				out_c[c_base + k] = c0_d[k] + f64(data[off + 4 + k]) * c_step[k]
+			}
+		}
+		return
+	}
 
 	for sc in 0..<s_cols {
 		col := (idx.cols - 1) if (sc == s_cols - 1) else (sc * col_stride)
 		off := row_base + col * bpv
 		c_dst := out_c[sc * nc : (sc + 1) * nc]
-		if fast_16_8 {
-			data := desc.stream_data
-			xu := (u16(data[off]) << 8) | u16(data[off + 1])
-			yu := (u16(data[off + 2]) << 8) | u16(data[off + 3])
-			sx := x0_d + (f64(xu) * inv_16) * x_span_d
-			sy := y0_d + (f64(yu) * inv_16) * y_span_d
-			out_pts[sc] = {
-				sh_to_dev.a * sx + sh_to_dev.c * sy + sh_to_dev.e,
-				sh_to_dev.b * sx + sh_to_dev.d * sy + sh_to_dev.f - band_y0,
-			}
+		reader := Mesh_Bit_Reader{data = desc.stream_data[off : off + bpv]}
+		v, ok := read_mesh_vertex(&reader, false, 0, desc.bits_per_coord, desc.bits_per_comp, nc, desc.decode)
+		if ok {
+			dp := gfx.matrix_transform_point(sh_to_dev, v.pt)
+			dp.y -= band_y0
+			out_pts[sc] = dp
 			for k in 0..<nc {
-				c0_d := desc.decode[4 + k * 2]
-				c_span := desc.decode[5 + k * 2] - c0_d
-				c_dst[k] = c0_d + (f64(data[off + 4 + k]) * inv_8) * c_span
-			}
-		} else {
-			reader := Mesh_Bit_Reader{data = desc.stream_data[off : off + bpv]}
-			v, ok := read_mesh_vertex(&reader, false, 0, desc.bits_per_coord, desc.bits_per_comp, nc, desc.decode)
-			if ok {
-				dp := gfx.matrix_transform_point(sh_to_dev, v.pt)
-				dp.y -= band_y0
-				out_pts[sc] = dp
-				for k in 0..<nc {
-					c_dst[k] = v.c[k]
-				}
+				c_dst[k] = v.c[k]
 			}
 		}
 	}
@@ -711,7 +736,7 @@ rasterize_lattice_gouraud_band :: proc(
 	r_win: Surf_Window,
 	rw: int,
 	alpha: f64,
-	out_rgb: []gfx.RGBA_F64,
+	out_rgb: []gfx.RGBA_F32,
 	out_hit: []bool,
 	batch_scratch: ^rawptr,
 	scratch_alloc: mem.Allocator,
@@ -1587,7 +1612,7 @@ rasterize_shading_band_win :: proc(
 	// Mesh Types 4..7: stream directly per-band (zero giant []Mesh_Triangle AoS allocs)
 	batch_scratch: rawptr = nil
 	is_mesh := desc.shading_type >= .Free_Form_Gouraud
-	var_mesh_rgb: []gfx.RGBA_F64
+	var_mesh_rgb: []gfx.RGBA_F32
 	var_mesh_hit: []bool
 	defer {
 		if is_mesh {
@@ -1603,7 +1628,7 @@ rasterize_shading_band_win :: proc(
 		if n_stream_comps <= 0 || n_stream_comps > gfx.MAX_COLOR_COMPONENTS {
 			return
 		}
-		var_mesh_rgb = make([]gfx.RGBA_F64, rw * rh, context.temp_allocator)
+		var_mesh_rgb = make([]gfx.RGBA_F32, rw * rh, context.temp_allocator)
 		var_mesh_hit = make([]bool, rw * rh, context.temp_allocator)
 		band_y0 := f64(band_y0_i)
 
@@ -1734,7 +1759,8 @@ rasterize_shading_band_win :: proc(
 			if is_mesh {
 				m_idx := (row - r_win.y0) * rw + (px - r_win.x0)
 				if var_mesh_hit[m_idx] {
-					emit_shading_pixel(surf, conflate, s_idx, px, row, var_mesh_rgb[m_idx], cov, sm_val, blend_mode, alpha_is_shape)
+					c32 := var_mesh_rgb[m_idx]
+					emit_shading_pixel(surf, conflate, s_idx, px, row, gfx.RGBA_F64{f64(c32.r), f64(c32.g), f64(c32.b), f64(c32.a)}, cov, sm_val, blend_mode, alpha_is_shape)
 				} else if desc.has_background {
 					emit_shading_pixel(surf, conflate, s_idx, px, row, bg_rgba, cov, sm_val, blend_mode, alpha_is_shape)
 				}
