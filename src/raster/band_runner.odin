@@ -275,6 +275,13 @@ pending_clip_fill_flush :: proc(pf: ^Pending_Clip_Fill, cover_clip: ^Band_Clip_S
 			}
 		}
 
+		if len(pf_row) == 1 && len(cov_row) == 1 &&
+		   cov_row[0].mask == CLIP_MASK_FULL &&
+		   int(cov_row[0].x0) <= max(int(pf_row[0].x0), win.x0) &&
+		   int(cov_row[0].x1) >= min(int(pf_row[0].x1), win.x1) {
+			continue
+		}
+
 		row_base := r * w
 		ci := 0
 		for sp in pf_row {

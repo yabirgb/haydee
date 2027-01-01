@@ -691,6 +691,17 @@ band_clip_apply_edges :: proc(
 	if cap(cs.scratch_row_edges) == 0 {
 		cs.scratch_row_edges = make([dynamic]Band_Edge, 0, min(len(edges), 128), cs.allocator)
 	}
+	Row_Edge_Prep :: struct {
+		y0:     f64,
+		y1:     f64,
+		xc:     f64,
+		x_step: f64,
+		dir:    i8,
+	}
+	prep_stack: [64]Row_Edge_Prep = ---
+	prep_dyn: [dynamic]Row_Edge_Prep
+	defer if cap(prep_dyn) > 0 { delete(prep_dyn) }
+
 	any_nonempty := false
 	for row in r_lo..<r_hi {
 		cur_row := band_clip_active_row(cs, row)
@@ -701,23 +712,100 @@ band_clip_apply_edges :: proc(
 			continue
 		}
 
-		clear(&cs.scratch_row_edges)
-		for e in edges {
-			if e.y0 < row_y1 && e.y1 > row_y0 {
-				append(&cs.scratch_row_edges, e)
-			}
-		}
-		if len(cs.scratch_row_edges) == 0 {
-			cs.row_lens[row] = 0
-			continue
-		}
-
 		px_lo := clamp(int(cur_row[0].x0), 0, cs.band_w)
 		px_hi := clamp(int(cur_row[len(cur_row) - 1].x1), 0, cs.band_w)
 		if px_hi <= px_lo {
 			cs.row_lens[row] = 0
 			continue
 		}
+		px_lo_f := f64(px_lo)
+		px_hi_f := f64(px_hi)
+
+		// Collect edges overlapping [row_y0, row_y1):
+		// - Edges strictly left of px_lo accumulate directly into w_left_sr[sr]
+		// - Edges strictly right of px_hi are discarded immediately
+		// - Only active edges inside (px_lo, px_hi) are prepared with precomputed x_step (zero div per subrow!)
+		w_left_sr: [8]int
+		n_prep := 0
+		use_prep_dyn := false
+		#no_bounds_check for e in edges {
+			if e.y0 >= row_y1 || e.y1 <= row_y0 {
+				continue
+			}
+			ex_min := min(e.x0, e.x1)
+			if ex_min >= px_hi_f {
+				continue
+			}
+			ex_max := max(e.x0, e.x1)
+			if ex_max <= px_lo_f {
+				d := int(e.dir)
+				for sr in 0..<8 {
+					yc := row_y0 + (f64(sr) + 0.5) * 0.125
+					if e.y0 <= yc && yc < e.y1 {
+						w_left_sr[sr] += d
+					}
+				}
+				continue
+			}
+			dy := e.y1 - e.y0
+			if dy <= 0.0 {
+				continue
+			}
+			slope := (e.x1 - e.x0) / dy
+			ep := Row_Edge_Prep{
+				y0     = e.y0,
+				y1     = e.y1,
+				xc     = e.x0 + (row_y0 + 0.0625 - e.y0) * slope,
+				x_step = slope * 0.125,
+				dir    = e.dir,
+			}
+			if !use_prep_dyn && n_prep < len(prep_stack) {
+				prep_stack[n_prep] = ep
+				n_prep += 1
+			} else {
+				if !use_prep_dyn {
+					if cap(prep_dyn) == 0 {
+						prep_dyn = make([dynamic]Row_Edge_Prep, 0, 128, context.temp_allocator)
+					} else {
+						clear(&prep_dyn)
+					}
+					append(&prep_dyn, ..prep_stack[:n_prep])
+					use_prep_dyn = true
+				}
+				append(&prep_dyn, ep)
+			}
+		}
+
+		// Fast path: NO edge enters [px_lo, px_hi) on this row!
+		if n_prep == 0 && !use_prep_dyn {
+			row_mask: u64 = 0
+			for sr in 0..<8 {
+				wl := w_left_sr[sr]
+				if (wl != 0) if rule == .Non_Zero else ((abs(wl) & 1) != 0) {
+					row_mask |= u64(0xFF) << u64(sr * 8)
+				}
+			}
+			if row_mask == 0 {
+				cs.row_lens[row] = 0
+			} else if row_mask == CLIP_MASK_FULL {
+				// Current row spans are 100% preserved untouched!
+				any_nonempty = true
+			} else {
+				dst_row := band_clip_row_storage(cs, row)
+				out_n := 0
+				for sp in cur_row {
+					m := sp.mask & row_mask
+					if m != 0 {
+						clip_span_append_coalesced(dst_row, &out_n, Clip_Span{sp.x0, sp.x1, m})
+					}
+				}
+				cs.row_lens[row] = i32(out_n)
+				if out_n > 0 { any_nonempty = true }
+			}
+			continue
+		}
+
+		active_edges := prep_dyn[:] if use_prep_dyn else prep_stack[:n_prep]
 
 		// Fast path: collect up to 1 filled interval [iv_l[sr], iv_r[sr]) per subrow.
 		// For simple/convex polygons (99%+ of clips), this emits the entire interior as a
@@ -734,15 +822,15 @@ band_clip_apply_edges :: proc(
 		for sr in 0..<8 {
 			yc := row_y0 + (f64(sr) + 0.5) * 0.125
 			clear(&cs.scratch_crossings)
-			w_left := 0
+			w_left := w_left_sr[sr]
 
-			#no_bounds_check for e in cs.scratch_row_edges {
+			#no_bounds_check for &e in active_edges {
+				xc := e.xc
+				e.xc = xc + e.x_step
 				if e.y0 <= yc && yc < e.y1 {
-					dy := e.y1 - e.y0
-					xc := e.x0 + (yc - e.y0) * (e.x1 - e.x0) / dy
-					if xc <= 0.0 {
+					if xc <= px_lo_f {
 						w_left += int(e.dir)
-					} else if xc < bw_f {
+					} else if xc < px_hi_f {
 						append(&cs.scratch_crossings, Clip_Crossing{xc, e.dir})
 					}
 				}
@@ -763,7 +851,7 @@ band_clip_apply_edges :: proc(
 			// Count filled intervals on this subrow
 			if iv_ok {
 				w := w_left
-				prev_x := 0.0
+				prev_x := px_lo_f
 				sr_has := false
 				sr_l := 0.0
 				sr_r := 0.0
@@ -786,13 +874,13 @@ band_clip_apply_edges :: proc(
 				}
 				if iv_ok {
 					filled_tail := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
-					if filled_tail && bw_f > prev_x {
+					if filled_tail && px_hi_f > prev_x {
 						if !sr_has {
 							sr_has = true
 							sr_l = prev_x
-							sr_r = bw_f
+							sr_r = px_hi_f
 						} else if abs(prev_x - sr_r) <= 0.0 {
-							sr_r = bw_f
+							sr_r = px_hi_f
 						} else {
 							iv_ok = false
 						}
@@ -800,8 +888,8 @@ band_clip_apply_edges :: proc(
 				}
 				if iv_ok {
 					if sr_has {
-						cl := clamp(sr_l, f64(px_lo), f64(px_hi))
-						cr := clamp(sr_r, f64(px_lo), f64(px_hi))
+						cl := clamp(sr_l, px_lo_f, px_hi_f)
+						cr := clamp(sr_r, px_lo_f, px_hi_f)
 						if cr > cl {
 							iv_l[sr] = cl
 							iv_r[sr] = cr
@@ -856,14 +944,14 @@ band_clip_apply_edges :: proc(
 					if rsr > sr {
 						ryc := row_y0 + (f64(rsr) + 0.5) * 0.125
 						clear(&cs.scratch_crossings)
-						w_left = 0
-						#no_bounds_check for e in cs.scratch_row_edges {
+						w_left = w_left_sr[rsr]
+						#no_bounds_check for &e in active_edges {
+							xc := e.xc
+							e.xc = xc + e.x_step
 							if e.y0 <= ryc && ryc < e.y1 {
-								t := (ryc - e.y0) / (e.y1 - e.y0)
-								xc := e.x0 + t * (e.x1 - e.x0)
-								if xc <= 0.0 {
+								if xc <= px_lo_f {
 									w_left += int(e.dir)
-								} else if xc < bw_f {
+								} else if xc < px_hi_f {
 									append(&cs.scratch_crossings, Clip_Crossing{xc, e.dir})
 								}
 							}
@@ -875,7 +963,7 @@ band_clip_apply_edges :: proc(
 						}
 					}
 					w := w_left
-					prev_x := 0.0
+					prev_x := px_lo_f
 					row_byte := u64(0xFF) << u64(rsr * 8)
 					for c in cs.scratch_crossings {
 						filled := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
@@ -886,8 +974,8 @@ band_clip_apply_edges :: proc(
 						prev_x = c.x
 					}
 					filled_tail := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
-					if filled_tail && bw_f > prev_x {
-						emit_interval(cs.scratch_masks, prev_x, bw_f, rsr, row_byte, px_lo, px_hi)
+					if filled_tail && px_hi_f > prev_x {
+						emit_interval(cs.scratch_masks, prev_x, px_hi_f, rsr, row_byte, px_lo, px_hi)
 					}
 				}
 				break
