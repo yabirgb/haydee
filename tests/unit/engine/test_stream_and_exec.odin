@@ -355,3 +355,39 @@ test_multistream_comment_at_chunk_boundary :: proc(t: ^testing.T) {
 	px := px_rgba(&fb, 16, 16)
 	testing.expect(t, px[0] >= 250 && px[1] <= 5 && px[2] <= 5, "Line after comment at stream boundary must not be skipped")
 }
+
+@(test)
+test_dot_run_order_and_fallback :: proc(t: ^testing.T) {
+	// Leading plus signs force the regular numeric parser on the second pass.
+	frames: [2]raster.Framebuffer
+	defer for &fb in frames { raster.framebuffer_destroy(&fb) }
+	for &fb, i in frames {
+		b: Test_Pdf_Builder
+		builder_init(&b)
+		defer builder_destroy(&b)
+		sb: strings.Builder
+		strings.builder_init(&sb)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "1 J .7 w 1 0 0 RG\n")
+		for k in 0..<14000 {
+			if k == 5500 {
+				strings.write_string(&sb, "% 0 0 m 0 0 l S\n0 0 1 RG 3 3 m 40 40 l S\n")
+			}
+			if i != 0 { strings.write_string(&sb, "+") }
+			strings.write_string(&sb, "25 25 m 25 25.0 l S\n")
+		}
+		strings.write_string(&sb, "0 1 0 rg 5 5 10 10 re f")
+		id := builder_add_stream(&b, "", transmute([]u8)strings.to_string(sb))
+		data := build_single_page_pdf(&b, "[0 0 50 50]", "", fmt.tprintf("%d 0 R", id))
+		defer delete(data)
+		doc, err := pdf.open_bytes(data)
+		testing.expect_value(t, err, pdf.Error.None)
+		defer pdf.close(&doc)
+		opts := engine.DEFAULT_RENDER_OPTIONS
+		opts.width_px, opts.height_px = 50, 50
+		_, re := engine.render_page_index(&doc, 0, &fb, opts)
+		testing.expect_value(t, re, engine.Engine_Error.None)
+	}
+	testing.expect(t, string(frames[0].pixels) == string(frames[1].pixels))
+	testing.expect_value(t, px_rgba(&frames[0], 10, 40), [4]u8{0, 255, 0, 255})
+}

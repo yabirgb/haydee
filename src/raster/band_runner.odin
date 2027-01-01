@@ -2427,3 +2427,44 @@ render_bands_parallel :: proc(
 	defer cold_cmd_payloads_destroy(&cold)
 	return render_soa_parallel(fb, &hot, &cold, cfg)
 }
+
+// Synchronous preparation jobs borrow the band pool only while it is idle.
+// A nested renderer or concurrent page must never drain another batch's queue.
+Preparation_Proc :: #type proc(ctx: rawptr, index: int)
+
+@(private)
+Preparation_Batch :: struct {
+	run: Preparation_Proc,
+	ctx: rawptr,
+}
+
+@(private)
+prepare_task :: proc(task: thread.Task) {
+	b := (^Preparation_Batch)(task.data)
+	b.run(b.ctx, task.user_index)
+}
+
+prepare_parallel :: proc(run: Preparation_Proc, ctx: rawptr, count: int) {
+	if count > 1 && sync.mutex_try_lock(&g_band_pool.mu) {
+		defer sync.mutex_unlock(&g_band_pool.mu)
+		if ensure_persistent_pool() {
+			batch := Preparation_Batch{run, ctx}
+			for i in 1..<count {
+				thread.pool_add_task(&g_band_pool.pool, runtime.heap_allocator(), prepare_task, rawptr(&batch), i)
+			}
+			run(ctx, 0)
+			for task in thread.pool_pop_waiting(&g_band_pool.pool) {
+				thread.pool_do_work(&g_band_pool.pool, task)
+			}
+			for left := count-1; left > 0; {
+				if _, ok := thread.pool_pop_done(&g_band_pool.pool); ok {
+					left -= 1
+				} else {
+					thread.yield()
+				}
+			}
+			return
+		}
+	}
+	for i in 0..<count { run(ctx, i) }
+}

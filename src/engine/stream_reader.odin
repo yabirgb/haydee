@@ -64,6 +64,7 @@ Content_Stream_Reader :: struct {
 	raw_off:       i64,
 	raw_rem:       i64,
 	use_flate_stm: bool,
+	inflate: ^Content_Inflate,
 	flate_src_io:  Source_Slice_Window_Reader,
 	flate_dec:     codec.Flate_Decoder,
 	flate_cs:      codec.Codec_Stream,
@@ -187,6 +188,7 @@ content_stream_reader_destroy :: proc(r: ^Content_Stream_Reader) {
 		return
 	}
 	if r.use_flate_stm {
+		inflate_close(r)
 		codec.codec_stream_destroy(&r.flate_cs)
 	}
 	if r.owns_resolved_root {
@@ -203,6 +205,7 @@ content_stream_reader_destroy :: proc(r: ^Content_Stream_Reader) {
 @(private)
 csr_close_current_stream :: proc(r: ^Content_Stream_Reader) {
 	if r.use_flate_stm {
+		inflate_close(r)
 		codec.codec_stream_destroy(&r.flate_cs)
 		r.use_flate_stm = false
 	}
@@ -309,6 +312,7 @@ csr_open_next_stream :: proc(r: ^Content_Stream_Reader) -> bool {
 				if ferr == .None {
 					r.flate_cs = codec.flate_stream(&r.flate_dec)
 					r.use_flate_stm = true
+					inflate_start(r, stm.data_offset, int(length), flate_cap)
 					if r.need_sep {
 						r.pending_sep = true
 					}
@@ -371,6 +375,14 @@ csr_fill :: proc(r: ^Content_Stream_Reader) -> bool {
 		return true
 	}
 	if r.use_flate_stm {
+		if r.inflate != nil {
+			n, finished := inflate_consume(r)
+			if n > 0 {
+				r.cur_pos, r.cur_len = 0, n
+				return true
+			}
+			if finished { return csr_open_next_stream(r) && csr_fill(r) }
+		}
 		for {
 			got, eof, ferr := codec.codec_stream_read(&r.flate_cs, r.cur_buf[:STREAM_CHUNK_BYTES])
 			if got > 0 {

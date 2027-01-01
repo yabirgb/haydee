@@ -200,6 +200,7 @@ ledger_to_soa :: proc(
 		append(pids, pid)
 	}
 
+	stroke_count := 0
 	cur := ir.ledger_iter_prims(l)
 	for view, ok := ir.ledger_prim_cursor_next(&cur); ok; view, ok = ir.ledger_prim_cursor_next(&cur) {
 		ctm_id := view.ctm_id if int(view.ctm_id) < len(ctms) else 0
@@ -264,27 +265,9 @@ ledger_to_soa :: proc(
 					dash_pattern = dashes,
 					dash_phase   = st.dash_offset,
 				}
-				dbb := gfx.RECT_EMPTY
-				if len(path.points) > 0 && local_bb.x1 >= local_bb.x0 && local_bb.y1 >= local_bb.y0 {
-					c0 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y0})
-					c1 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y0})
-					c2 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y1})
-					c3 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y1})
-					dbb = gfx.Rect_F64{
-						min(min(c0.x, c1.x), min(c2.x, c3.x)),
-						min(min(c0.y, c1.y), min(c2.y, c3.y)),
-						max(max(c0.x, c1.x), max(c2.x, c3.x)),
-						max(max(c0.y, c1.y), max(c2.y, c3.y)),
-					}
-					scale := gfx.matrix_max_scale(eff_ctm)
-					dev_w := max(ss.line_width * scale, 1.0)
-					miter := max(ss.miter_limit, 1.0) if ss.line_join == .Miter else (1.5 if ss.line_cap == .Square else 1.0)
-					margin := 0.5 * dev_w * miter + 2.0
-					dbb.x0 -= margin
-					dbb.y0 -= margin
-					dbb.x1 += margin
-					dbb.y1 += margin
-				}
+				// Keep local bounds until all command indices are stable.
+				dbb := local_bb
+				stroke_count += 1
 				f: u8 = hot_flag_bit(.Alpha_Is_Shape) if ais else 0
 				pid := u32(len(draws_dyn))
 				append(&draws_dyn, Cold_Draw_Payload{
@@ -472,7 +455,53 @@ ledger_to_soa :: proc(
 		smasks    = smasks_dyn[:],
 		allocator = arena_alloc,
 	}
+	if stroke_count > 0 {
+		batch := Stroke_Bounds{&hot, &cold, min(8, 1 + stroke_count / 2048)}
+		prepare_parallel(prepare_stroke_bounds, &batch, batch.jobs)
+	}
 	return hot, cold
+}
+
+@(private)
+Stroke_Bounds :: struct {
+	hot: ^Hot_Cmd_SoA,
+	cold: ^Cold_Cmd_Payloads,
+	jobs: int,
+}
+
+@(private)
+prepare_stroke_bounds :: proc(ctx: rawptr, job: int) {
+	b := (^Stroke_Bounds)(ctx)
+	h := b.hot
+	for i in job*h.count/b.jobs..<(job+1)*h.count/b.jobs {
+		if h.kinds[i] != .Stroke_Path { continue }
+		draw := &b.cold.draws[h.payload_ids[i]]
+		path, ss := draw.path, draw.stroke_style
+		eff_ctm := b.cold.ctms[h.ctm_ids[i]]
+		local_bb := h.bboxes[i]
+		dbb := gfx.RECT_EMPTY
+		if len(path.points) > 0 && local_bb.x1 >= local_bb.x0 && local_bb.y1 >= local_bb.y0 {
+			c0 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y0})
+			c1 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y0})
+			c2 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x0, local_bb.y1})
+			c3 := gfx.matrix_transform_point(eff_ctm, gfx.Vec2{local_bb.x1, local_bb.y1})
+			dbb = gfx.Rect_F64{
+				min(min(c0.x, c1.x), min(c2.x, c3.x)),
+				min(min(c0.y, c1.y), min(c2.y, c3.y)),
+				max(max(c0.x, c1.x), max(c2.x, c3.x)),
+				max(max(c0.y, c1.y), max(c2.y, c3.y)),
+			}
+			scale := gfx.matrix_max_scale(eff_ctm)
+			dev_w := max(ss.line_width * scale, 1.0)
+			miter := max(ss.miter_limit, 1.0) if ss.line_join == .Miter else (1.5 if ss.line_cap == .Square else 1.0)
+			margin := 0.5 * dev_w * miter + 2.0
+			dbb.x0 -= margin
+			dbb.y0 -= margin
+			dbb.x1 += margin
+			dbb.y1 += margin
+		}
+		h.bboxes[i] = dbb
+	}
 }
 
 // render_ledger_parallel consumes an IR Display_Ledger directly via Hot_Cmd_SoA + Cold_Cmd_Payloads

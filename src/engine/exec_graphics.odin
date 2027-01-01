@@ -2460,6 +2460,8 @@ append_path_line_decimated :: proc(eng: ^Engine_Context, gs: ^gfx.Graphics_State
 
 @(private)
 exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_Exec_Frame) {
+	dot_storage: []Dot_Hit
+	defer if dot_storage != nil { delete(dot_storage, eng.allocator) }
 	defer {
 		for len(frames^) > 0 {
 			finish_stream_exec_frame(eng, pop(frames))
@@ -2685,6 +2687,9 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 										ops_raw.len = 0
 										pos += 1
 										f.csr.token_count += 1
+										if lim <= STREAM_CHUNK_BYTES {
+											pos += consume_dot_run(eng, src[pos:lim], &f.csr.token_count, &dot_storage)
+										}
 										continue
 									}
 								}
