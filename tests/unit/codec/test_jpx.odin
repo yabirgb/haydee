@@ -1384,3 +1384,46 @@ test_jpx_hostile_bloques_and_teselas :: proc(t: ^testing.T) {
 	testing.expect_value(t, rtes.channels, ncomp)
 	testing.expect_value(t, rtes.pixels[0], u8(128))
 }
+
+@(test)
+test_jpx_icc_filter_no_leak_and_hostile_pclr :: proc(t: ^testing.T) {
+	// 1. decode_filter(.JPXDecode, ...) on a JP2 with embedded colr ICC profile must free icc_profile.
+	pix := [?]u16{40, 80, 120, 160}
+	cs := _encode_j2k_test_image(pix[:], 2, 2, 1, 8, 2, 2, 1, true, false)
+	defer delete(cs)
+
+	jp2_icc: [dynamic]u8
+	defer delete(jp2_icc)
+	_wrap_jp2_box(&jp2_icc, "jP  ", {0x0D, 0x0A, 0x87, 0x0A})
+	_wrap_jp2_box(&jp2_icc, "ftyp", {'j','p','2',' ', 0,0,0,0, 'j','p','2',' '})
+	jp2h: [dynamic]u8
+	defer delete(jp2h)
+	ihdr := [14]u8{0,0,0,2, 0,0,0,2, 0,1, 7, 7, 0, 0}
+	_wrap_jp2_box(&jp2h, "ihdr", ihdr[:])
+	_wrap_jp2_box(&jp2h, "colr", {2,0,0, 'I','C','C','P','D','A','T','A'})
+	_wrap_jp2_box(&jp2_icc, "jp2h", jp2h[:])
+	_wrap_jp2_box(&jp2_icc, "jp2c", cs)
+
+	raw_out, ferr := codec.decode_filter(.JPXDecode, jp2_icc[:], 64)
+	defer delete(raw_out)
+	testing.expect_value(t, ferr, codec.Error.None)
+	testing.expect_value(t, len(raw_out), 4)
+
+	// 2. Hostile pclr declaring 32-bit palette output precision (>16-bit) must reject cleanly with .JPX_Unsupported.
+	jp2_p32: [dynamic]u8
+	defer delete(jp2_p32)
+	_wrap_jp2_box(&jp2_p32, "jP  ", {0x0D, 0x0A, 0x87, 0x0A})
+	_wrap_jp2_box(&jp2_p32, "ftyp", {'j','p','2',' ', 0,0,0,0, 'j','p','2',' '})
+	jp2h32: [dynamic]u8
+	defer delete(jp2h32)
+	_wrap_jp2_box(&jp2h32, "ihdr", ihdr[:])
+	_wrap_jp2_box(&jp2h32, "colr", {1,0,0, 0,0,0,16})
+	pclr32 := [?]u8{0, 1, 1, 31, 0x12, 0x34, 0x56, 0x78} // 31+1 = 32 bits!
+	_wrap_jp2_box(&jp2h32, "pclr", pclr32[:])
+	_wrap_jp2_box(&jp2_p32, "jp2h", jp2h32[:])
+	_wrap_jp2_box(&jp2_p32, "jp2c", cs)
+
+	res32, err32 := codec.decode_jpx(jp2_p32[:], 64)
+	defer codec.jpx_result_destroy(&res32)
+	testing.expect_value(t, err32, codec.Error.JPX_Unsupported)
+}

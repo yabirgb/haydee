@@ -2270,58 +2270,7 @@ _j2k_decode_tile_comp :: proc(
 			if cur == nil && ll_w > 0 && ll_h > 0 {
 				cur = make([]i64, ll_w * ll_h, alloc)
 			}
-			hl_w := hl.x1 - hl.x0
-			hl_h := hl.y1 - hl.y0
-			lh_w := lh.x1 - lh.x0
-			lh_h := lh.y1 - lh.y0
-			hh_w := hh.x1 - hh.x0
-			hh_h := hh.y1 - hh.y0
-
-			// ISO 15444-1 §F.3 2D_SR: vertical IDWT first (columns), then horizontal IDWT (rows).
-			ll_vert := make([]i64, ll_w * nh, alloc)
-			hl_vert := make([]i64, hl_w * nh, alloc)
-			defer {
-				delete(ll_vert, alloc)
-				delete(hl_vert, alloc)
-			}
-
-			col_l := make([]i64, max(ll_h, hl_h), alloc)
-			col_h := make([]i64, max(lh_h, hh_h), alloc)
-			col_out := make([]i64, nh, alloc)
-			col_scr := make([]i64, max(nh, nw), alloc)
-			defer {
-				delete(col_l, alloc)
-				delete(col_h, alloc)
-				delete(col_out, alloc)
-				delete(col_scr, alloc)
-			}
-
-			for x in 0 ..< ll_w {
-				for y in 0 ..< ll_h { col_l[y] = cur[y * ll_w + x] }
-				for y in 0 ..< lh_h {
-					col_h[y] = lh.coeffs_i64[y * lh_w + x] if x < lh_w && len(lh.coeffs_i64) > 0 else 0
-				}
-				_idwt_53_1d(col_out, col_l[:ll_h], col_h[:lh_h], rs.y0, rs.y1, col_scr)
-				for y in 0 ..< nh { ll_vert[y * ll_w + x] = col_out[y] }
-			}
-			for x in 0 ..< hl_w {
-				for y in 0 ..< hl_h {
-					col_l[y] = hl.coeffs_i64[y * hl_w + x] if len(hl.coeffs_i64) > 0 else 0
-				}
-				for y in 0 ..< hh_h {
-					col_h[y] = hh.coeffs_i64[y * hh_w + x] if x < hh_w && len(hh.coeffs_i64) > 0 else 0
-				}
-				_idwt_53_1d(col_out, col_l[:hl_h], col_h[:hh_h], rs.y0, rs.y1, col_scr)
-				for y in 0 ..< nh { hl_vert[y * hl_w + x] = col_out[y] }
-			}
-
-			next := make([]i64, nw * nh, alloc)
-			for y in 0 ..< nh {
-				l_row := ll_vert[y * ll_w:y * ll_w + ll_w] if ll_w > 0 else nil
-				h_row := hl_vert[y * hl_w:y * hl_w + hl_w] if hl_w > 0 else nil
-				_idwt_53_1d(next[y * nw:y * nw + nw], l_row, h_row, rs.x0, rs.x1, col_scr)
-			}
-
+			next := _j2k_idwt_53_level(cur, ll_w, ll_h, rs, nw, nh, hl, lh, hh, alloc) or_return
 			delete(cur, alloc)
 			cur = next
 			cur_has_data = true
@@ -2358,56 +2307,7 @@ _j2k_decode_tile_comp :: proc(
 			if cur == nil && ll_w > 0 && ll_h > 0 {
 				cur = make([]f64, ll_w * ll_h, alloc)
 			}
-			hl_w := hl.x1 - hl.x0
-			hl_h := hl.y1 - hl.y0
-			lh_w := lh.x1 - lh.x0
-			lh_h := lh.y1 - lh.y0
-			hh_w := hh.x1 - hh.x0
-			hh_h := hh.y1 - hh.y0
-
-			ll_vert := make([]f64, ll_w * nh, alloc)
-			hl_vert := make([]f64, hl_w * nh, alloc)
-			defer {
-				delete(ll_vert, alloc)
-				delete(hl_vert, alloc)
-			}
-			col_l := make([]f64, max(ll_h, hl_h), alloc)
-			col_h := make([]f64, max(lh_h, hh_h), alloc)
-			col_out := make([]f64, nh, alloc)
-			col_scr := make([]f64, max(nh, nw), alloc)
-			defer {
-				delete(col_l, alloc)
-				delete(col_h, alloc)
-				delete(col_out, alloc)
-				delete(col_scr, alloc)
-			}
-
-			for x in 0 ..< ll_w {
-				for y in 0 ..< ll_h { col_l[y] = cur[y * ll_w + x] }
-				for y in 0 ..< lh_h {
-					col_h[y] = lh.coeffs_f64[y * lh_w + x] if x < lh_w && len(lh.coeffs_f64) > 0 else 0
-				}
-				_idwt_97_1d(col_out, col_l[:ll_h], col_h[:lh_h], rs.y0, rs.y1, col_scr)
-				for y in 0 ..< nh { ll_vert[y * ll_w + x] = col_out[y] }
-			}
-			for x in 0 ..< hl_w {
-				for y in 0 ..< hl_h {
-					col_l[y] = hl.coeffs_f64[y * hl_w + x] if len(hl.coeffs_f64) > 0 else 0
-				}
-				for y in 0 ..< hh_h {
-					col_h[y] = hh.coeffs_f64[y * hh_w + x] if x < hh_w && len(hh.coeffs_f64) > 0 else 0
-				}
-				_idwt_97_1d(col_out, col_l[:hl_h], col_h[:hh_h], rs.y0, rs.y1, col_scr)
-				for y in 0 ..< nh { hl_vert[y * hl_w + x] = col_out[y] }
-			}
-
-			next := make([]f64, nw * nh, alloc)
-			for y in 0 ..< nh {
-				l_row := ll_vert[y * ll_w:y * ll_w + ll_w] if ll_w > 0 else nil
-				h_row := hl_vert[y * hl_w:y * hl_w + hl_w] if hl_w > 0 else nil
-				_idwt_97_1d(next[y * nw:y * nw + nw], l_row, h_row, rs.x0, rs.x1, col_scr)
-			}
-
+			next := _j2k_idwt_97_level(cur, ll_w, ll_h, rs, nw, nh, hl, lh, hh, alloc) or_return
 			delete(cur, alloc)
 			cur = next
 			cur_has_data = true
@@ -2415,6 +2315,135 @@ _j2k_decode_tile_comp :: proc(
 		}
 		return nil, cur, ll_w, ll_h, .None
 	}
+}
+
+@(private="file")
+_j2k_idwt_53_level :: proc(
+	cur: []i64,
+	ll_w, ll_h: int,
+	rs: ^_J2K_Resolution,
+	nw, nh: int,
+	hl, lh, hh: ^_J2K_Subband,
+	alloc: runtime.Allocator,
+) -> (next: []i64, err: Error) {
+	hl_w := hl.x1 - hl.x0
+	hl_h := hl.y1 - hl.y0
+	lh_w := lh.x1 - lh.x0
+	lh_h := lh.y1 - lh.y0
+	hh_w := hh.x1 - hh.x0
+	hh_h := hh.y1 - hh.y0
+
+	ll_vert := make([]i64, ll_w * nh, alloc)
+	hl_vert := make([]i64, hl_w * nh, alloc)
+	defer {
+		delete(ll_vert, alloc)
+		delete(hl_vert, alloc)
+	}
+
+	col_l := make([]i64, max(ll_h, hl_h), alloc)
+	col_h := make([]i64, max(lh_h, hh_h), alloc)
+	col_out := make([]i64, nh, alloc)
+	col_scr := make([]i64, max(nh, nw), alloc)
+	defer {
+		delete(col_l, alloc)
+		delete(col_h, alloc)
+		delete(col_out, alloc)
+		delete(col_scr, alloc)
+	}
+
+	for x in 0 ..< ll_w {
+		for y in 0 ..< ll_h { col_l[y] = cur[y * ll_w + x] }
+		for y in 0 ..< lh_h {
+			col_h[y] = lh.coeffs_i64[y * lh_w + x] if x < lh_w && len(lh.coeffs_i64) > 0 else 0
+		}
+		_idwt_53_1d(col_out, col_l[:ll_h], col_h[:lh_h], rs.y0, rs.y1, col_scr)
+		for y in 0 ..< nh { ll_vert[y * ll_w + x] = col_out[y] }
+	}
+	for x in 0 ..< hl_w {
+		for y in 0 ..< hl_h {
+			col_l[y] = hl.coeffs_i64[y * hl_w + x] if len(hl.coeffs_i64) > 0 else 0
+		}
+		for y in 0 ..< hh_h {
+			col_h[y] = hh.coeffs_i64[y * hh_w + x] if x < hh_w && len(hh.coeffs_i64) > 0 else 0
+		}
+		_idwt_53_1d(col_out, col_l[:hl_h], col_h[:hh_h], rs.y0, rs.y1, col_scr)
+		for y in 0 ..< nh { hl_vert[y * hl_w + x] = col_out[y] }
+	}
+
+	out, oerr := make([]i64, nw * nh, alloc)
+	if oerr != nil {
+		return nil, .Allocation_Failed
+	}
+	for y in 0 ..< nh {
+		l_row := ll_vert[y * ll_w:y * ll_w + ll_w] if ll_w > 0 else nil
+		h_row := hl_vert[y * hl_w:y * hl_w + hl_w] if hl_w > 0 else nil
+		_idwt_53_1d(out[y * nw:y * nw + nw], l_row, h_row, rs.x0, rs.x1, col_scr)
+	}
+	return out, .None
+}
+
+@(private="file")
+_j2k_idwt_97_level :: proc(
+	cur: []f64,
+	ll_w, ll_h: int,
+	rs: ^_J2K_Resolution,
+	nw, nh: int,
+	hl, lh, hh: ^_J2K_Subband,
+	alloc: runtime.Allocator,
+) -> (next: []f64, err: Error) {
+	hl_w := hl.x1 - hl.x0
+	hl_h := hl.y1 - hl.y0
+	lh_w := lh.x1 - lh.x0
+	lh_h := lh.y1 - lh.y0
+	hh_w := hh.x1 - hh.x0
+	hh_h := hh.y1 - hh.y0
+
+	ll_vert := make([]f64, ll_w * nh, alloc)
+	hl_vert := make([]f64, hl_w * nh, alloc)
+	defer {
+		delete(ll_vert, alloc)
+		delete(hl_vert, alloc)
+	}
+	col_l := make([]f64, max(ll_h, hl_h), alloc)
+	col_h := make([]f64, max(lh_h, hh_h), alloc)
+	col_out := make([]f64, nh, alloc)
+	col_scr := make([]f64, max(nh, nw), alloc)
+	defer {
+		delete(col_l, alloc)
+		delete(col_h, alloc)
+		delete(col_out, alloc)
+		delete(col_scr, alloc)
+	}
+
+	for x in 0 ..< ll_w {
+		for y in 0 ..< ll_h { col_l[y] = cur[y * ll_w + x] }
+		for y in 0 ..< lh_h {
+			col_h[y] = lh.coeffs_f64[y * lh_w + x] if x < lh_w && len(lh.coeffs_f64) > 0 else 0
+		}
+		_idwt_97_1d(col_out, col_l[:ll_h], col_h[:lh_h], rs.y0, rs.y1, col_scr)
+		for y in 0 ..< nh { ll_vert[y * ll_w + x] = col_out[y] }
+	}
+	for x in 0 ..< hl_w {
+		for y in 0 ..< hl_h {
+			col_l[y] = hl.coeffs_f64[y * hl_w + x] if len(hl.coeffs_f64) > 0 else 0
+		}
+		for y in 0 ..< hh_h {
+			col_h[y] = hh.coeffs_f64[y * hh_w + x] if x < hh_w && len(hh.coeffs_f64) > 0 else 0
+		}
+		_idwt_97_1d(col_out, col_l[:hl_h], col_h[:hh_h], rs.y0, rs.y1, col_scr)
+		for y in 0 ..< nh { hl_vert[y * hl_w + x] = col_out[y] }
+	}
+
+	out, oerr := make([]f64, nw * nh, alloc)
+	if oerr != nil {
+		return nil, .Allocation_Failed
+	}
+	for y in 0 ..< nh {
+		l_row := ll_vert[y * ll_w:y * ll_w + ll_w] if ll_w > 0 else nil
+		h_row := hl_vert[y * hl_w:y * hl_w + hl_w] if hl_w > 0 else nil
+		_idwt_97_1d(out[y * nw:y * nw + nw], l_row, h_row, rs.x0, rs.x1, col_scr)
+	}
+	return out, .None
 }
 
 // ============================================================================
@@ -2585,6 +2614,9 @@ _j2k_decode_codestream :: proc(
 			}
 		}
 	}
+	if out_prec <= 0 || out_prec > 16 {
+		return {}, .JPX_Unsupported
+	}
 	stored_depth := 16 if out_prec > 8 else 8
 	bytes_per_sample := 2 if stored_depth == 16 else 1
 
@@ -2734,7 +2766,7 @@ _j2k_decode_codestream :: proc(
 	}
 	px16 := slice.reinterpret([]u16, pixels) if stored_depth == 16 else nil
 
-	// Decode one tile at a time (`tile-based` memory bounding)
+	// Decode one tile at a time (`tile-based` memory bounding; scoped in helper so per-tile buffers free immediately)
 	for ty in 0 ..< nty {
 		for tx in 0 ..< ntx {
 			tidx := ty * ntx + tx
@@ -2745,166 +2777,15 @@ _j2k_decode_codestream :: proc(
 			if tx1 <= tx0 || ty1 <= ty0 {
 				continue
 			}
-
 			tcode := &tile_codings[tidx] if (tidx in tile_codings) else &main_tc
-
-			// Concatenate tile-part SOD streams only when needed
-			tile_stream: []u8
-			owned_ts: []u8
-			defer if owned_ts != nil { delete(owned_ts, alloc) }
-			if parts, ok_p := tile_parts[tidx]; ok_p {
-				if len(parts) == 1 {
-					tile_stream = parts[0].payload
-				} else if len(parts) > 1 {
-					tot := 0
-					for p in parts { tot += len(p.payload) }
-					buf, berr := make([]u8, tot, alloc)
-					if berr != nil {
-						return {}, .Allocation_Failed
-					}
-					owned_ts = buf
-					off := 0
-					for p in parts {
-						copy(buf[off:], p.payload)
-						off += len(p.payload)
-					}
-					tile_stream = buf
-				}
-			}
-
-			defer if len(tile_stream) > 0 {
-				for c in 0 ..< csiz {
-					delete(comp_i64[c], alloc)
-					delete(comp_f64[c], alloc)
-					comp_i64[c] = nil
-					comp_f64[c] = nil
-					comp_w[c] = 0
-					comp_h[c] = 0
-				}
-			}
-
-			if len(tile_stream) > 0 {
-				tcomps, tc_err := make([]_J2K_Tile_Comp, csiz, alloc)
-				if tc_err != nil {
-					return {}, .Allocation_Failed
-				}
-				defer {
-					for &tc in tcomps {
-						_j2k_tile_comp_destroy(&tc, alloc)
-					}
-					delete(tcomps, alloc)
-				}
-				for c in 0 ..< csiz {
-					_j2k_tile_comp_init(&tcomps[c], tx0, ty0, tx1, ty1, comps[c], tcode.comps[c], alloc) or_return
-				}
-				max_res_keep := 0
-				for c in 0 ..< csiz {
-					max_res_keep = max(max_res_keep, clamp(tcode.comps[c].decomp_levels - eff_discard, 0, tcode.comps[c].decomp_levels))
-				}
-				_j2k_run_tier2(tcomps, tcode, tile_stream, max_res_keep, alloc) or_return
-				for c in 0 ..< csiz {
-					target_r := clamp(tcode.comps[c].decomp_levels - eff_discard, 0, tcode.comps[c].decomp_levels)
-					comp_i64[c], comp_f64[c], comp_w[c], comp_h[c] = _j2k_decode_tile_comp(
-						&tcomps[c],
-						tcode.comps[c],
-						comps[c].precision,
-						target_r,
-						alloc,
-					) or_return
-				}
-			}
-
-			// Tile placement coordinates in downscaled output space
-			tr_x0 := _jpx_ceil_div(tx0, 1 << u32(eff_discard)) - _jpx_ceil_div(xosiz, 1 << u32(eff_discard))
-			tr_y0 := _jpx_ceil_div(ty0, 1 << u32(eff_discard)) - _jpx_ceil_div(yosiz, 1 << u32(eff_discard))
-			tr_x1 := _jpx_ceil_div(tx1, 1 << u32(eff_discard)) - _jpx_ceil_div(xosiz, 1 << u32(eff_discard))
-			tr_y1 := _jpx_ceil_div(ty1, 1 << u32(eff_discard)) - _jpx_ceil_div(yosiz, 1 << u32(eff_discard))
-			tw := tr_x1 - tr_x0
-			th := tr_y1 - tr_y0
-			if tw <= 0 || th <= 0 {
-				continue
-			}
-
-			use_mct := (tcode.mct != 0 && csiz >= 3)
-			is_sycc := (!use_mct && jp2 != nil && jp2.color_space == .sYCC && csiz >= 3)
-			use_pal := (jp2 != nil && jp2.palette.present && csiz == 1)
-
-			for ly in 0 ..< th {
-				gy := tr_y0 + ly
-				if gy < 0 || gy >= out_h { continue }
-				for lx in 0 ..< tw {
-					gx := tr_x0 + lx
-					if gx < 0 || gx >= out_w { continue }
-
-					for c in 0 ..< csiz {
-						sx := min((lx * comp_w[c]) / max(tw, 1), max(comp_w[c] - 1, 0))
-						sy := min((ly * comp_h[c]) / max(th, 1), max(comp_h[c] - 1, 0))
-						idx := sy * comp_w[c] + sx
-						if tcode.comps[c].transform == 1 {
-							vals[c] = f64(comp_i64[c][idx]) if idx < len(comp_i64[c]) else 0
-						} else {
-							vals[c] = comp_f64[c][idx] if idx < len(comp_f64[c]) else 0
-						}
-					}
-
-					if use_mct {
-						if tcode.comps[0].transform == 1 {
-							y0 := i64(math.round(vals[0]))
-							u0 := i64(math.round(vals[1]))
-							v0 := i64(math.round(vals[2]))
-							g := y0 - ((u0 + v0) >> 2)
-							vals[0] = f64(v0 + g)
-							vals[1] = f64(g)
-							vals[2] = f64(u0 + g)
-						} else {
-							y0, cb, cr := vals[0], vals[1], vals[2]
-							vals[0] = y0 + 1.402 * cr
-							vals[1] = y0 - 0.34413 * cb - 0.71414 * cr
-							vals[2] = y0 + 1.772 * cb
-						}
-					}
-
-					// DC level shift & clamp per source component
-					for c in 0 ..< csiz {
-						if !comps[c].is_signed {
-							vals[c] += f64(int(1) << u32(comps[c].precision - 1))
-						}
-						maxv := f64((int(1) << u32(comps[c].precision)) - 1)
-						vals[c] = clamp(vals[c], 0.0, maxv)
-					}
-
-					if is_sycc {
-						y0 := vals[0]
-						cb := vals[1] - 128.0
-						cr := vals[2] - 128.0
-						vals[0] = clamp(y0 + 1.402 * cr, 0.0, 255.0)
-						vals[1] = clamp(y0 - 0.344136 * cb - 0.714136 * cr, 0.0, 255.0)
-						vals[2] = clamp(y0 + 1.772 * cb, 0.0, 255.0)
-					}
-
-					out_base := (gy * out_w + gx) * out_channels
-					if use_pal {
-						pidx := clamp(int(math.round(vals[0])), 0, jp2.palette.num_entries - 1)
-						for ch in 0 ..< out_channels {
-							pv := clamp(int(jp2.palette.entries[pidx * jp2.palette.num_cols + ch]), 0, (1 << u32(out_prec)) - 1)
-							if stored_depth == 8 {
-								pixels[out_base + ch] = u8(pv)
-							} else {
-								px16[out_base + ch] = u16(pv)
-							}
-						}
-					} else {
-						for ch in 0 ..< out_channels {
-							iv := clamp(int(math.round(vals[ch])), 0, (int(1) << u32(comps[ch].precision)) - 1)
-							if stored_depth == 8 {
-								pixels[out_base + ch] = u8(iv)
-							} else {
-								px16[out_base + ch] = u16(iv)
-							}
-						}
-					}
-				}
-			}
+			parts, _ := tile_parts[tidx]
+			_j2k_decode_and_write_tile(
+				tx0, ty0, tx1, ty1, xosiz, yosiz, eff_discard,
+				out_w, out_h, out_channels, out_prec, stored_depth,
+				comps, tcode, parts[:], jp2,
+				comp_i64, comp_f64, comp_w, comp_h, vals,
+				pixels, px16, alloc,
+			) or_return
 		}
 	}
 
@@ -2959,4 +2840,182 @@ decode_jpx :: proc(
 	defer _jp2_info_destroy(&info, allocator)
 
 	return _j2k_decode_codestream(info.codestream, max_output_bytes, params.discard_levels, &info, allocator)
+}
+
+@(private="file")
+_j2k_decode_and_write_tile :: proc(
+	tx0, ty0, tx1, ty1, xosiz, yosiz, eff_discard: int,
+	out_w, out_h, out_channels, out_prec, stored_depth: int,
+	comps: []_J2K_Comp_Info,
+	tcode: ^_J2K_Tile_Coding,
+	parts: []_J2K_Tile_Part,
+	jp2: ^_JP2_Container_Info,
+	comp_i64: [][]i64,
+	comp_f64: [][]f64,
+	comp_w, comp_h: []int,
+	vals: []f64,
+	pixels: []u8,
+	px16: []u16,
+	alloc: runtime.Allocator,
+) -> Error {
+	csiz := len(comps)
+	tile_stream: []u8
+	owned_ts: []u8
+	defer if owned_ts != nil { delete(owned_ts, alloc) }
+	if len(parts) == 1 {
+		tile_stream = parts[0].payload
+	} else if len(parts) > 1 {
+		tot := 0
+		for p in parts {
+			next_tot, ok_t := checked_add_int(tot, len(p.payload))
+			if !ok_t {
+				return .Output_Budget_Exceeded
+			}
+			tot = next_tot
+		}
+		buf, berr := make([]u8, tot, alloc)
+		if berr != nil {
+			return .Allocation_Failed
+		}
+		owned_ts = buf
+		off := 0
+		for p in parts {
+			copy(buf[off:], p.payload)
+			off += len(p.payload)
+		}
+		tile_stream = buf
+	}
+
+	defer if len(tile_stream) > 0 {
+		for c in 0 ..< csiz {
+			delete(comp_i64[c], alloc)
+			delete(comp_f64[c], alloc)
+			comp_i64[c] = nil
+			comp_f64[c] = nil
+			comp_w[c] = 0
+			comp_h[c] = 0
+		}
+	}
+
+	if len(tile_stream) > 0 {
+		tcomps, tc_err := make([]_J2K_Tile_Comp, csiz, alloc)
+		if tc_err != nil {
+			return .Allocation_Failed
+		}
+		defer {
+			for &tc in tcomps {
+				_j2k_tile_comp_destroy(&tc, alloc)
+			}
+			delete(tcomps, alloc)
+		}
+		for c in 0 ..< csiz {
+			_j2k_tile_comp_init(&tcomps[c], tx0, ty0, tx1, ty1, comps[c], tcode.comps[c], alloc) or_return
+		}
+		max_res_keep := 0
+		for c in 0 ..< csiz {
+			max_res_keep = max(max_res_keep, clamp(tcode.comps[c].decomp_levels - eff_discard, 0, tcode.comps[c].decomp_levels))
+		}
+		_j2k_run_tier2(tcomps, tcode, tile_stream, max_res_keep, alloc) or_return
+		for c in 0 ..< csiz {
+			target_r := clamp(tcode.comps[c].decomp_levels - eff_discard, 0, tcode.comps[c].decomp_levels)
+			comp_i64[c], comp_f64[c], comp_w[c], comp_h[c] = _j2k_decode_tile_comp(
+				&tcomps[c],
+				tcode.comps[c],
+				comps[c].precision,
+				target_r,
+				alloc,
+			) or_return
+		}
+	}
+
+	tr_x0 := _jpx_ceil_div(tx0, 1 << u32(eff_discard)) - _jpx_ceil_div(xosiz, 1 << u32(eff_discard))
+	tr_y0 := _jpx_ceil_div(ty0, 1 << u32(eff_discard)) - _jpx_ceil_div(yosiz, 1 << u32(eff_discard))
+	tr_x1 := _jpx_ceil_div(tx1, 1 << u32(eff_discard)) - _jpx_ceil_div(xosiz, 1 << u32(eff_discard))
+	tr_y1 := _jpx_ceil_div(ty1, 1 << u32(eff_discard)) - _jpx_ceil_div(yosiz, 1 << u32(eff_discard))
+	tw := tr_x1 - tr_x0
+	th := tr_y1 - tr_y0
+	if tw <= 0 || th <= 0 {
+		return .None
+	}
+
+	use_mct := (tcode.mct != 0 && csiz >= 3)
+	is_sycc := (!use_mct && jp2 != nil && jp2.color_space == .sYCC && csiz >= 3)
+	use_pal := (jp2 != nil && jp2.palette.present && csiz == 1)
+
+	for ly in 0 ..< th {
+		gy := tr_y0 + ly
+		if gy < 0 || gy >= out_h { continue }
+		for lx in 0 ..< tw {
+			gx := tr_x0 + lx
+			if gx < 0 || gx >= out_w { continue }
+
+			for c in 0 ..< csiz {
+				sx := min((lx * comp_w[c]) / max(tw, 1), max(comp_w[c] - 1, 0))
+				sy := min((ly * comp_h[c]) / max(th, 1), max(comp_h[c] - 1, 0))
+				idx := sy * comp_w[c] + sx
+				if tcode.comps[c].transform == 1 {
+					vals[c] = f64(comp_i64[c][idx]) if idx < len(comp_i64[c]) else 0
+				} else {
+					vals[c] = comp_f64[c][idx] if idx < len(comp_f64[c]) else 0
+				}
+			}
+
+			if use_mct {
+				if tcode.comps[0].transform == 1 {
+					y0 := i64(math.round(vals[0]))
+					u0 := i64(math.round(vals[1]))
+					v0 := i64(math.round(vals[2]))
+					g := y0 - ((u0 + v0) >> 2)
+					vals[0] = f64(v0 + g)
+					vals[1] = f64(g)
+					vals[2] = f64(u0 + g)
+				} else {
+					y0, cb, cr := vals[0], vals[1], vals[2]
+					vals[0] = y0 + 1.402 * cr
+					vals[1] = y0 - 0.34413 * cb - 0.71414 * cr
+					vals[2] = y0 + 1.772 * cb
+				}
+			}
+
+			for c in 0 ..< csiz {
+				if !comps[c].is_signed {
+					vals[c] += f64(int(1) << u32(comps[c].precision - 1))
+				}
+				maxv := f64((int(1) << u32(comps[c].precision)) - 1)
+				vals[c] = clamp(vals[c], 0.0, maxv)
+			}
+
+			if is_sycc {
+				y0 := vals[0]
+				cb := vals[1] - 128.0
+				cr := vals[2] - 128.0
+				vals[0] = clamp(y0 + 1.402 * cr, 0.0, 255.0)
+				vals[1] = clamp(y0 - 0.344136 * cb - 0.714136 * cr, 0.0, 255.0)
+				vals[2] = clamp(y0 + 1.772 * cb, 0.0, 255.0)
+			}
+
+			out_base := (gy * out_w + gx) * out_channels
+			if use_pal {
+				pidx := clamp(int(math.round(vals[0])), 0, jp2.palette.num_entries - 1)
+				for ch in 0 ..< out_channels {
+					pv := clamp(int(jp2.palette.entries[pidx * jp2.palette.num_cols + ch]), 0, (1 << u32(out_prec)) - 1)
+					if stored_depth == 8 {
+						pixels[out_base + ch] = u8(pv)
+					} else {
+						px16[out_base + ch] = u16(pv)
+					}
+				}
+			} else {
+				for ch in 0 ..< out_channels {
+					iv := clamp(int(math.round(vals[ch])), 0, (int(1) << u32(comps[ch].precision)) - 1)
+					if stored_depth == 8 {
+						pixels[out_base + ch] = u8(iv)
+					} else {
+						px16[out_base + ch] = u16(iv)
+					}
+				}
+			}
+		}
+	}
+	return .None
 }

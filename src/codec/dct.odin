@@ -1199,6 +1199,10 @@ decode_dct_downscaled :: proc(
 		delete(out_pixels, allocator)
 	}
 
+	if dct.precision < 1 || dct.precision > 16 {
+		return {}, .JPEG_Error
+	}
+
 	// Render each component at matched target resolution so chroma aligns 1:1 without blurring.
 	comp_planes: [4][]i32
 	comp_pw: [4]int
@@ -1419,13 +1423,13 @@ decode_dct_roi :: proc(
 		delete(p.data, allocator)
 	}
 
+	if dct.width <= 0 || dct.height <= 0 || dct.component_count < 1 || dct.component_count > 4 || dct.hmax <= 0 || dct.vmax <= 0 || dct.precision < 1 || dct.precision > 16 {
+		return {}, .JPEG_Error
+	}
+
 	center_f := f32(int(1) << u32(dct.precision - 1)) + 0.5
 	center_i := i32(1) << u32(dct.precision - 1)
 	maxval := i32(1) << u32(dct.precision) - 1
-
-	if dct.width <= 0 || dct.height <= 0 || dct.component_count < 1 || dct.component_count > 4 || dct.hmax <= 0 || dct.vmax <= 0 {
-		return {}, .JPEG_Error
-	}
 	for ci in 0 ..< dct.component_count {
 		c := &dct.components[ci]
 		if verr := _validate_dct_component(c.h, c.v, c.blocks_w, c.blocks_h, c.stride, c.coefficients); verr != .None {

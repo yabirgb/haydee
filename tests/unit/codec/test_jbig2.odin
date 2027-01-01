@@ -556,3 +556,71 @@ test_jbig2_serenityos_111_vectors :: proc(t: ^testing.T) {
 	fmt.eprintfln("SerenityOS JBIG2 suite: %d/%d passed", passed, checked)
 	testing.expect_value(t, passed, checked)
 }
+
+@(test)
+test_jbig2_duplicate_segment_and_halftone_hardening :: proc(t: ^testing.T) {
+	// 1. Duplicate segment numbers must free overwritten segment state without leaks.
+	//    Plus multi-bitplane (hbpp = 2) MQ halftone decoding must free each plane per iteration.
+	// PatternDict (type 16): flags=0 (MQ), HDPW=2, HDPH=2, GRAYMAX=3 (4 patterns => 8x2 collective)
+	pdict_data := [?]u8{0x00, 2, 2, 0, 0, 0, 3, 0xFF, 0xAC}
+	s_pat1 := _jbig2_make_seg(1, 16, {}, 1, pdict_data[:])
+	defer delete(s_pat1)
+	s_pat2 := _jbig2_make_seg(1, 16, {}, 1, pdict_data[:]) // duplicates seg_num = 1!
+	defer delete(s_pat2)
+
+	// PageInfo 16x16
+	page_info := [?]u8{0,0,0,16, 0,0,0,16, 0,0,0,72, 0,0,0,72, 0x00, 0,0}
+	s_pi := _jbig2_make_seg(0, 48, {}, 1, page_info[:])
+	defer delete(s_pi)
+
+	// HalftoneRegion (type 22) referencing seg 1: 4x4 region, flags=0 (MQ), HGW=2, HGH=2
+	ht_data := [?]u8{
+		0,0,0,4, 0,0,0,4, 0,0,0,0, 0,0,0,0, 0x00, // rw,rh,rx,ry,comb
+		0x00,                                      // hflags (MQ, tmpl 0)
+		0,0,0,2, 0,0,0,2,                          // HGW=2, HGH=2
+		0,0,0,0, 0,0,0,0, 2,0, 0,0,                // HGX, HGY, HRX, HRY
+		0xFF, 0xAC,
+	}
+	s_ht := _jbig2_make_seg(2, 22, {1}, 1, ht_data[:])
+	defer delete(s_ht)
+	eop := _jbig2_make_seg(3, 49, {}, 1, {})
+	defer delete(eop)
+	eof := _jbig2_make_seg(4, 51, {}, 0, {})
+	defer delete(eof)
+
+	stream_ok: [dynamic]u8
+	defer delete(stream_ok)
+	append(&stream_ok, ..s_pi)
+	append(&stream_ok, ..s_pat1)
+	append(&stream_ok, ..s_pat2)
+	append(&stream_ok, ..s_ht)
+	append(&stream_ok, ..eop)
+	append(&stream_ok, ..eof)
+
+	out_ok, err_ok := codec.decode_jbig2(stream_ok[:], 64 * 1024)
+	defer delete(out_ok)
+	testing.expect_value(t, err_ok, codec.Error.None)
+
+	// 2. Hostile halftone grid exceeding gray_vals budget (hgw=4096, hgh=4096 -> 64 MiB gray_vals)
+	//    must reject cleanly with .Output_Budget_Exceeded when max_out_bytes = 65536.
+	ht_huge := [?]u8{
+		0,0,0,4, 0,0,0,4, 0,0,0,0, 0,0,0,0, 0x00,
+		0x00,
+		0,0,16,0, 0,0,16,0, // HGW=4096, HGH=4096
+		0,0,0,0, 0,0,0,0, 1,0, 0,0,
+		0xFF, 0xAC,
+	}
+	s_huge := _jbig2_make_seg(2, 22, {1}, 1, ht_huge[:])
+	defer delete(s_huge)
+	stream_bad: [dynamic]u8
+	defer delete(stream_bad)
+	append(&stream_bad, ..s_pi)
+	append(&stream_bad, ..s_pat1)
+	append(&stream_bad, ..s_huge)
+	append(&stream_bad, ..eop)
+	append(&stream_bad, ..eof)
+
+	out_bad, err_bad := codec.decode_jbig2(stream_bad[:], 64 * 1024)
+	defer delete(out_bad)
+	testing.expect_value(t, err_bad, codec.Error.Output_Budget_Exceeded)
+}

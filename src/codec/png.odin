@@ -40,6 +40,9 @@ decode_png :: proc(
 	max_pixels := 4096 * 4096,
 	allocator := context.allocator,
 ) -> (img: PNG_Image, err: Error) {
+	if max_pixels <= 0 {
+		return {}, .Invalid_Options
+	}
 	if len(data) < 8 + 12 + 13 {
 		return {}, .Truncated_Input
 	}
@@ -56,7 +59,7 @@ decode_png :: proc(
 
 	plte: []u8
 	trns: []u8
-	idat := make([dynamic]u8, 0, len(data), context.temp_allocator)
+	idat := make([dynamic]u8, 0, min(len(data), 4096), allocator)
 	defer delete(idat)
 
 	pos := 8
@@ -134,9 +137,22 @@ decode_png :: proc(
 		}
 	}
 
-	bits_per_row := width * spp * int(bit_depth)
-	row_bytes := (bits_per_row + 7) / 8
-	expected_raw := row_bytes * height
+	bits_per_pixel, ok_bpp := checked_mul_int(spp, int(bit_depth))
+	bits_per_row, ok_bpr := checked_mul_int(width, bits_per_pixel)
+	if !ok_bpp || !ok_bpr {
+		return {}, .Output_Budget_Exceeded
+	}
+	padded_bits, ok_pad := checked_add_int(bits_per_row, 7)
+	if !ok_pad {
+		return {}, .Output_Budget_Exceeded
+	}
+	row_bytes := padded_bits / 8
+	expected_raw, ok_exp := checked_mul_int(row_bytes, height)
+	px_total, ok_px := checked_mul_int(width, height)
+	out_bytes_len, ok_out := checked_mul_int(px_total, 4)
+	if !ok_exp || !ok_px || !ok_out {
+		return {}, .Output_Budget_Exceeded
+	}
 
 	flate_params := Flate_Params{
 		format = .Zlib,
@@ -147,16 +163,16 @@ decode_png :: proc(
 			columns            = width,
 		},
 	}
-	raw, ferr := decode_flate(idat[:], expected_raw, flate_params, context.temp_allocator)
+	raw, ferr := decode_flate(idat[:], expected_raw, flate_params, allocator)
 	if ferr != .None {
 		return {}, ferr
 	}
-	defer delete(raw, context.temp_allocator)
+	defer delete(raw, allocator)
 	if len(raw) < expected_raw {
 		return {}, .Truncated_Input
 	}
 
-	out_bytes, aerr := mem.make_aligned([]u8, width * height * 4, 16, allocator)
+	out_bytes, aerr := mem.make_aligned([]u8, out_bytes_len, 16, allocator)
 	if aerr != nil {
 		return {}, .Allocation_Failed
 	}

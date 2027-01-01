@@ -7,6 +7,8 @@ import "core:bytes"
 import "core:mem"
 
 MAX_JBIG2_WIDTH         :: 1_000_000
+MAX_JBIG2_COLLECTIVE_W  :: 16_777_216
+MAX_JBIG2_GRAY_BYTES    :: 128 * 1024 * 1024
 MAX_JBIG2_SEGMENTS      :: 65_536
 MAX_JBIG2_REFERRED      :: 4096
 MAX_JBIG2_SYMBOLS       :: 300_000
@@ -1216,28 +1218,45 @@ JBIG2_State :: struct {
 }
 
 @(private="file")
+_jbig2_destroy_segment_result :: proc(sr: ^JBIG2_Segment_Result, alloc: runtime.Allocator) {
+	if sr == nil {
+		return
+	}
+	for &sym in sr.symbols {
+		_jbig2_bmp_destroy(&sym)
+	}
+	delete(sr.symbols, alloc)
+	for &pat in sr.patterns {
+		_jbig2_bmp_destroy(&pat)
+	}
+	delete(sr.patterns, alloc)
+	if sr.has_bitmap {
+		_jbig2_bmp_destroy(&sr.bitmap)
+	}
+	if sr.has_table && sr.table.owned {
+		delete(sr.table.lines, alloc)
+		delete(sr.table.sorted, alloc)
+	}
+	delete(sr.gb_ctx, alloc)
+	delete(sr.gr_ctx, alloc)
+	sr^ = {}
+}
+
+@(private="file")
+_jbig2_store_segment :: proc(st: ^JBIG2_State, res: JBIG2_Segment_Result) {
+	if prev, exists := &st.segments[res.seg_num]; exists {
+		_jbig2_destroy_segment_result(prev, st.allocator)
+	}
+	st.segments[res.seg_num] = res
+}
+
+@(private="file")
 _jbig2_state_destroy :: proc(st: ^JBIG2_State) {
 	if st == nil {
 		return
 	}
 	for _, &sr in st.segments {
-		for &sym in sr.symbols {
-			_jbig2_bmp_destroy(&sym)
-		}
-		delete(sr.symbols, st.allocator)
-		for &pat in sr.patterns {
-			_jbig2_bmp_destroy(&pat)
-		}
-		delete(sr.patterns, st.allocator)
-		if sr.has_bitmap {
-			_jbig2_bmp_destroy(&sr.bitmap)
-		}
-		if sr.has_table && sr.table.owned {
-			delete(sr.table.lines, st.allocator)
-			delete(sr.table.sorted, st.allocator)
-		}
-		delete(sr.gb_ctx, st.allocator)
-		delete(sr.gr_ctx, st.allocator)
+		_jbig2_destroy_segment_result(&sr, st.allocator)
 	}
 	delete(st.segments)
 	if st.page.has_bitmap {
@@ -1628,7 +1647,7 @@ _jbig2_decode_text_region_body :: proc(
 					}
 					rdw, rdh, rdx, rdy = v1, v2, v3, v4
 					_jbig2_br_align(br)
-					if br.byte_pos + int(rsize) > len(br.data) {
+					if rsize > i64(len(br.data) - br.byte_pos) {
 						return {}, .Truncated_Input
 					}
 					ref_w := ib_ref.width + int(rdw)
@@ -2216,6 +2235,9 @@ _jbig2_decode_symbol_dict :: proc(
 			v, _ := _jbig2_ia_decode(&mq, &iadh)
 			delta_h = v
 		}
+		if delta_h < -i64(hc_height) || delta_h > i64(MAX_JBIG2_WIDTH - hc_height) {
+			return {}, .Output_Budget_Exceeded
+		}
 		hc_height += int(delta_h)
 		if hc_height < 0 || hc_height > MAX_JBIG2_WIDTH {
 			return {}, .Output_Budget_Exceeded
@@ -2247,11 +2269,15 @@ _jbig2_decode_symbol_dict :: proc(
 			if nsyms_decoded >= sdnumnewsyms {
 				return {}, .JBIG2_Invalid_Data
 			}
-			sym_width += int(delta_w)
-			if sym_width < 0 || sym_width > MAX_JBIG2_WIDTH {
+			if delta_w < -i64(sym_width) || delta_w > i64(MAX_JBIG2_WIDTH - sym_width) {
 				return {}, .Output_Budget_Exceeded
 			}
-			total_hc_width += sym_width
+			sym_width += int(delta_w)
+			next_tot_w, ok_tw := checked_add_int(total_hc_width, sym_width)
+			if !ok_tw || next_tot_w > MAX_JBIG2_COLLECTIVE_W {
+				return {}, .Output_Budget_Exceeded
+			}
+			total_hc_width = next_tot_w
 
 			if !(sdhuff && !sdrefagg) {
 				sym_rb := (sym_width + 7) / 8
@@ -2304,7 +2330,7 @@ _jbig2_decode_symbol_dict :: proc(
 						sid = int(v_id)
 						rdx, rdy = int(v_dx), int(v_dy)
 						_jbig2_br_align(&br)
-						if br.byte_pos + int(bmsz) > len(br.data) {
+						if bmsz > i64(len(br.data) - br.byte_pos) {
 							return {}, .Truncated_Input
 						}
 						if sid < 0 || sid >= len(all_ptrs) {
@@ -2410,19 +2436,17 @@ _jbig2_decode_symbol_dict :: proc(
 				return {}, .JBIG2_Invalid_Data
 			}
 			_jbig2_br_align(&br)
-			if br.byte_pos + int(bmsize) > len(br.data) {
+			if bmsize > i64(len(br.data) - br.byte_pos) {
 				return {}, .Truncated_Input
 			}
 			coll: JBIG2_Bitmap
-			// Collective height-class bitmap can exceed single-page width when packing many narrow glyphs.
-			MAX_COLLECTIVE_WIDTH :: 16_777_216
 			dict_coll_budget, ok_cb := checked_mul_int(st.max_out_bytes, 64)
 			if !ok_cb {
 				dict_coll_budget = st.max_out_bytes
 			}
 			coll_rb := (total_hc_width + 7) / 8
 			coll_bytes, ok_cbytes := checked_mul_int(coll_rb, hc_height)
-			if !ok_cbytes || total_hc_width > MAX_COLLECTIVE_WIDTH || coll_bytes > dict_coll_budget {
+			if !ok_cbytes || total_hc_width > MAX_JBIG2_COLLECTIVE_W || coll_bytes > dict_coll_budget {
 				return {}, .Output_Budget_Exceeded
 			}
 			if bmsize == 0 {
@@ -2430,28 +2454,32 @@ _jbig2_decode_symbol_dict :: proc(
 				if br.byte_pos + coll_bytes > len(br.data) {
 					return {}, .Truncated_Input
 				}
-				coll = _jbig2_bmp_create(total_hc_width, hc_height, false, allocator, MAX_COLLECTIVE_WIDTH) or_return
+				coll = _jbig2_bmp_create(total_hc_width, hc_height, false, allocator, MAX_JBIG2_COLLECTIVE_W) or_return
 				copy(coll.data, br.data[br.byte_pos:br.byte_pos + coll_bytes])
 				br.byte_pos += coll_bytes
 			} else {
-				c, _, cerr := _jbig2_decode_generic_mmr(br.data[br.byte_pos:br.byte_pos + int(bmsize)], total_hc_width, hc_height, allocator, MAX_COLLECTIVE_WIDTH)
+				c, _, cerr := _jbig2_decode_generic_mmr(br.data[br.byte_pos:br.byte_pos + int(bmsize)], total_hc_width, hc_height, allocator, MAX_JBIG2_COLLECTIVE_W)
 				if cerr != .None {
 					return {}, cerr
 				}
 				coll = c
 				br.byte_pos += int(bmsize)
 			}
-			defer _jbig2_bmp_destroy(&coll)
 
 			x_off := 0
 			for k in hc_first ..< nsyms_decoded {
 				sw := new_syms[k].width
-				sb := _jbig2_bmp_create(sw, hc_height, false, allocator) or_return
+				sb, sberr := _jbig2_bmp_create(sw, hc_height, false, allocator)
+				if sberr != .None {
+					_jbig2_bmp_destroy(&coll)
+					return {}, sberr
+				}
 				_jbig2_bmp_blit(&sb, &coll, -x_off, 0, .Replace)
 				new_syms[k] = sb
 				append(&all_ptrs, &new_syms[k])
 				x_off += sw
 			}
+			_jbig2_bmp_destroy(&coll)
 		}
 	}
 
@@ -2505,6 +2533,12 @@ _jbig2_decode_symbol_dict :: proc(
 	}
 
 	exported := make([]JBIG2_Bitmap, sdnumexsyms, allocator)
+	defer if err != .None {
+		for &eb in exported {
+			_jbig2_bmp_destroy(&eb)
+		}
+		delete(exported, allocator)
+	}
 	out_idx := 0
 	for i in 0 ..< total_syms {
 		if ex_flags[i] {
@@ -2661,7 +2695,12 @@ _jbig2_decode_halftone_region :: proc(
 		return {}, .Output_Budget_Exceeded
 	}
 	grid_px, ok_g := checked_mul_int(hgw, hgh)
-	if !ok_g || grid_px > st.max_out_bytes * 8 {
+	gray_bytes, ok_gb := checked_mul_int(grid_px, size_of(u32))
+	max_gray_budget, ok_mg := checked_mul_int(st.max_out_bytes, 32)
+	if !ok_mg {
+		max_gray_budget = MAX_JBIG2_GRAY_BYTES
+	}
+	if !ok_g || !ok_gb || gray_bytes > min(max_gray_budget, MAX_JBIG2_GRAY_BYTES) {
 		return {}, .Output_Budget_Exceeded
 	}
 
@@ -2775,13 +2814,13 @@ _jbig2_decode_halftone_region :: proc(
 				at        = at,
 				skip_mask = &skip_bmp if has_skip else nil,
 			}, cx, allocator) or_return
-			defer _jbig2_bmp_destroy(&plane)
 			for mg in 0 ..< hgh {
 				for ng in 0 ..< hgw {
 					bit := u32(_jbig2_bmp_get(&plane, ng, mg))
 					gray_vals[mg * hgw + ng] |= bit << u32(j)
 				}
 			}
+			_jbig2_bmp_destroy(&plane)
 		}
 	}
 
@@ -2820,7 +2859,7 @@ _jbig2_exec_segment :: proc(st: ^JBIG2_State, hdr: JBIG2_Segment_Header, seg_dat
 	switch hdr.type {
 	case 0: // SymbolDictionary
 		sr := _jbig2_decode_symbol_dict(st, hdr, seg_data, alloc) or_return
-		st.segments[hdr.seg_num] = sr
+		_jbig2_store_segment(st, sr)
 	case 4, 6, 7: // TextRegion (Intermediate / Immediate / ImmediateLossless)
 		syms := make([dynamic]^JBIG2_Bitmap, 0, 64, alloc)
 		defer delete(syms)
@@ -2844,12 +2883,12 @@ _jbig2_exec_segment :: proc(st: ^JBIG2_State, hdr: JBIG2_Segment_Header, seg_dat
 		}
 		bmp := _jbig2_decode_text_region(st, hdr, seg_data, syms[:], ctables[:], alloc) or_return
 		if hdr.type == 4 {
-			st.segments[hdr.seg_num] = JBIG2_Segment_Result{
+			_jbig2_store_segment(st, JBIG2_Segment_Result{
 				seg_num    = hdr.seg_num,
 				type       = hdr.type,
 				bitmap     = bmp,
 				has_bitmap = true,
-			}
+			})
 		} else {
 			defer _jbig2_bmp_destroy(&bmp)
 			rx := int(_read_i32be(seg_data[8:12]))
@@ -2860,7 +2899,7 @@ _jbig2_exec_segment :: proc(st: ^JBIG2_State, hdr: JBIG2_Segment_Header, seg_dat
 		}
 	case 16: // PatternDictionary
 		sr := _jbig2_decode_pattern_dict(st, hdr, seg_data, alloc) or_return
-		st.segments[hdr.seg_num] = sr
+		_jbig2_store_segment(st, sr)
 	case 20, 22, 23: // HalftoneRegion
 		pats: []JBIG2_Bitmap
 		for rid in hdr.referred_to {
@@ -2875,12 +2914,12 @@ _jbig2_exec_segment :: proc(st: ^JBIG2_State, hdr: JBIG2_Segment_Header, seg_dat
 		}
 		bmp := _jbig2_decode_halftone_region(st, hdr, seg_data, pats, alloc) or_return
 		if hdr.type == 20 {
-			st.segments[hdr.seg_num] = JBIG2_Segment_Result{
+			_jbig2_store_segment(st, JBIG2_Segment_Result{
 				seg_num    = hdr.seg_num,
 				type       = hdr.type,
 				bitmap     = bmp,
 				has_bitmap = true,
-			}
+			})
 		} else {
 			defer _jbig2_bmp_destroy(&bmp)
 			rx := int(_read_i32be(seg_data[8:12]))
@@ -2952,12 +2991,12 @@ _jbig2_exec_segment :: proc(st: ^JBIG2_State, hdr: JBIG2_Segment_Header, seg_dat
 			}, cx, alloc) or_return
 		}
 		if hdr.type == 36 {
-			st.segments[hdr.seg_num] = JBIG2_Segment_Result{
+			_jbig2_store_segment(st, JBIG2_Segment_Result{
 				seg_num    = hdr.seg_num,
 				type       = hdr.type,
 				bitmap     = bmp,
 				has_bitmap = true,
-			}
+			})
 		} else {
 			defer _jbig2_bmp_destroy(&bmp)
 			_jbig2_ensure_page_height(&st.page, ry + bmp.height, alloc) or_return
@@ -3033,12 +3072,12 @@ _jbig2_exec_segment :: proc(st: ^JBIG2_State, hdr: JBIG2_Segment_Header, seg_dat
 		}, cx, alloc) or_return
 
 		if hdr.type == 40 {
-			st.segments[hdr.seg_num] = JBIG2_Segment_Result{
+			_jbig2_store_segment(st, JBIG2_Segment_Result{
 				seg_num    = hdr.seg_num,
 				type       = hdr.type,
 				bitmap     = bmp,
 				has_bitmap = true,
-			}
+			})
 		} else {
 			defer _jbig2_bmp_destroy(&bmp)
 			_jbig2_ensure_page_height(&st.page, ry + bmp.height, alloc) or_return
@@ -3096,12 +3135,12 @@ _jbig2_exec_segment :: proc(st: ^JBIG2_State, hdr: JBIG2_Segment_Header, seg_dat
 		return .None
 	case 53: // CodeTables
 		tbl := _jbig2_parse_custom_table(seg_data, alloc) or_return
-		st.segments[hdr.seg_num] = JBIG2_Segment_Result{
+		_jbig2_store_segment(st, JBIG2_Segment_Result{
 			seg_num   = hdr.seg_num,
 			type      = hdr.type,
 			table     = tbl,
 			has_table = true,
-		}
+		})
 	case 62: // Extension (ignore cleanly)
 		return .None
 	case:

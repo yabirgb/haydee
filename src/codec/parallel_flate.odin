@@ -1762,9 +1762,9 @@ decode_flate_parallel_stream :: proc(
 				if tk.start_bit > stitch_bit {
 					// Stitch any missed gap sequentially before this chunk starts.
 					gap_st: _Inflate_State
-					defer _inflate_state_destroy(&gap_st)
 					gap_st.br = _br_init_at_bit(raw, stitch_bit)
 					eb, hf, gerr := _emitter_resume_inflate(&em, &gap_st, raw, tk.start_bit, allocator)
+					_inflate_state_destroy(&gap_st)
 					if gerr != .None {
 						return 0, gerr
 					}
@@ -2380,8 +2380,8 @@ decode_flate_parallel_stream_reader :: proc(
 		}
 		if tk.start_bit > stitch_bit {
 			gap_st: _Inflate_State
-			defer _inflate_state_destroy(&gap_st)
 			eb, hf, gerr := resume_from_reader(&em, &gap_st, read_at, read_ctx, raw_base, raw_len, stitch_bit, tk.start_bit, false, nil, 0, allocator)
+			_inflate_state_destroy(&gap_st)
 			if gerr != .None {
 				return 0, gerr
 			}

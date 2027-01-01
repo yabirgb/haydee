@@ -1,5 +1,6 @@
 package test_haydee_codec
 
+import "core:mem"
 import "core:testing"
 import codec "../../../src/codec"
 
@@ -67,4 +68,29 @@ test_png_invalid_and_truncated :: proc(t: ^testing.T) {
 
 	_, err2 := codec.decode_png(_TEST_PNG_2X2_RGBA[:16])
 	testing.expect_value(t, err2, codec.Error.Truncated_Input)
+}
+
+@(test)
+test_png_overflow_and_temp_allocator_clean :: proc(t: ^testing.T) {
+	// 1. Dimensions that fit max_pixels check if signed overflow occurs on row/pixel multiply must reject cleanly.
+	huge_png: [len(_TEST_PNG_2X2_RGBA)]u8 = _TEST_PNG_2X2_RGBA
+	// Overwrite width = 0x4000_0000, height = 4 inside IHDR bytes 16..23
+	huge_png[16], huge_png[17], huge_png[18], huge_png[19] = 0x40, 0x00, 0x00, 0x00
+	huge_png[20], huge_png[21], huge_png[22], huge_png[23] = 0x00, 0x00, 0x00, 0x04
+	_, herr := codec.decode_png(huge_png[:], max(int))
+	testing.expect_value(t, herr, codec.Error.Output_Budget_Exceeded)
+
+	// 2. Normal decode_png must NOT allocate IDAT/raw buffers on context.temp_allocator.
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	img: codec.PNG_Image
+	perr: codec.Error
+	{
+		context.temp_allocator = mem.tracking_allocator(&track)
+		img, perr = codec.decode_png(_TEST_PNG_2X2_RGBA[:])
+	}
+	defer delete(img.rgba)
+	testing.expect_value(t, perr, codec.Error.None)
+	testing.expect_value(t, track.peak_memory_allocated, 0)
 }

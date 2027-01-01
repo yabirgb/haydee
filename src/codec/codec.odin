@@ -414,6 +414,7 @@ decode_filter :: proc(
 		if jerr != .None {
 			return nil, jerr
 		}
+		delete(res.icc_profile, allocator)
 		return res.pixels, .None
 	}
 
