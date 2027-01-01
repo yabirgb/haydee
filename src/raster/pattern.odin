@@ -85,6 +85,7 @@ Band_Pattern_Key :: struct {
 
 Band_Pattern_Entry :: struct {
 	covered_rect: gfx.Rect_F64,
+	win:          Surf_Window,
 	pixels:       []gfx.RGBA_F32,
 	group_alpha:  []f32,
 }
@@ -310,6 +311,7 @@ composite_pat_pixels_onto_dst :: proc(
 	vis_win: Surf_Window,
 	pat_pixels: []gfx.RGBA_F32,
 	pat_ga: []f32,
+	pat_win: Surf_Window,
 	shape_cov: []f32,
 	band_w, band_h: int,
 	clip: ^Band_Clip_State,
@@ -321,23 +323,63 @@ composite_pat_pixels_onto_dst :: proc(
 	n_pixels := band_w * band_h
 	dst_w := dst_win.x1 - dst_win.x0
 	dst_h := dst_win.y1 - dst_win.y0
-	if dst_w <= 0 || dst_h <= 0 || len(dst_surf.pixels) < dst_w * dst_h {
+	pat_w := pat_win.x1 - pat_win.x0
+	if dst_w <= 0 || dst_h <= 0 || pat_w <= 0 || len(dst_surf.pixels) < dst_w * dst_h {
 		return
 	}
 	has_legacy_smask := smask_ref == nil && len(smask_cov) >= n_pixels
 	has_track_shape := dst_surf.track_shape && len(dst_surf.group_shape) >= dst_w * dst_h
-	r_win := surf_window_intersect(dst_win, vis_win)
+	r_win := surf_window_intersect(surf_window_intersect(dst_win, vis_win), pat_win)
 	if surf_window_empty(r_win) {
 		return
+	}
+	rw := r_win.x1 - r_win.x0
+
+	clip_stack: [2048]f32 = ---
+	sm_stack: [2048]f32 = ---
+	clip_heap: []f32
+	sm_heap: []f32
+	clip_row: []f32
+	sm_row_buf: []f32
+	use_clip_buf := clip != nil && clip.kind != .Unclipped
+	if use_clip_buf {
+		if rw <= len(clip_stack) {
+			clip_row = clip_stack[:rw]
+		} else {
+			clip_heap = make([]f32, rw, runtime.heap_allocator())
+			clip_row = clip_heap
+		}
+	}
+	if smask_ref != nil {
+		if rw <= len(sm_stack) {
+			sm_row_buf = sm_stack[:rw]
+		} else {
+			sm_heap = make([]f32, rw, runtime.heap_allocator())
+			sm_row_buf = sm_heap
+		}
+	}
+	defer {
+		if len(clip_heap) > 0 { delete(clip_heap, runtime.heap_allocator()) }
+		if len(sm_heap) > 0 { delete(sm_heap, runtime.heap_allocator()) }
 	}
 
 	for row in r_win.y0..<r_win.y1 {
 		d_base := (row - dst_win.y0) * dst_w - dst_win.x0
-		for px in r_win.x0..<r_win.x1 {
-			idx := row * band_w + px
+		p_base := (row - pat_win.y0) * pat_w - pat_win.x0
+		s_base := row * band_w
+		if use_clip_buf {
+			for k in 0..<rw { clip_row[k] = 1.0 }
+			band_clip_mask_row_window(clip, row, r_win.x0, r_win.x1, clip_row)
+		}
+		if smask_ref != nil {
+			smask_ref_fill_row(smask_ref, row, r_win.x0, r_win.x1, sm_row_buf)
+		}
+		#no_bounds_check for px in r_win.x0..<r_win.x1 {
+			lx := px - r_win.x0
+			idx := s_base + px
+			p_idx := p_base + px
 			d_idx := d_base + px
-			pg := pat_pixels[idx]
-			ag := gfx.clamp01(f64(pat_ga[idx]))
+			ag := gfx.clamp01(f64(pat_ga[p_idx]))
 			if ag <= 1e-7 {
 				continue
 			}
@@ -345,15 +387,15 @@ composite_pat_pixels_onto_dst :: proc(
 			if cov <= 0.0 {
 				continue
 			}
-			if clip != nil && clip.kind != .Unclipped {
-				cov *= f64(band_clip_row_coverage(clip, row, px))
+			if use_clip_buf {
+				cov *= f64(clip_row[lx])
 				if cov <= 0.0 {
 					continue
 				}
 			}
 			sm_val := 1.0
 			if smask_ref != nil {
-				sm_val = f64(smask_ref_sample(smask_ref, px, row))
+				sm_val = f64(sm_row_buf[lx])
 			} else if has_legacy_smask {
 				sm_val = f64(smask_cov[idx])
 			}
@@ -361,6 +403,7 @@ composite_pat_pixels_onto_dst :: proc(
 				continue
 			}
 
+			pg := pat_pixels[p_idx]
 			inv_ag := 1.0 / ag
 			c_pat := [3]f64{
 				gfx.clamp01(f64(pg.r) * inv_ag),
@@ -562,17 +605,18 @@ render_pattern_fill_onto_surface :: proc(
 	// Per-band memoization lookup (eliminates 2^N DAG blowup like patrones_dobles)
 	if ctx.band_memo != nil {
 		if entry, found := ctx.band_memo.entries[memo_key]; found {
-			if len(entry.pixels) == band_w * band_h &&
-			   vis_dev.x0 >= entry.covered_rect.x0 - 1e-9 &&
-			   vis_dev.y0 >= entry.covered_rect.y0 - 1e-9 &&
-			   vis_dev.x1 <= entry.covered_rect.x1 + 1e-9 &&
-			   vis_dev.y1 <= entry.covered_rect.y1 + 1e-9 {
+			ew := entry.win.x1 - entry.win.x0
+			eh := entry.win.y1 - entry.win.y0
+			if ew > 0 && eh > 0 && len(entry.pixels) == ew * eh &&
+			   vis_win.x0 >= entry.win.x0 && vis_win.y0 >= entry.win.y0 &&
+			   vis_win.x1 <= entry.win.x1 && vis_win.y1 <= entry.win.y1 {
 				composite_pat_pixels_onto_dst(
 					dst_surf,
 					dst_win,
 					vis_win,
 					entry.pixels,
 					entry.group_alpha,
+					entry.win,
 					shape_cov,
 					band_w,
 					band_h,
@@ -732,7 +776,7 @@ render_pattern_fill_onto_surface :: proc(
 					pat_surf.group_alpha[d_off + px] = avg_ga
 				}
 			}
-			composite_pat_pixels_onto_dst(dst_surf, dst_win, vis_win, pat_surf.pixels, pat_surf.group_alpha, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, alpha, blend_mode)
+			composite_pat_pixels_onto_dst(dst_surf, dst_win, vis_win, pat_surf.pixels, pat_surf.group_alpha, Surf_Window{0, 0, band_w, band_h}, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, alpha, blend_mode)
 			return
 		}
 	}
@@ -778,7 +822,7 @@ render_pattern_fill_onto_surface :: proc(
 					pat_surf.group_alpha[idx] = avg_ga
 				}
 			}
-			composite_pat_pixels_onto_dst(dst_surf, dst_win, vis_win, pat_surf.pixels, pat_surf.group_alpha, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, alpha, blend_mode)
+			composite_pat_pixels_onto_dst(dst_surf, dst_win, vis_win, pat_surf.pixels, pat_surf.group_alpha, Surf_Window{0, 0, band_w, band_h}, shape_cov, band_w, band_h, clip, smask_cov, smask_ref, alpha, blend_mode)
 			return
 		}
 	}
@@ -970,25 +1014,33 @@ render_pattern_fill_onto_surface :: proc(
 		}
 	}
 
-	// Store rendered surface into per-band memo cache (within byte budget)
+	// Store ONLY the vis_win region into per-band memo cache (within byte budget)
 	if ctx.band_memo != nil {
-		entry_bytes := len(pat_surf.pixels) * size_of(gfx.RGBA_F32) + len(pat_surf.group_alpha) * size_of(f32)
-		if ctx.band_memo.used_bytes + entry_bytes <= MAX_BAND_PATTERN_CACHE_BYTES {
+		vw := vis_win.x1 - vis_win.x0
+		vh := vis_win.y1 - vis_win.y0
+		entry_pixels := vw * vh
+		entry_bytes := entry_pixels * (size_of(gfx.RGBA_F32) + size_of(f32))
+		if entry_pixels > 0 && ctx.band_memo.used_bytes + entry_bytes <= MAX_BAND_PATTERN_CACHE_BYTES {
 			if prev_entry, had := ctx.band_memo.entries[memo_key]; had {
 				ctx.band_memo.used_bytes -= len(prev_entry.pixels) * size_of(gfx.RGBA_F32) + len(prev_entry.group_alpha) * size_of(f32)
 				delete(prev_entry.pixels, ctx.band_memo.allocator)
 				delete(prev_entry.group_alpha, ctx.band_memo.allocator)
 			}
-			px_copy, e1 := make([]gfx.RGBA_F32, len(pat_surf.pixels), ctx.band_memo.allocator)
-			ga_copy, e2 := make([]f32, len(pat_surf.group_alpha), ctx.band_memo.allocator)
+			px_copy, e1 := make([]gfx.RGBA_F32, entry_pixels, ctx.band_memo.allocator)
+			ga_copy, e2 := make([]f32, entry_pixels, ctx.band_memo.allocator)
 			if e1 == nil && e2 == nil {
-				copy(px_copy, pat_surf.pixels)
-				copy(ga_copy, pat_surf.group_alpha)
+				for r in 0..<vh {
+					src_off := (vis_win.y0 + r) * band_w + vis_win.x0
+					dst_off := r * vw
+					copy(px_copy[dst_off : dst_off + vw], pat_surf.pixels[src_off : src_off + vw])
+					copy(ga_copy[dst_off : dst_off + vw], pat_surf.group_alpha[src_off : src_off + vw])
+				}
 				if cap(ctx.band_memo.entries) == 0 {
 					ctx.band_memo.entries = make(map[Band_Pattern_Key]Band_Pattern_Entry, 32, ctx.band_memo.allocator)
 				}
 				ctx.band_memo.entries[memo_key] = Band_Pattern_Entry{
 					covered_rect = vis_dev,
+					win          = vis_win,
 					pixels       = px_copy,
 					group_alpha  = ga_copy,
 				}
@@ -1006,6 +1058,7 @@ render_pattern_fill_onto_surface :: proc(
 		vis_win,
 		pat_surf.pixels,
 		pat_surf.group_alpha,
+		Surf_Window{0, 0, band_w, band_h},
 		shape_cov,
 		band_w,
 		band_h,
