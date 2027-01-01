@@ -735,16 +735,22 @@ icc_profile_parse :: proc(
 		if t_data, found := find_tag(tags, data, lsig); found && len(t_data) >= 4 {
 			tag_type := icc_read_u32_be(t_data, 0)
 			if tag_type == icc_tag_sig('m', 'f', 't', '1') || tag_type == icc_tag_sig('m', 'f', 't', '2') {
-				if parsed_lut, ok_lut := icc_parse_mft(t_data, allocator); ok_lut && parsed_lut.n_in == n_comps {
-					prof.lut = parsed_lut
-					prof.transform_kind = .LUT
-					return prof, .None
+				if parsed_lut, ok_lut := icc_parse_mft(t_data, allocator); ok_lut {
+					if parsed_lut.n_in == n_comps {
+						prof.lut = parsed_lut
+						prof.transform_kind = .LUT
+						return prof, .None
+					}
+					icc_lut_destroy(&parsed_lut, allocator)
 				}
 			} else if tag_type == icc_tag_sig('m', 'A', 'B', ' ') {
-				if parsed_lut, ok_lut := icc_parse_mab(t_data, allocator); ok_lut && parsed_lut.n_in == n_comps {
-					prof.lut = parsed_lut
-					prof.transform_kind = .LUT
-					return prof, .None
+				if parsed_lut, ok_lut := icc_parse_mab(t_data, allocator); ok_lut {
+					if parsed_lut.n_in == n_comps {
+						prof.lut = parsed_lut
+						prof.transform_kind = .LUT
+						return prof, .None
+					}
+					icc_lut_destroy(&parsed_lut, allocator)
 				}
 			}
 		}

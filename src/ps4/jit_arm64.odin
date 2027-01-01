@@ -2656,8 +2656,8 @@ jit_emit_ssa :: proc(a: ^Jit_Asm, fn: ^Compiled_Function, lay: ^Jit_Slot_Layout,
 			// If this Select is the monotonic trap (loop_if2) in a Guard_And_Trap rolled loop,
 			// exit the loop immediately when the trap condition (ins.phys_a) is true.
 			if fr.is_loop && fr.exit_mode == .Guard_And_Trap && ip == fr.loop_if2 {
-				wc_t := get_w_in(a, lay, pend, ins.phys_a, X0)
 				flush_all(a, lay, pend)
+				wc_t := get_w_in(a, lay, pend, ins.phys_a, X0)
 				emit32(a, 0x3400_0000 | (u32(2) << 5) | wc_t) // CBZ Wc_t, +2
 				fr.loop_exit_patch2 = a.len_words
 				emit32(a, 0x1400_0000) // B loop_exit
@@ -2668,8 +2668,8 @@ jit_emit_ssa :: proc(a: ^Jit_Asm, fn: ^Compiled_Function, lay: ^Jit_Slot_Layout,
 				a.failed = true
 				return
 			}
-			wc := get_w_in(a, lay, pend, ins.phys_a, X0)
 			flush_all(a, lay, pend)
+			wc := get_w_in(a, lay, pend, ins.phys_a, X0)
 			emit32(a, 0x3500_0000 | (u32(2) << 5) | wc) // CBNZ Wc, +2
 			else_patch := a.len_words
 			emit32(a, 0x1400_0000) // B else/after

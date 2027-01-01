@@ -151,7 +151,7 @@ sfnt_sbix_bitmap :: proc(font: ^SFNT_Font, gid: u16, target_ppem: f64) -> (bm: C
 		for _ in 0..<4 {
 			o0, _ := read_u32be(sbix, soff + 4 + u64(cur_gid) * 4)
 			o1, _ := read_u32be(sbix, soff + 4 + u64(cur_gid + 1) * 4)
-			if o1 <= o0 + 8 {
+			if u64(o1) <= u64(o0) + 8 {
 				break
 			}
 			abs0 := soff + u64(o0)

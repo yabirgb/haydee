@@ -541,7 +541,6 @@ reflow_paragraphs :: proc(
 		line_h := fs * lh_mult
 
 		words := strings.fields(b.text, context.temp_allocator)
-		defer delete(words, context.temp_allocator)
 
 		// Prepend list marker onto first word/line
 		prefix := ""
@@ -550,6 +549,7 @@ reflow_paragraphs :: proc(
 		}
 
 		if len(words) == 0 {
+			delete(words, context.temp_allocator)
 			if len(prefix) > 0 {
 				append(&out_lines, Reflow_Line{
 					x          = mx,
@@ -645,6 +645,7 @@ reflow_paragraphs :: proc(
 			cur_y += line_h
 		}
 		strings.builder_destroy(&sb)
+		delete(words, context.temp_allocator)
 
 		if bi + 1 < len(blocks) {
 			cur_y += opts.paragraph_gap * scale

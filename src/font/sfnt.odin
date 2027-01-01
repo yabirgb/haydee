@@ -775,33 +775,35 @@ _decode_simple_glyph :: proc(
 	defer delete(pts, context.temp_allocator)
 
 	hinted_ok := false
-	if use_vm && len(inst_slice) > 0 {
-		// Append 4 phantom points per TrueType spec.
-		vm_pts := make([]TT_Point, num_pts + 4, context.temp_allocator)
-		defer delete(vm_pts, context.temp_allocator)
+	if use_vm && len(inst_slice) > 0 && ppem > 0 && !math.is_nan(ppem) && !math.is_inf(ppem) {
 		scale := (ppem * 64.0) / f64(font.units_per_em)
-		for i in 0..<num_pts {
-			px := i32(math.round(f64(xs[i]) * scale))
-			py := i32(math.round(f64(ys[i]) * scale))
-			vm_pts[i] = TT_Point{
-				x        = px,
-				y        = py,
-				ox       = px,
-				oy       = py,
-				on_curve = (flags[i] & 0x01) != 0,
-			}
-		}
-		vm_err := tt_vm_run_glyph(&font.vm, inst_slice, vm_pts, end_pts, &budget.vm_budget)
-		if vm_err != .None && hint_mode == .Strict {
-			return vm_err
-		}
-		if vm_err == .None {
-			hinted_ok = true
-			inv_scale := 1.0 / scale
+		if scale > 0 && !math.is_nan(scale) && !math.is_inf(scale) {
+			// Append 4 phantom points per TrueType spec.
+			vm_pts := make([]TT_Point, num_pts + 4, context.temp_allocator)
+			defer delete(vm_pts, context.temp_allocator)
 			for i in 0..<num_pts {
-				raw_pt := common.Vec2{f64(vm_pts[i].x) * inv_scale, f64(vm_pts[i].y) * inv_scale}
-				pts[i] = common.mat_transform_point(xfm, raw_pt)
-				flags[i] = (flags[i] & ~u8(1)) | (u8(1) if vm_pts[i].on_curve else u8(0))
+				px := i32(math.round(f64(xs[i]) * scale))
+				py := i32(math.round(f64(ys[i]) * scale))
+				vm_pts[i] = TT_Point{
+					x        = px,
+					y        = py,
+					ox       = px,
+					oy       = py,
+					on_curve = (flags[i] & 0x01) != 0,
+				}
+			}
+			vm_err := tt_vm_run_glyph(&font.vm, inst_slice, vm_pts, end_pts, &budget.vm_budget)
+			if vm_err != .None && hint_mode == .Strict {
+				return vm_err
+			}
+			if vm_err == .None {
+				hinted_ok = true
+				inv_scale := 1.0 / scale
+				for i in 0..<num_pts {
+					raw_pt := common.Vec2{f64(vm_pts[i].x) * inv_scale, f64(vm_pts[i].y) * inv_scale}
+					pts[i] = common.mat_transform_point(xfm, raw_pt)
+					flags[i] = (flags[i] & ~u8(1)) | (u8(1) if vm_pts[i].on_curve else u8(0))
+				}
 			}
 		}
 	}

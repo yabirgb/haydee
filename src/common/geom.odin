@@ -34,7 +34,9 @@ rect_from_points :: #force_inline proc "contextless" (p0, p1: Vec2) -> Rect {
 
 @(require_results)
 rect_normalize :: #force_inline proc "contextless" (r: Rect) -> Rect {
-	if math.is_nan(r.x0) || math.is_nan(r.y0) || math.is_nan(r.x1) || math.is_nan(r.y1) {
+	if math.is_nan(r.x0) || math.is_nan(r.y0) || math.is_nan(r.x1) || math.is_nan(r.y1) ||
+	   (math.is_inf(r.x0) && r.x0 > 0) || (math.is_inf(r.y0) && r.y0 > 0) ||
+	   (math.is_inf(r.x1) && r.x1 < 0) || (math.is_inf(r.y1) && r.y1 < 0) {
 		return RECT_EMPTY
 	}
 	return Rect{

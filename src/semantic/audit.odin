@@ -2,6 +2,7 @@ package haydee_semantic
 
 import "core:fmt"
 import "core:math"
+import "core:mem"
 import "core:strings"
 import pdf "../../src/pdf"
 
@@ -24,6 +25,72 @@ wcag_contrast_ratio_f64 :: proc "contextless" (fg, bg: [3]f64) -> f64 {
 	hi := max(l1, l2)
 	lo := min(l1, l2)
 	return (hi + 0.05) / (lo + 0.05)
+}
+
+@(private="file")
+audit_page_fonts :: proc(
+	pdf_doc: ^pdf.Document,
+	pi: i64,
+	checked_fonts: ^map[u32]struct{},
+	issues: ^[dynamic]Audit_Issue,
+	report: ^Audit_Report,
+	allocator: mem.Allocator,
+) {
+	pinfo, perr := pdf.get_page(pdf_doc, pi, context.temp_allocator)
+	if perr != .None {
+		return
+	}
+	defer pdf.free_page_info(&pinfo, context.temp_allocator)
+	res_dict, has_res := pinfo.resources.(pdf.Dict)
+	if !has_res { return }
+	font_val, has_font := pdf.dict_get(res_dict, "Font")
+	if !has_font { return }
+
+	var_fobj: pdf.Object
+	fdict: pdf.Dict
+	f_owned := false
+	if fref, is_ref := font_val.(pdf.Obj_Ref); is_ref {
+		if ro, rerr := pdf.resolve_object(pdf_doc, fref, context.temp_allocator); rerr == .None {
+			var_fobj = ro
+			f_owned = true
+			if d, ok_d := ro.(pdf.Dict); ok_d { fdict = d }
+		}
+	} else if d, ok_d := font_val.(pdf.Dict); ok_d {
+		fdict = d
+	}
+	defer if f_owned { pdf.free_object(&var_fobj, context.temp_allocator) }
+
+	for entry in fdict.entries {
+		fref, is_ref := entry.value.(pdf.Obj_Ref)
+		if is_ref {
+			if fref.num in checked_fonts^ { continue }
+			checked_fonts^[fref.num] = {}
+			fo, ferr := pdf.resolve_object(pdf_doc, fref, context.temp_allocator)
+			if ferr != .None { continue }
+			if fd, ok_fd := fo.(pdf.Dict); ok_fd {
+				if font_needs_tounicode_audit(fd) {
+					report.missing_tounicode_fonts += 1
+					append(issues, Audit_Issue{
+						severity   = .Warning,
+						category   = .Missing_ToUnicode,
+						page_index = pi,
+						detail     = clone_str(fmt.tprintf("Font /%s lacks /ToUnicode CMap", entry.key), allocator),
+					})
+				}
+			}
+			pdf.free_object(&fo, context.temp_allocator)
+		} else if fd, ok_fd := entry.value.(pdf.Dict); ok_fd {
+			if font_needs_tounicode_audit(fd) {
+				report.missing_tounicode_fonts += 1
+				append(issues, Audit_Issue{
+					severity   = .Warning,
+					category   = .Missing_ToUnicode,
+					page_index = pi,
+					detail     = clone_str(fmt.tprintf("Inline font /%s lacks /ToUnicode CMap", entry.key), allocator),
+				})
+			}
+		}
+	}
 }
 
 // audit_document inspects PDF metadata, StructTreeRoot, fonts (/ToUnicode), captured page signals,
@@ -109,61 +176,7 @@ audit_document :: proc(
 		defer delete(checked_fonts)
 		scan_pages := min(pdf.page_count(pdf_doc), i64(128))
 		for pi := i64(0); pi < scan_pages; pi += 1 {
-			pinfo, perr := pdf.get_page(pdf_doc, pi, context.temp_allocator)
-			if perr != .None {
-				continue
-			}
-			defer pdf.free_page_info(&pinfo, context.temp_allocator)
-			res_dict, has_res := pinfo.resources.(pdf.Dict)
-			if !has_res { continue }
-			font_val, has_font := pdf.dict_get(res_dict, "Font")
-			if !has_font { continue }
-
-			var_fobj: pdf.Object
-			fdict: pdf.Dict
-			f_owned := false
-			if fref, is_ref := font_val.(pdf.Obj_Ref); is_ref {
-				if ro, rerr := pdf.resolve_object(pdf_doc, fref, context.temp_allocator); rerr == .None {
-					var_fobj = ro
-					f_owned = true
-					if d, ok_d := ro.(pdf.Dict); ok_d { fdict = d }
-				}
-			} else if d, ok_d := font_val.(pdf.Dict); ok_d {
-				fdict = d
-			}
-			defer if f_owned { pdf.free_object(&var_fobj, context.temp_allocator) }
-
-			for entry in fdict.entries {
-				fref, is_ref := entry.value.(pdf.Obj_Ref)
-				if is_ref {
-					if fref.num in checked_fonts { continue }
-					checked_fonts[fref.num] = {}
-					fo, ferr := pdf.resolve_object(pdf_doc, fref, context.temp_allocator)
-					if ferr != .None { continue }
-					defer pdf.free_object(&fo, context.temp_allocator)
-					if fd, ok_fd := fo.(pdf.Dict); ok_fd {
-						if font_needs_tounicode_audit(fd) {
-							report.missing_tounicode_fonts += 1
-							append(&issues, Audit_Issue{
-								severity   = .Warning,
-								category   = .Missing_ToUnicode,
-								page_index = pi,
-								detail     = clone_str(fmt.tprintf("Font /%s lacks /ToUnicode CMap", entry.key), allocator),
-							})
-						}
-					}
-				} else if fd, ok_fd := entry.value.(pdf.Dict); ok_fd {
-					if font_needs_tounicode_audit(fd) {
-						report.missing_tounicode_fonts += 1
-						append(&issues, Audit_Issue{
-							severity   = .Warning,
-							category   = .Missing_ToUnicode,
-							page_index = pi,
-							detail     = clone_str(fmt.tprintf("Inline font /%s lacks /ToUnicode CMap", entry.key), allocator),
-						})
-					}
-				}
-			}
+			audit_page_fonts(pdf_doc, pi, &checked_fonts, &issues, &report, allocator)
 		}
 	}
 

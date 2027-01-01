@@ -290,5 +290,11 @@ test_ledger_unified_soa_tables_and_cursor :: proc(t: ^testing.T) {
 		seen += 1
 	}
 	testing.expect_value(t, seen, 7)
+
+	// Empty bbox passed to ledger_add_primitive must cull instead of flipping RECT_EMPTY into RECT_INFINITE.
+	_, em_empty, empty_err := ir.ledger_add_primitive(&l, .Path_Fill, common.RECT_EMPTY, pid)
+	testing.expect_value(t, empty_err, ir.IR_Error.None)
+	testing.expect(t, !em_empty)
+	testing.expect(t, l.culled_count >= 1)
 }
 

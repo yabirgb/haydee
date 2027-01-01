@@ -154,6 +154,11 @@ rect_is_empty :: #force_inline proc "contextless" (r: Rect_F64) -> bool {
 }
 
 rect_normalize :: #force_inline proc "contextless" (r: Rect_F64) -> Rect_F64 {
+	if math.is_nan(r.x0) || math.is_nan(r.y0) || math.is_nan(r.x1) || math.is_nan(r.y1) ||
+	   (math.is_inf(r.x0, 1)) || (math.is_inf(r.y0, 1)) ||
+	   (math.is_inf(r.x1, -1)) || (math.is_inf(r.y1, -1)) {
+		return RECT_EMPTY
+	}
 	return Rect_F64{
 		x0 = min(r.x0, r.x1),
 		y0 = min(r.y0, r.y1),

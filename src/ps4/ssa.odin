@@ -1156,13 +1156,13 @@ lower_block :: proc(
 								tmp_dyn = make([]Compile_Slot, cnt, ctx.allocator)
 								tmp = tmp_dyn
 							}
-							defer if len(tmp_dyn) > 0 { delete(tmp_dyn) }
 							for k in 0 ..< cnt {
 								tmp[(k + shift) % cnt] = stack[base + k]
 							}
 							for k in 0 ..< cnt {
 								stack[base + k] = tmp[k]
 							}
+							if len(tmp_dyn) > 0 { delete(tmp_dyn) }
 						}
 					}
 				} else {

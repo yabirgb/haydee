@@ -2472,7 +2472,7 @@ _build_codec_specs :: proc(
 	dict: pdf.Dict,
 	allocator: runtime.Allocator,
 ) -> (specs: [dynamic]codec.Filter_Spec, ok: bool) {
-	specs = make([dynamic]codec.Filter_Spec, context.temp_allocator)
+	specs = make([dynamic]codec.Filter_Spec, allocator)
 	f_obj, has_f := pdf.dict_get(dict, "Filter")
 	if !has_f {
 		return specs, false

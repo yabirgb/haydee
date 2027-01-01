@@ -465,3 +465,13 @@ test_budget_reader_slice_stream_and_bombs :: proc(t: ^testing.T) {
 	_ = mem.Kilobyte
 	_ = sync.Mutex{}
 }
+
+@(test)
+test_rect_normalize_preserves_empty :: proc(t: ^testing.T) {
+	norm_empty := common.rect_normalize(common.RECT_EMPTY)
+	testing.expect(t, common.rect_is_empty(norm_empty))
+	testing.expect(t, !common.rect_intersects(norm_empty, common.Rect{0, 0, 100, 100}))
+
+	swapped := common.rect_normalize(common.Rect{50, 70, 10, 20})
+	testing.expect_value(t, swapped, common.Rect{10, 20, 50, 70})
+}

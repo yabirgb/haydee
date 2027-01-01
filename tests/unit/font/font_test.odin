@@ -1,6 +1,7 @@
 package test_haydee_font
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:testing"
 import "core:time"
@@ -1102,4 +1103,62 @@ test_multilingual_fallback_cjk_tables_and_stem_darkening :: proc(t: ^testing.T) 
 	font.outline_stem_darken(&o, 8.0)
 	testing.expect(t, o.bbox.x0 < 0.1 && o.bbox.x1 > 0.5)
 	testing.expect(t, o.bbox.y0 < 0.1 && o.bbox.y1 > 0.5)
+}
+
+@(test)
+test_tt_vm_extreme_i32_and_zero_ppem_outline :: proc(t: ^testing.T) {
+	// 1. CEILING, IUP[x], and IP with extreme i32 coordinates must not overflow or trap on div-by-zero.
+	vm: font.TT_VM
+	testing.expect(t, font.tt_vm_init(&vm, 1000, 64, 16, 16, 16, nil, nil, nil) == .None)
+	defer font.tt_vm_destroy(&vm)
+	testing.expect(t, font.tt_vm_prepare_size(&vm, 12.0) == .None)
+
+	pts := [?]font.TT_Point{
+		{x = 0, ox = min(i32) / 2, y = 0, oy = 0, touched_x = true, on_curve = true},
+		{x = 10, ox = 0, y = 0, oy = 0, touched_x = false, on_curve = true},
+		{x = 100, ox = max(i32) / 2, y = 0, oy = 0, touched_x = true, on_curve = true},
+	}
+	end_pts := [?]u16{2}
+	valid_code := [?]byte{
+		0xB8, 0x7F, 0xFF, // PUSHW 32767
+		0x67,             // CEILING
+		0x21,             // POP
+		0x31,             // IUP[x]
+	}
+	budget := font.TT_VM_Budget{steps_remaining = 1000, back_jumps_remaining = 100}
+	testing.expect(t, font.tt_vm_run_glyph(&vm, valid_code[:], pts[:], end_pts[:], &budget) == .None)
+
+	// 2. sfnt_extract_glyph_outline with ppem = 0 and glyf bytecode instructions must NOT produce NaN/Inf.
+	hb: [dynamic]u8
+	defer delete(hb)
+	_push_i16be(&hb, 1) // 1 contour
+	_push_i16be(&hb, 0); _push_i16be(&hb, 0); _push_i16be(&hb, 500); _push_i16be(&hb, 500)
+	_push_u16be(&hb, 3) // endPts[0] = 3
+	_push_u16be(&hb, 1) // instructionLength = 1
+	append(&hb, 0x00)   // SVTCA[0]
+	for _ in 0..<4 { append(&hb, 0x01) } // 4 on-curve flags
+	append(&hb, 0, 0, 0x01, 0xF4, 0, 0, 0xFE, 0x0C)
+	append(&hb, 0, 0, 0, 0, 0x01, 0xF4, 0xFE, 0x0C)
+
+	loca := make([dynamic]u8, context.temp_allocator)
+	_push_u32be(&loca, 0); _push_u32be(&loca, 0); _push_u32be(&loca, u32(len(hb)))
+	hmtx := make([dynamic]u8, context.temp_allocator)
+	_push_u16be(&hmtx, 500); _push_i16be(&hmtx, 0); _push_u16be(&hmtx, 500); _push_i16be(&hmtx, 0)
+	ttf := _build_sfnt([]_SFNT_Entry{
+		{tag = "glyf", data = hb[:]},
+		{tag = "head", data = _make_head(1000, 1)},
+		{tag = "hhea", data = _make_hhea(2)},
+		{tag = "hmtx", data = hmtx[:]},
+		{tag = "loca", data = loca[:]},
+		{tag = "maxp", data = _make_maxp(2)},
+	})
+	sf, err := font.sfnt_parse(ttf)
+	testing.expect(t, err == .None)
+	defer font.sfnt_destroy(&sf)
+
+	out: font.Outline
+	font.outline_init(&out)
+	defer font.outline_destroy(&out)
+	testing.expect(t, font.sfnt_extract_glyph_outline(&sf, 1, &out, ppem = 0.0, hint_mode = .Auto_Fallback) == .None)
+	testing.expect(t, !math.is_nan(out.bbox.x0) && !math.is_inf(out.bbox.x0, 0))
 }

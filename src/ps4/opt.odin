@@ -1954,7 +1954,7 @@ promote_numeric_dyn_pass :: proc(fn: ^Compiled_Function, vregs: ^[dynamic]VReg_I
 
 			// Promote Select / Int_Checked / Dyn_* when safe
 			if ins.dst != INVALID_REG && int(ins.dst) < len(needs_int) && !needs_int[ins.dst] {
-				if ins.op == .Select && ins.res_type == TYPE_SET_NUMERIC {
+				if ins.op == .Select && ins.res_type == TYPE_SET_NUMERIC && ins.b != INVALID_REG && ins.c != INVALID_REG && vregs^[ins.b].types <= TYPE_SET_NUMERIC && vregs^[ins.c].types <= TYPE_SET_NUMERIC {
 					ins.b = alloc_cvr_to(fn, vregs, &new_instrs, ins.b)
 					ins.c = alloc_cvr_to(fn, vregs, &new_instrs, ins.c)
 					if vregs^[ins.b].types == TYPE_SET_REAL && vregs^[ins.c].types == TYPE_SET_REAL {

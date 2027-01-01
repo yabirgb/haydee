@@ -268,4 +268,25 @@ test_audit_document_health_and_accessibility :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(json, "\"hasStructTree\": false"))
 	testing.expect(t, strings.contains(json, "\"outlinedGlyphCount\": 150"))
 	testing.expect(t, strings.contains(json, "Repaired truncated stream length"))
+
+	// Exercise loop-cleanup paths cleanly across a deep multi-node structure tree.
+	s_objs := make([dynamic]Obj_Def, 0, 24)
+	defer delete(s_objs)
+	append(&s_objs, Obj_Def{1, "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 10 0 R >>"})
+	append(&s_objs, Obj_Def{2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"})
+	append(&s_objs, Obj_Def{3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"})
+	append(&s_objs, Obj_Def{10, "<< /Type /StructTreeRoot /K [11 0 R 12 0 R 13 0 R] >>"})
+	append(&s_objs, Obj_Def{11, "<< /Type /StructElem /S /P /K << /Type /MCR /Pg 3 0 R /MCID 0 >> >>"})
+	append(&s_objs, Obj_Def{12, "<< /Type /OBJR /Obj 3 0 R /Pg 3 0 R >>"})
+	append(&s_objs, Obj_Def{13, "<< /Type /StructElem /S /Span /Alt (hi) >>"})
+	spdf := build_test_pdf(s_objs[:], 1)
+	defer delete(spdf)
+
+	sdoc, serr2 := pdf.open_bytes(spdf)
+	testing.expect_value(t, serr2, pdf.Error.None)
+	defer pdf.close(&sdoc)
+	tree2, terr2 := sem.read_struct_tree(&sdoc)
+	testing.expect_value(t, terr2, sem.Error.None)
+	defer sem.free_struct_tree(&tree2)
+	testing.expect(t, len(tree2.elements) == 2)
 }

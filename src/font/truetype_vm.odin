@@ -634,7 +634,7 @@ _tt_vm_exec :: proc(
 			_vm_push(vm, a & ~i32(63)) or_return
 		case 0x67: // CEILING
 			a := _vm_pop(vm) or_return
-			_vm_push(vm, (a + 63) & ~i32(63)) or_return
+			_vm_push(vm, i32((i64(a) + 63) & ~i64(63))) or_return
 		case 0x68..=0x6B: // ROUND[0..3]
 			a := _vm_pop(vm) or_return
 			_vm_push(vm, _vm_round(vm, a)) or_return
@@ -796,17 +796,17 @@ _tt_vm_exec :: proc(
 			o2 := _vm_get_coord(vm, glyph_pts, vm.gs.zp1, i32(vm.gs.rp2), true)
 			c1 := _vm_get_coord(vm, glyph_pts, vm.gs.zp0, i32(vm.gs.rp1), false)
 			c2 := _vm_get_coord(vm, glyph_pts, vm.gs.zp1, i32(vm.gs.rp2), false)
-			orig_span := o2 - o1
-			cur_span  := c2 - c1
+			orig_span := i64(o2) - i64(o1)
+			cur_span  := i64(c2) - i64(c1)
 			for _ in 0..<cnt {
 				p := _vm_pop(vm) or_return
 				op_c := _vm_get_coord(vm, glyph_pts, vm.gs.zp2, p, true)
 				cp_c := _vm_get_coord(vm, glyph_pts, vm.gs.zp2, p, false)
 				target := cp_c
 				if orig_span != 0 {
-					target = c1 + i32((i64(op_c - o1) * i64(cur_span)) / i64(orig_span))
+					target = i32(i64(c1) + ((i64(op_c) - i64(o1)) * cur_span) / orig_span)
 				} else {
-					target = c1 + (op_c - o1)
+					target = i32(i64(c1) + (i64(op_c) - i64(o1)))
 				}
 				_vm_move_point(vm, glyph_pts, vm.gs.zp2, p, target - cp_c)
 			}
@@ -1098,8 +1098,8 @@ _vm_isect :: proc "contextless" (vm: ^TT_VM, glyph_pts: []TT_Point, p, a0, a1, b
 	dby := f64(pb1.y - pb0.y)
 	denom := dax * dby - day * dbx
 	if abs(denom) < 1e-9 {
-		dst.x = (pa0.x + pa1.x + pb0.x + pb1.x) / 4
-		dst.y = (pa0.y + pa1.y + pb0.y + pb1.y) / 4
+		dst.x = i32((i64(pa0.x) + i64(pa1.x) + i64(pb0.x) + i64(pb1.x)) / 4)
+		dst.y = i32((i64(pa0.y) + i64(pa1.y) + i64(pb0.y) + i64(pb1.y)) / 4)
 	} else {
 		rx := f64(pb0.x - pa0.x)
 		ry := f64(pb0.y - pa0.y)
@@ -1278,19 +1278,19 @@ _iup_span :: proc "contextless" (pts: []TT_Point, start, end, t1, t2: int, is_x:
 
 	cnt := end - start + 1
 	idx := (t1 - start + 1) % cnt
+	scale := i64(c2) - i64(c1)
+	span  := i64(o2) - i64(o1)
 	for start + idx != t2 {
 		p := &pts[start + idx]
 		orig := p.ox if is_x else p.oy
 		new_val := orig
 		if orig <= lo_o {
-			new_val = orig + d_lo
+			new_val = i32(i64(orig) + i64(d_lo))
 		} else if orig >= hi_o {
-			new_val = orig + d_hi
-		} else if hi_o != lo_o {
+			new_val = i32(i64(orig) + i64(d_hi))
+		} else if span != 0 {
 			// Linear interpolation between touched points
-			scale := i64(c2 - c1)
-			span  := i64(o2 - o1)
-			new_val = c1 + i32((i64(orig - o1) * scale) / span)
+			new_val = i32(i64(c1) + ((i64(orig) - i64(o1)) * scale) / span)
 		}
 		if is_x { p.x = new_val }
 		else    { p.y = new_val }

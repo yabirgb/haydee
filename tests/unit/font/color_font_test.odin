@@ -277,3 +277,37 @@ test_sfnt_cbdt_cblc_bitmap_no_glyf :: proc(t: ^testing.T) {
 	testing.expect_value(t, bm.w_em, 0.5)
 	testing.expect_value(t, bm.h_em, 0.5)
 }
+
+@(test)
+test_sbix_hostile_u32_offset_wrap_rejected :: proc(t: ^testing.T) {
+	head := _make_head_table(1000)
+	maxp := _make_maxp_table(2)
+
+	// Build sbix strike with o0 = 0xFFFF_FFF8, o1 = 2 (o0 + 8 would wrap u32 to 0 < o1).
+	sbix := make([dynamic]u8, 0, 64)
+	defer delete(sbix)
+	_append_u16be(&sbix, 1) // version
+	_append_u16be(&sbix, 0) // flags
+	_append_u32be(&sbix, 1) // numStrikes
+	_append_u32be(&sbix, 12) // strike[0] offset = 12
+	_append_u16be(&sbix, 32) // ppem = 32
+	_append_u16be(&sbix, 72) // ppi = 72
+	// 3 glyph offsets (num_glyphs + 1 = 3): gid0, gid1, gid2
+	_append_u32be(&sbix, 0)
+	_append_u32be(&sbix, 0xFFFF_FFF8)
+	_append_u32be(&sbix, 2)
+
+	sfnt_bytes := _build_sfnt({
+		{font.make_tag('h','e','a','d'), head[:]},
+		{font.make_tag('m','a','x','p'), maxp[:]},
+		{font.make_tag('s','b','i','x'), sbix[:]},
+	})
+	defer delete(sfnt_bytes)
+
+	sf, err := font.sfnt_parse(sfnt_bytes[:], false)
+	defer font.sfnt_destroy(&sf)
+	testing.expect_value(t, err, font.Font_Error.None)
+
+	_, ok := font.sfnt_sbix_bitmap(&sf, 1, 32.0)
+	testing.expect(t, !ok)
+}

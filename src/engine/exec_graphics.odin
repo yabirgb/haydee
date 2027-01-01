@@ -5148,9 +5148,25 @@ emit_ir_path_draw :: proc(
 		return
 	}
 	if !have_dev_bb {
-		dev_bb = common.rect_transform(m_ir, path_rect)
+		if path_rect.x0 <= path_rect.x1 && path_rect.y0 <= path_rect.y1 && common.mat_is_finite(m_ir) {
+			p0 := common.mat_transform_point(m_ir, common.Vec2{path_rect.x0, path_rect.y0})
+			p1 := common.mat_transform_point(m_ir, common.Vec2{path_rect.x1, path_rect.y0})
+			p2 := common.mat_transform_point(m_ir, common.Vec2{path_rect.x1, path_rect.y1})
+			p3 := common.mat_transform_point(m_ir, common.Vec2{path_rect.x0, path_rect.y1})
+			dev_bb = common.Rect{
+				x0 = min(min(p0.x, p1.x), min(p2.x, p3.x)),
+				y0 = min(min(p0.y, p1.y), min(p2.y, p3.y)),
+				x1 = max(max(p0.x, p1.x), max(p2.x, p3.x)),
+				y1 = max(max(p0.y, p1.y), max(p2.y, p3.y)),
+			}
+			if math.is_nan(dev_bb.x0) || math.is_nan(dev_bb.y0) || math.is_nan(dev_bb.x1) || math.is_nan(dev_bb.y1) {
+				dev_bb = common.RECT_EMPTY
+			}
+		} else {
+			dev_bb = common.RECT_EMPTY
+		}
 	}
-	if kind == .Path_Stroke {
+	if kind == .Path_Stroke || kind == .Path_Fill_Stroke {
 		scale := gfx.matrix_max_scale(ctm)
 		dev_w := max(gs.line_width * scale, 1.0)
 		miter := max(gs.miter_limit, 1.0)

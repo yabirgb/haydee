@@ -419,10 +419,10 @@ read_struct_tree :: proc(
 			}
 			continue
 		}
-		defer pdf.free_object(&e_obj, context.temp_allocator)
 
 		ed, is_ed := e_obj.(pdf.Dict)
 		if !is_ed {
+			pdf.free_object(&e_obj, context.temp_allocator)
 			continue
 		}
 
@@ -441,6 +441,7 @@ read_struct_tree :: proc(
 						append(&elem_children[item.parent_elem_idx], cref)
 					}
 				}
+				pdf.free_object(&e_obj, context.temp_allocator)
 				continue
 			} else if tp == "MCR" {
 				mcid_v, ok_m := pdf.dict_get_int(ed, "MCID")
@@ -458,6 +459,7 @@ read_struct_tree :: proc(
 						append(&elem_children[item.parent_elem_idx], cref)
 					}
 				}
+				pdf.free_object(&e_obj, context.temp_allocator)
 				continue
 			}
 		}
@@ -519,6 +521,7 @@ read_struct_tree :: proc(
 		if k_child, has_kc := pdf.dict_get(ed, "K"); has_kc {
 			k_err := enqueue_k(doc, k_child, elem_idx, cur_pg, has_pg, cur_lang, item.depth + 1, max_depth, &root_kids, &elem_children, &work, &tree, &visited, opts)
 			if k_err != .None {
+				pdf.free_object(&e_obj, context.temp_allocator)
 				// Copy partial children before freeing tree cleanly
 				for i := 0; i < len(elements); i += 1 {
 					if len(elem_children[i]) > 0 {
@@ -533,6 +536,7 @@ read_struct_tree :: proc(
 				return {}, k_err
 			}
 		}
+		pdf.free_object(&e_obj, context.temp_allocator)
 	}
 
 	// Materialize children slices into allocator
