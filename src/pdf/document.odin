@@ -55,7 +55,7 @@ normalize_options :: proc(opts: Open_Options) -> Open_Options {
 	if res.max_stream_unpack <= 0 { res.max_stream_unpack = MAX_STREAM_UNPACK }
 	if res.max_container_depth <= 0 { res.max_container_depth = MAX_CONTAINER_DEPTH }
 	if res.max_tokens_per_obj <= 0 { res.max_tokens_per_obj = 1_000_000 }
-	if res.objstm_cache_bytes <= 0 { res.objstm_cache_bytes = 384 * 1024 * 1024 }
+	if res.objstm_cache_bytes <= 0 { res.objstm_cache_bytes = 32 * 1024 * 1024 }
 	if res.page_cache_nodes <= 0 { res.page_cache_nodes = 256 }
 	return res
 }
@@ -525,7 +525,15 @@ fast_parse_objstm_header :: proc(hdr: []u8, body_len: int, slots: []ObjStm_Slot)
 
 @(private)
 objstm_unpin :: proc(doc: ^Document, stm_num: u32) {
+	if doc.objstm_last_idx >= 0 && doc.objstm_last_idx < len(doc.objstm_cache) &&
+	   doc.objstm_cache[doc.objstm_last_idx].obj_num == stm_num {
+		if doc.objstm_cache[doc.objstm_last_idx].pin_count > 0 {
+			doc.objstm_cache[doc.objstm_last_idx].pin_count -= 1
+		}
+		return
+	}
 	if idx, found := find_objstm_slot(doc.objstm_cache[:], stm_num); found {
+		doc.objstm_last_idx = idx
 		if doc.objstm_cache[idx].pin_count > 0 {
 			doc.objstm_cache[idx].pin_count -= 1
 		}
@@ -534,7 +542,14 @@ objstm_unpin :: proc(doc: ^Document, stm_num: u32) {
 
 @(private)
 get_or_load_objstm :: proc(doc: ^Document, stm_num: u32, active: []Obj_Ref) -> (^ObjStm_Entry, Error) {
+	if doc.objstm_last_idx >= 0 && doc.objstm_last_idx < len(doc.objstm_cache) &&
+	   doc.objstm_cache[doc.objstm_last_idx].obj_num == stm_num {
+		doc.objstm_clock += 1
+		doc.objstm_cache[doc.objstm_last_idx].last_used = doc.objstm_clock
+		return &doc.objstm_cache[doc.objstm_last_idx], .None
+	}
 	if hit_idx, found_cached := find_objstm_slot(doc.objstm_cache[:], stm_num); found_cached {
+		doc.objstm_last_idx = hit_idx
 		doc.objstm_clock += 1
 		doc.objstm_cache[hit_idx].last_used = doc.objstm_clock
 		return &doc.objstm_cache[hit_idx], .None

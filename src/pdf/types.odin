@@ -528,5 +528,6 @@ Document :: struct {
 	objstm_cache:    [dynamic]ObjStm_Entry,
 	objstm_bytes:    int,
 	objstm_clock:    u64,
+	objstm_last_idx: int,
 	page_cache:      Page_Cache,
 }
