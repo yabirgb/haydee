@@ -1276,6 +1276,24 @@ compile :: proc(
 				feistel         = fp,
 			}, .None
 		}
+		if ep, ok_ep := try_compile_escape_loop_program(source, domain, range); ok_ep {
+			dom_copy := make([]f64, len(domain), allocator)
+			rng_copy := make([]f64, len(range), allocator)
+			copy(dom_copy, domain)
+			copy(rng_copy, range)
+			return Compiled_Function{
+				num_inputs      = num_in,
+				num_outputs     = num_out,
+				domain          = dom_copy,
+				range           = rng_copy,
+				clamp_inputs    = opts.clamp_inputs,
+				num_phys_regs   = 5,
+				max_block_depth = 1,
+				raw_instr_count = ep.max_iters * 24,
+				opt_instr_count = ep.epilogue_len + 16,
+				escape_loop     = ep,
+			}, .None
+		}
 	}
 
 	ast, p_err := parse_program(source, limits, allocator)
