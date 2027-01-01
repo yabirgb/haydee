@@ -673,14 +673,17 @@ load_pages_node :: proc(doc: ^Document, ref: Obj_Ref) -> (node_out: ^Page_Cache_
 	if slot.obj_num != ref.num || int(slot.offset) > len(stm_entry.data) {
 		return nil, .Invalid_ObjStm
 	}
+	// Pin ObjStm across both direct dict scan and fallback path so nested resolve_object
+	// cannot evict stm_entry.data while sub_src/ls still reference it.
+	stm_entry.pin_count += 1
+	defer objstm_unpin(doc, u32(entry.offset))
+
 	sub_src := source_from_bytes(stm_entry.data)
 	ls := lexer_init(&sub_src, i64(slot.offset), i64(len(stm_entry.data)), 0)
 	lexer_skip_ws_and_comments(&ls)
 	b0, ok0 := lexer_peek_byte(&ls)
 	b1, ok1 := lexer_peek_byte_at(&ls, ls.pos + 1)
 	if ok0 && ok1 && b0 == '<' && b1 == '<' {
-		stm_entry.pin_count += 1
-		defer objstm_unpin(doc, u32(entry.offset))
 		return load_pages_node_from_dict(doc, &sub_src, ls.pos, i64(len(stm_entry.data)), ref, true, u32(entry.offset))
 	}
 
@@ -972,44 +975,7 @@ load_pages_node_from_dict :: proc(
 			return nil, .Invalid_Page_Tree
 		}
 		if kb == '[' {
-			kl.pos += 1
-			small_count := 0
-			is_wide := false
-			for {
-				lexer_skip_ws_and_comments(&kl)
-				if kl.pos >= kl.limit {
-					node.valid = false
-					return nil, .Unexpected_EOF
-				}
-				cb, cok := lexer_peek_byte(&kl)
-				if !cok {
-					node.valid = false
-					return nil, .Unexpected_EOF
-				}
-				if cb == ']' {
-					break
-				}
-				if small_count >= PAGE_SMALL_KIDS_CAP {
-					is_wide = true
-					break
-				}
-				kid_ref, rerr := lex_next_obj_ref(&kl)
-				if rerr != .None {
-					node.valid = false
-					return nil, .Invalid_Page_Tree
-				}
-				node.small_kids[small_count] = kid_ref
-				small_count += 1
-			}
-			if !is_wide {
-				node.small_kids_len = small_count
-				node.small_kids_valid = true
-			} else {
-				node.wide_in_objstm = in_objstm
-				node.wide_objstm_num = stm_num
-				node.wide_src_off = kids_off
-				node.wide_src_end = limit
-			}
+			scan_kids_array_into_node(doc, node, src, kids_off, limit, in_objstm, stm_num) or_return
 		} else {
 			k_obj, k_err := parse_object(&kl, 8, false, context.temp_allocator)
 			if k_err != .None {
@@ -1022,31 +988,162 @@ load_pages_node_from_dict :: proc(
 				node.valid = false
 				return nil, .Invalid_Page_Tree
 			}
-			resolved_k, rk_err := resolve_object(doc, kref, context.temp_allocator)
-			if rk_err != .None {
-				node.valid = false
-				return nil, rk_err
-			}
-			defer free_object(&resolved_k, context.temp_allocator)
-			karr, is_arr := resolved_k.(Array)
-			if !is_arr || len(karr.items) > PAGE_SMALL_KIDS_CAP {
-				node.valid = false
-				return nil, .Invalid_Page_Tree
-			}
-			for item, idx in karr.items {
-				iref, ok_ir := item.(Obj_Ref)
-				if !ok_ir {
+			// Follow indirect /Kids array (including wide > PAGE_SMALL_KIDS_CAP and ObjStm arrays) in O(1) memory.
+			cur_ref := kref
+			resolved_indirect := false
+			for hop in 0..<8 {
+				kentry, kfound, klerr := xref_lookup(doc, cur_ref.num)
+				if klerr != .None {
+					node.valid = false
+					return nil, klerr
+				}
+				if !kfound || kentry.kind == .Free || kentry.gen != cur_ref.gen {
 					node.valid = false
 					return nil, .Invalid_Page_Tree
 				}
-				node.small_kids[idx] = iref
+				if kentry.kind == .In_Use {
+					kl2 := lexer_init(&doc.src, kentry.offset, doc.src.size, doc.opts.max_tokens_per_obj)
+					scratch2: [128]u8 = ---
+					t1, e1 := lexer_next_token_stack(&kl2, scratch2[:])
+					t2, e2 := lexer_next_token_stack(&kl2, scratch2[:])
+					t3, e3 := lexer_next_token_stack(&kl2, scratch2[:])
+					if e1 != .None || e2 != .None || e3 != .None ||
+					   t1.kind != .Int || t1.int_val != i64(cur_ref.num) ||
+					   t2.kind != .Int || t2.int_val != i64(cur_ref.gen) ||
+					   t3.kind != .Keyword || t3.text != "obj" {
+						node.valid = false
+						return nil, .Invalid_Page_Tree
+					}
+					lexer_skip_ws_and_comments(&kl2)
+					kb2, ok_kb2 := lexer_peek_byte(&kl2)
+					if ok_kb2 && kb2 == '[' {
+						scan_kids_array_into_node(doc, node, &doc.src, kl2.pos, doc.src.size, false, 0) or_return
+						resolved_indirect = true
+						break
+					}
+					nxt_obj, nerr := parse_object(&kl2, 8, false, context.temp_allocator)
+					if nerr != .None {
+						node.valid = false
+						return nil, nerr
+					}
+					nref, is_nr := nxt_obj.(Obj_Ref)
+					free_object(&nxt_obj, context.temp_allocator)
+					if is_nr && hop < 7 {
+						cur_ref = nref
+						continue
+					}
+					node.valid = false
+					return nil, .Invalid_Page_Tree
+				}
+				kstm, kserr := get_or_load_objstm(doc, u32(kentry.offset), nil)
+				if kserr != .None {
+					node.valid = false
+					return nil, kserr
+				}
+				if int(kentry.stm_index) >= len(kstm.slots) {
+					node.valid = false
+					return nil, .Invalid_ObjStm
+				}
+				kslot := kstm.slots[kentry.stm_index]
+				if kslot.obj_num != cur_ref.num || int(kslot.offset) > len(kstm.data) {
+					node.valid = false
+					return nil, .Invalid_ObjStm
+				}
+				kstm.pin_count += 1
+				ksub := source_from_bytes(kstm.data)
+				kl2 := lexer_init(&ksub, i64(kslot.offset), i64(len(kstm.data)), doc.opts.max_tokens_per_obj)
+				lexer_skip_ws_and_comments(&kl2)
+				kb2, ok_kb2 := lexer_peek_byte(&kl2)
+				if ok_kb2 && kb2 == '[' {
+					serr2 := scan_kids_array_into_node(doc, node, &ksub, kl2.pos, i64(len(kstm.data)), true, u32(kentry.offset))
+					objstm_unpin(doc, u32(kentry.offset))
+					if serr2 != .None {
+						return nil, serr2
+					}
+					resolved_indirect = true
+					break
+				}
+				nxt_obj, nerr := parse_object(&kl2, 8, false, context.temp_allocator)
+				objstm_unpin(doc, u32(kentry.offset))
+				if nerr != .None {
+					node.valid = false
+					return nil, nerr
+				}
+				nref, is_nr := nxt_obj.(Obj_Ref)
+				free_object(&nxt_obj, context.temp_allocator)
+				if is_nr && hop < 7 {
+					cur_ref = nref
+					continue
+				}
+				node.valid = false
+				return nil, .Invalid_Page_Tree
 			}
-			node.small_kids_len = len(karr.items)
-			node.small_kids_valid = true
+			if !resolved_indirect {
+				node.valid = false
+				return nil, .Invalid_Page_Tree
+			}
 		}
 	}
 
 	return node, .None
+}
+
+@(private)
+scan_kids_array_into_node :: proc(
+	doc: ^Document,
+	node: ^Page_Cache_Node,
+	ksrc: ^Source,
+	arr_off, arr_limit: i64,
+	k_in_objstm: bool,
+	k_stm_num: u32,
+) -> Error {
+	kl := lexer_init(ksrc, arr_off, arr_limit, doc.opts.max_tokens_per_obj)
+	lexer_skip_ws_and_comments(&kl)
+	kb, kok := lexer_peek_byte(&kl)
+	if !kok || kb != '[' {
+		node.valid = false
+		return .Invalid_Page_Tree
+	}
+	kl.pos += 1
+	small_count := 0
+	is_wide := false
+	for {
+		lexer_skip_ws_and_comments(&kl)
+		if kl.pos >= kl.limit {
+			node.valid = false
+			return .Unexpected_EOF
+		}
+		cb, cok := lexer_peek_byte(&kl)
+		if !cok {
+			node.valid = false
+			return .Unexpected_EOF
+		}
+		if cb == ']' {
+			break
+		}
+		if small_count >= PAGE_SMALL_KIDS_CAP {
+			is_wide = true
+			break
+		}
+		kid_ref, rerr := lex_next_obj_ref(&kl)
+		if rerr != .None {
+			node.valid = false
+			return .Invalid_Page_Tree
+		}
+		node.small_kids[small_count] = kid_ref
+		small_count += 1
+	}
+	if !is_wide {
+		node.small_kids_len = small_count
+		node.small_kids_valid = true
+	} else {
+		node.small_kids_valid = false
+		node.wide_in_objstm = k_in_objstm
+		node.wide_objstm_num = k_stm_num
+		node.wide_src_off = arr_off
+		node.wide_src_end = arr_limit
+	}
+	return .None
 }
 
 @(private)

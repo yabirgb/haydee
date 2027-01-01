@@ -2,6 +2,7 @@ package haydee_pdf_test
 
 import "core:fmt"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 import pdf "../../../src/pdf"
 
@@ -475,4 +476,46 @@ test_pages_million_deep_linear_and_million_wide_o1_open :: proc(t: ^testing.T) {
 	testing.expect_value(t, wp5k.ref.num, u32(5003))
 	pdf.free_page_info(&wp5k)
 	testing.expect_value(t, doc_wide.index_arena.total_used, used_wide_before)
+}
+
+@(test)
+test_pages_indirect_wide_kids_array :: proc(t: ^testing.T) {
+	// Indirect /Kids reference (100 0 R) with 45 > PAGE_SMALL_KIDS_CAP pages must resolve without OOM or error.
+	N_PAGES :: 45
+	objs := make([dynamic]Pdf_Obj_Entry, 0, N_PAGES + 4, context.temp_allocator)
+	append(&objs, Pdf_Obj_Entry{1, 0, "<< /Type /Catalog /Pages 2 0 R >>"})
+	append(&objs, Pdf_Obj_Entry{2, 0, fmt.tprintf("<< /Type /Pages /Count %d /Kids 100 0 R >>", N_PAGES)})
+
+	kb: strings.Builder
+	strings.builder_init(&kb, context.temp_allocator)
+	strings.write_byte(&kb, '[')
+	for i in 0..<N_PAGES {
+		pnum := u32(10 + i)
+		if i > 0 {
+			strings.write_byte(&kb, ' ')
+		}
+		fmt.sbprintf(&kb, "%d 0 R", pnum)
+		append(&objs, Pdf_Obj_Entry{
+			pnum, 0,
+			fmt.tprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d 200] >>", 100 + i),
+		})
+	}
+	strings.write_byte(&kb, ']')
+	append(&objs, Pdf_Obj_Entry{100, 0, strings.to_string(kb)})
+
+	data := build_classic_pdf(objs[:], 1)
+	defer delete(data)
+
+	doc, err := pdf.open_bytes(data)
+	testing.expect_value(t, err, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	testing.expect_value(t, pdf.page_count(&doc), i64(N_PAGES))
+	for idx in ([?]i64{0, 31, 32, N_PAGES - 1}) {
+		p, perr := pdf.get_page(&doc, idx)
+		testing.expect_value(t, perr, pdf.Error.None)
+		testing.expect_value(t, p.ref.num, u32(10 + idx))
+		testing.expect_value(t, p.media_box[2], f64(100 + idx))
+		pdf.free_page_info(&p)
+	}
 }

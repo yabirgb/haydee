@@ -1,5 +1,6 @@
 package haydee_engine
 
+import "base:runtime"
 import "core:io"
 import "core:math"
 import "core:mem"
@@ -2708,21 +2709,14 @@ apply_extgstate_smask :: proc(eng: ^Engine_Context, sm_dict: pdf.Dict, smask_ctm
 	sm_gs.ctm = smask_ctm
 	gfx.gstate_current(&eng.gstate_stack)^ = sm_gs
 	eng.eng_frames[len(eng.eng_frames) - 1] = Engine_State_Frame{}
-	saved_ts := eng.text_state
-	text_state_reset(&eng.text_state)
-	raster.path_builder_init(&eng.text_state.clip_pb, eng.arena_alloc)
-	eng.text_state.scratch_outline     = saved_ts.scratch_outline
-	eng.text_state.has_scratch         = saved_ts.has_scratch
-	eng.text_state.colr_layers_scratch = saved_ts.colr_layers_scratch
+	saved_ts := push_isolated_text_state(eng)
 	g_resolved, g_owner, ok_gr := resolve_to_arena(eng, g_obj)
 	if ok_gr {
 		if g_stm, is_stm := g_resolved.(pdf.Stream_Ref); is_stm {
 			exec_form_xobject(eng, g_stm, g_owner, force_no_group = true)
 		}
 	}
-	saved_ts.scratch_outline     = eng.text_state.scratch_outline
-	saved_ts.colr_layers_scratch = eng.text_state.colr_layers_scratch
-	eng.text_state = saved_ts
+	pop_isolated_text_state(eng, saved_ts)
 	gfx.gstate_current(&eng.gstate_stack)^ = saved_gs
 	eng.eng_frames[len(eng.eng_frames) - 1] = saved_ef
 	raster.path_builder_destroy(&eng.path_builder)
@@ -2862,14 +2856,16 @@ render_form_offscreen_rgba :: proc(
 	saved_tile_ledger := eng.tile_ledger
 	eng.tile_ledger = nil
 	saved_clip_stack := eng.ir_clip_stack
-	eng.ir_clip_stack = make([dynamic]u32, 0, 16, context.temp_allocator)
+	eng.ir_clip_stack = make([dynamic]u32, 0, 16, runtime.heap_allocator())
 	append(&eng.ir_clip_stack, ir.CLIP_NONE)
 	saved_ctm_valid := eng.last_ir_ctm_valid
 	eng.last_ir_ctm_valid = false
 	saved_sink := eng.sink
 	eng.sink = nil
 	saved_pb := eng.path_builder
-	raster.path_builder_init(&eng.path_builder, context.temp_allocator)
+	raster.path_builder_init(&eng.path_builder, runtime.heap_allocator())
+	saved_ts := push_isolated_text_state(eng)
+	defer pop_isolated_text_state(eng, saved_ts)
 	saved_cur_pt := eng.cur_pt
 	saved_sub := eng.subpath_start
 	saved_has_pt := eng.has_cur_pt
@@ -2989,11 +2985,12 @@ render_form_offscreen_rgba :: proc(
 		return nil, saw_non_normal_bm, true, true
 	}
 
+	heap := runtime.heap_allocator()
 	fb: raster.Framebuffer
-	if raster.framebuffer_alloc(&fb, tex_w, tex_h, .Straight_RGBA8, context.temp_allocator) != .None {
+	if raster.framebuffer_alloc(&fb, tex_w, tex_h, .Straight_RGBA8, heap) != .None {
 		return nil, saw_non_normal_bm, false, false
 	}
-	defer raster.framebuffer_destroy(&fb, context.temp_allocator)
+	defer raster.framebuffer_destroy(&fb, heap)
 
 	cfg := raster.Band_Config{
 		band_height  = tex_h,
@@ -3005,7 +3002,7 @@ render_form_offscreen_rgba :: proc(
 	}
 
 	out_len := tex_w * tex_h * 4
-	out_px, perr := make([]u8, out_len, context.temp_allocator)
+	out_px, perr := make([]u8, out_len, heap)
 	if perr != .None {
 		return nil, saw_non_normal_bm, false, false
 	}
@@ -3114,7 +3111,7 @@ push_form_xobject_frame :: proc(
 					has_group, isolated, knockout,
 				)
 				if ok_sub {
-					defer if px_u8 != nil { delete(px_u8, context.temp_allocator) }
+					defer if px_u8 != nil { delete(px_u8, runtime.heap_allocator()) }
 					if is_empty {
 						conv = Converged_Form_Color{non_empty = false}
 						eng.form_subpixel_cache[skey] = conv
@@ -3189,7 +3186,7 @@ push_form_xobject_frame :: proc(
 							has_group, isolated, knockout,
 						)
 						if ok_sc {
-							defer if px_u8 != nil { delete(px_u8, context.temp_allocator) }
+							defer if px_u8 != nil { delete(px_u8, runtime.heap_allocator()) }
 							if is_empty {
 								sc.form_entries[skey] = nil
 								cached_sess = nil
@@ -3263,7 +3260,7 @@ push_form_xobject_frame :: proc(
 						has_group, isolated, knockout,
 					)
 					if ok_rc {
-						defer if px_u8 != nil { delete(px_u8, context.temp_allocator) }
+						defer if px_u8 != nil { delete(px_u8, runtime.heap_allocator()) }
 						if is_empty {
 							eng.form_raster_cache[rkey] = nil
 							cached_samp = nil
@@ -3673,8 +3670,10 @@ compile_tiling_pattern :: proc(
 	saved_tile_ledger := eng.tile_ledger
 	eng.tile_ledger = nil
 	saved_clip_stack := eng.ir_clip_stack
-	eng.ir_clip_stack = make([dynamic]u32, 0, 16, context.temp_allocator)
+	eng.ir_clip_stack = make([dynamic]u32, 0, 16, runtime.heap_allocator())
 	append(&eng.ir_clip_stack, ir.CLIP_NONE)
+	saved_sink := eng.sink
+	eng.sink = nil
 	saved_ctm_valid := eng.last_ir_ctm_valid
 	eng.last_ir_ctm_valid = false
 	saved_active_xo := eng.active_xobjects
@@ -3690,6 +3689,7 @@ compile_tiling_pattern :: proc(
 		eng.active_xobjects = saved_active_xo
 		delete(eng.ir_clip_stack)
 		eng.ir_clip_stack = saved_clip_stack
+		eng.sink = saved_sink
 		eng.last_ir_ctm_valid = saved_ctm_valid
 		eng.tile_ledger = saved_tile_ledger
 		eng.ledger = saved_ledger
@@ -3710,13 +3710,17 @@ compile_tiling_pattern :: proc(
 	eng.pending_clip = .None
 	eng.oc_hidden_depth = 0
 
+	saved_ts := push_isolated_text_state(eng)
+	defer pop_isolated_text_state(eng, saved_ts)
+
 	if owner.num != 0 {
 		append(&eng.active_patterns, owner)
 	}
+	pre_pat_gstate_depth := len(eng.gstate_stack.items)
 	push_graphics_state(eng)
 	gs := gfx.gstate_current(&eng.gstate_stack)
 	// ISO 32000-1 §8.7.3.1: pattern content streams run in pattern space with clean initial gstate.
-	gs^ = gfx.graphics_state_default(gs.clip_bbox)
+	gs^ = gfx.graphics_state_default(gfx.RECT_INFINITE)
 	ef := &eng.eng_frames[len(eng.eng_frames) - 1]
 	ef^ = Engine_State_Frame{}
 	append(&eng.base_ctm_stack, gfx.MATRIX_IDENTITY)
@@ -3739,7 +3743,9 @@ compile_tiling_pattern :: proc(
 		pop_resources(eng)
 	}
 	pop(&eng.base_ctm_stack)
-	pop_graphics_state(eng)
+	for len(eng.gstate_stack.items) > pre_pat_gstate_depth {
+		pop_graphics_state(eng)
+	}
 	if owner.num != 0 {
 		pop(&eng.active_patterns)
 	}
@@ -3921,11 +3927,12 @@ normalize_decoded_cs_and_decode :: proc(
 	orig_dec: []f64,
 	orig_comps: int,
 	dec_comps: int,
+	allocator: mem.Allocator,
 ) -> (cs: ^gfx.Color_Space, dec: []f64, owns_dec: bool) {
 	if dec_comps == orig_comps && len(orig_dec) >= 2 * dec_comps {
 		return orig_cs, orig_dec, false
 	}
-	out_dec := make([]f64, 2 * dec_comps, context.temp_allocator)
+	out_dec := make([]f64, 2 * dec_comps, allocator)
 	for j in 0..<dec_comps {
 		out_dec[2 * j] = 0.0
 		out_dec[2 * j + 1] = 1.0
@@ -4053,9 +4060,11 @@ decode_image_to_sampler :: proc(
 		}
 	}
 
+	heap := runtime.heap_allocator()
+
 	// Read optional /Decode array
-	decode_arr := make([]f64, 2 * n_comps, context.temp_allocator)
-	defer delete(decode_arr, context.temp_allocator)
+	decode_arr := make([]f64, 2 * n_comps, heap)
+	defer delete(decode_arr, heap)
 	if im_mask {
 		decode_arr[0], decode_arr[1] = 0.0, 1.0
 	} else if cs.kind == .Indexed {
@@ -4069,11 +4078,11 @@ decode_image_to_sampler :: proc(
 		}
 	}
 	if dec_obj, has_dec := pdf.dict_get(dict, "Decode"); has_dec {
-		if d_vals, ok_dv := parse_f64_array(eng.doc, dec_obj, 2 * n_comps, context.temp_allocator); ok_dv {
+		if d_vals, ok_dv := parse_f64_array(eng.doc, dec_obj, 2 * n_comps, heap); ok_dv {
 			if len(d_vals) >= 2 * n_comps {
 				copy(decode_arr, d_vals[:2 * n_comps])
 			}
-			delete(d_vals, context.temp_allocator)
+			delete(d_vals, heap)
 		}
 	}
 
@@ -4088,33 +4097,33 @@ decode_image_to_sampler :: proc(
 		return nil, false, false
 	}
 
-	specs, ok_specs := build_codec_filters_from_dict(eng.doc, dict, context.temp_allocator, owner_ref = owner)
+	specs, ok_specs := build_codec_filters_from_dict(eng.doc, dict, heap, owner_ref = owner)
 	if !ok_specs {
 		return nil, false, false
 	}
 	defer {
-		cleanup_codec_filter_specs(specs, context.temp_allocator)
-		delete(specs, context.temp_allocator)
+		cleanup_codec_filter_specs(specs, heap)
+		delete(specs, heap)
 	}
 
 	// Giant image streaming downsampler (gigapixel.pdf): stream row-by-row or pre-decode to DCT downscale when > 16 MiB
 	if !is_inline && total_raw_u64 > IMAGE_STREAM_THRESHOLD {
 		// DCT giant image (including multi-filter e.g. [/FlateDecode /DCTDecode]): decode pre-filters then IDCT downscale
 		if len(specs) >= 1 && specs[len(specs) - 1].kind == .DCTDecode {
-			raw, rerr := pdf.read_stream_raw(eng.doc, stm, owner, context.temp_allocator)
+			raw, rerr := pdf.read_stream_raw(eng.doc, stm, owner, heap)
 			if rerr == .None {
-				defer delete(raw, context.temp_allocator)
-				dct_src, owns_dct_src, ok_pre := decode_pre_filter_stages(specs, raw, context.temp_allocator)
-				defer if owns_dct_src { delete(dct_src, context.temp_allocator) }
+				defer delete(raw, heap)
+				dct_src, owns_dct_src, ok_pre := decode_pre_filter_stages(specs, raw, heap)
+				defer if owns_dct_src { delete(dct_src, heap) }
 				if ok_pre {
 					denom := 8
 					if w64 / 2 <= i64(giant_dst_w) && h64 / 2 <= i64(giant_dst_h) { denom = 2 }
 					else if w64 / 4 <= i64(giant_dst_w) && h64 / 4 <= i64(giant_dst_h) { denom = 4 }
-					dres, derr := codec.decode_dct_downscaled(dct_src, denom, 128 * 1024 * 1024, specs[len(specs) - 1].params.dct, context.temp_allocator)
+					dres, derr := codec.decode_dct_downscaled(dct_src, denom, 128 * 1024 * 1024, specs[len(specs) - 1].params.dct, heap)
 					if derr == .None && dres.width > 0 && dres.height > 0 && dres.channels >= 1 && dres.channels <= gfx.MAX_COLOR_COMPONENTS {
 						defer codec.dct_result_destroy(&dres)
-						eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, dres.channels)
-						defer if owns_eff { delete(eff_dec, context.temp_allocator) }
+						eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, dres.channels, heap)
+						defer if owns_eff { delete(eff_dec, heap) }
 						return pack_decoded_bytes_to_sampler(eng, dres.width, dres.height, dres.channels, 8, dst_w, dst_h, dres.pixels, eff_cs, eff_dec, im_mask, dict, owner, ctm, depth)
 					}
 				}
@@ -4159,7 +4168,7 @@ decode_image_to_sampler :: proc(
 	src_bytes := raw_inline
 	owns_src := false
 	if !is_inline {
-		raw, rerr := pdf.read_stream_raw(eng.doc, stm, owner, context.temp_allocator)
+		raw, rerr := pdf.read_stream_raw(eng.doc, stm, owner, heap)
 		if rerr != .None {
 			return nil, false, false
 		}
@@ -4167,56 +4176,56 @@ decode_image_to_sampler :: proc(
 		owns_src = true
 	}
 	defer if owns_src && len(src_bytes) > 0 {
-		delete(src_bytes, context.temp_allocator)
+		delete(src_bytes, heap)
 	}
 
 	// Handle terminal DCTDecode / JBIG2Decode / JPXDecode cleanly (including pre-filter stages like FlateDecode)
 	if len(specs) >= 1 && (specs[len(specs) - 1].kind == .DCTDecode || specs[len(specs) - 1].kind == .JBIG2Decode || specs[len(specs) - 1].kind == .JPXDecode) {
 		term_spec := specs[len(specs) - 1]
-		term_src, owns_term_src, ok_pre := decode_pre_filter_stages(specs, src_bytes, context.temp_allocator)
+		term_src, owns_term_src, ok_pre := decode_pre_filter_stages(specs, src_bytes, heap)
 		if !ok_pre {
 			return nil, false, false
 		}
-		defer if owns_term_src { delete(term_src, context.temp_allocator) }
+		defer if owns_term_src { delete(term_src, heap) }
 
 		#partial switch term_spec.kind {
 		case .DCTDecode:
-			dres, derr := codec.decode_dct(term_src, max_buf * 2, term_spec.params.dct, context.temp_allocator)
+			dres, derr := codec.decode_dct(term_src, max_buf * 2, term_spec.params.dct, heap)
 			if derr != .None || dres.width <= 0 || dres.height <= 0 || dres.channels < 1 || dres.channels > gfx.MAX_COLOR_COMPONENTS {
 				return nil, false, false
 			}
 			defer codec.dct_result_destroy(&dres)
-			eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, dres.channels)
-			defer if owns_eff { delete(eff_dec, context.temp_allocator) }
+			eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, dres.channels, heap)
+			defer if owns_eff { delete(eff_dec, heap) }
 			bpc_d := 16 if dres.depth > 8 else 8
 			return pack_decoded_bytes_to_sampler(eng, dres.width, dres.height, dres.channels, bpc_d, dst_w, dst_h, dres.pixels, eff_cs, eff_dec, im_mask, dict, owner, ctm, depth)
 		case .JBIG2Decode:
-			jbmp, jerr := codec.decode_jbig2_bitmap(term_src, max_buf, term_spec.params.jbig2, context.temp_allocator)
+			jbmp, jerr := codec.decode_jbig2_bitmap(term_src, max_buf, term_spec.params.jbig2, heap)
 			if jerr != .None || jbmp.width <= 0 || jbmp.height <= 0 {
 				return nil, false, false
 			}
-			defer delete(jbmp.data, context.temp_allocator)
+			defer delete(jbmp.data, heap)
 			return pack_decoded_bytes_to_sampler(eng, jbmp.width, jbmp.height, 1, 1, dst_w, dst_h, jbmp.data, cs, decode_arr, im_mask, dict, owner, ctm, depth)
 		case .JPXDecode:
 			// JP2 `pclr` palettes can expand 1-comp 4-bit indexed images into 3/4-comp 8-bit RGB/RGBA.
 			jpx_budget := min(max(max_buf * 8, dec_w * dec_h * 4), 128 * 1024 * 1024)
-			jres, jerr := codec.decode_jpx(term_src, jpx_budget, term_spec.params.jpx, context.temp_allocator)
+			jres, jerr := codec.decode_jpx(term_src, jpx_budget, term_spec.params.jpx, heap)
 			if jerr != .None || jres.width <= 0 || jres.height <= 0 || jres.channels < 1 || jres.channels > gfx.MAX_COLOR_COMPONENTS {
 				return nil, false, false
 			}
-			defer delete(jres.pixels, context.temp_allocator)
-			eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, jres.channels)
-			defer if owns_eff { delete(eff_dec, context.temp_allocator) }
+			defer delete(jres.pixels, heap)
+			eff_cs, eff_dec, owns_eff := normalize_decoded_cs_and_decode(cs, decode_arr, n_comps, jres.channels, heap)
+			defer if owns_eff { delete(eff_dec, heap) }
 			return pack_decoded_bytes_to_sampler(eng, jres.width, jres.height, jres.channels, jres.depth, dst_w, dst_h, jres.pixels, eff_cs, eff_dec, im_mask, dict, owner, ctm, depth)
 		}
 	}
 
-	dec_out, cerr := codec.decode_pipeline(specs, src_bytes, max_buf, context.temp_allocator)
+	dec_out, cerr := codec.decode_pipeline(specs, src_bytes, max_buf, heap)
 	if cerr != .None {
 		return nil, false, false
 	}
 	decoded = dec_out
-	defer delete(decoded, context.temp_allocator)
+	defer delete(decoded, heap)
 
 	return pack_decoded_bytes_to_sampler(eng, dec_w, dec_h, dec_comps, dec_bpc, dst_w, dst_h, decoded, cs, decode_arr, im_mask, dict, owner, ctm, depth)
 }
@@ -4480,7 +4489,8 @@ stream_giant_image_rows :: proc(
 		pred:     codec.Predictor_Decoder,
 	}
 
-	stages := make([]Giant_Stage, len(specs), context.temp_allocator)
+	heap := runtime.heap_allocator()
+	stages := make([]Giant_Stage, len(specs), heap)
 	n_init := 0
 	defer {
 		for idx := n_init - 1; idx >= 0; idx -= 1 {
@@ -4489,7 +4499,7 @@ stream_giant_image_rows :: proc(
 			}
 			codec.codec_stream_destroy(&stages[idx].cs)
 		}
-		delete(stages, context.temp_allocator)
+		delete(stages, heap)
 	}
 
 	active_io := raw_io
@@ -4520,13 +4530,13 @@ stream_giant_image_rows :: proc(
 			st.cs = codec.lzw_stream(&st.lzw)
 			pred_p = sp.params.lzw.predictor
 		case .FlateDecode:
-			if codec.flate_init(&st.flate, active_io, stage_cap, .Zlib, context.temp_allocator) != .None {
+			if codec.flate_init(&st.flate, active_io, stage_cap, .Zlib, heap) != .None {
 				return nil, false
 			}
 			st.cs = codec.flate_stream(&st.flate)
 			pred_p = sp.params.flate.predictor
 		case .CCITTFaxDecode:
-			if codec.ccitt_init(&st.ccitt, active_io, stage_cap, sp.params.ccitt, context.temp_allocator) != .None {
+			if codec.ccitt_init(&st.ccitt, active_io, stage_cap, sp.params.ccitt, heap) != .None {
 				return nil, false
 			}
 			st.cs = codec.ccitt_stream(&st.ccitt)
@@ -4536,7 +4546,7 @@ stream_giant_image_rows :: proc(
 		n_init = si + 1
 		active_io = codec.codec_stream_as_io_reader(&st.cs)
 		if pred_p.predictor > 1 {
-			if codec.predictor_init(&st.pred, active_io, pred_p, pred_cap, context.temp_allocator) != .None {
+			if codec.predictor_init(&st.pred, active_io, pred_p, pred_cap, heap) != .None {
 				return nil, false
 			}
 			st.pred_cs = codec.predictor_stream(&st.pred)
@@ -4545,8 +4555,8 @@ stream_giant_image_rows :: proc(
 		}
 	}
 
-	row_buf := make([]u8, row_bytes, context.temp_allocator)
-	defer delete(row_buf, context.temp_allocator)
+	row_buf := make([]u8, row_bytes, heap)
+	defer delete(row_buf, heap)
 
 	rgba_buf, aerr := make([]gfx.RGBA_F64, dst_w * dst_h, eng.allocator)
 	if aerr != nil {
@@ -4655,21 +4665,23 @@ pack_decoded_bytes_to_sampler :: proc(
 		pop(&eng.active_xobjects)
 	}
 
+	heap := runtime.heap_allocator()
+
 	// Optional color-key /Mask array (ONLY active when /SMask is absent per ISO §11.6.5.3 / smask_manda)
 	_, has_smask := pdf.dict_get(dict, "SMask")
 	mask_key: []int
-	defer delete(mask_key, context.temp_allocator)
+	defer delete(mask_key, heap)
 	mask_img_sampler: ^Image_Sampler_Ctx = nil
 	has_color_key_mask := false
 
 	if !has_smask && !im_mask {
 		if m_obj, has_m := pdf.dict_get(dict, "Mask"); has_m {
-			if m_arr, ok_ma := parse_int_array(eng.doc, m_obj, 2 * n_comps, context.temp_allocator); ok_ma {
+			if m_arr, ok_ma := parse_int_array(eng.doc, m_obj, 2 * n_comps, heap); ok_ma {
 				if len(m_arr) >= 2 * n_comps {
 					mask_key = m_arr
 					has_color_key_mask = true
 				} else {
-					delete(m_arr, context.temp_allocator)
+					delete(m_arr, heap)
 				}
 			} else if m_ref, is_mr := m_obj.(pdf.Obj_Ref); is_mr {
 				if m_res, m_own, ok_mr := resolve_to_arena(eng, m_ref); ok_mr {
@@ -4687,7 +4699,7 @@ pack_decoded_bytes_to_sampler :: proc(
 	// Optional /SMask soft mask + /Matte un-premultiplication (imagen_matte)
 	smask_sampler: ^Image_Sampler_Ctx = nil
 	matte_vals: []f64
-	defer delete(matte_vals, context.temp_allocator)
+	defer delete(matte_vals, heap)
 	has_matte := false
 
 	if has_smask && !im_mask {
@@ -4695,12 +4707,12 @@ pack_decoded_bytes_to_sampler :: proc(
 			if sm_res, sm_own, ok_sr := resolve_to_arena(eng, sm_obj); ok_sr {
 				if sm_stm, is_sms := sm_res.(pdf.Stream_Ref); is_sms {
 					if mt_obj, has_mt := pdf.dict_get(sm_stm.dict, "Matte"); has_mt {
-						if mt_arr, ok_mt := parse_f64_array(eng.doc, mt_obj, n_comps, context.temp_allocator); ok_mt {
+						if mt_arr, ok_mt := parse_f64_array(eng.doc, mt_obj, n_comps, heap); ok_mt {
 							if len(mt_arr) >= n_comps {
 								matte_vals = mt_arr
 								has_matte = true
 							} else {
-								delete(mt_arr, context.temp_allocator)
+								delete(mt_arr, heap)
 							}
 						}
 					}

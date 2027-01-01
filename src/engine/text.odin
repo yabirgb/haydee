@@ -315,6 +315,25 @@ text_state_reset :: proc "contextless" (ts: ^Text_Engine_State) {
 	ts.has_clip_pb = false
 }
 
+@(private)
+push_isolated_text_state :: proc(eng: ^Engine_Context) -> Text_Engine_State {
+	saved_ts := eng.text_state
+	text_state_reset(&eng.text_state)
+	raster.path_builder_init(&eng.text_state.clip_pb, eng.arena_alloc)
+	eng.text_state.scratch_outline     = saved_ts.scratch_outline
+	eng.text_state.has_scratch         = saved_ts.has_scratch
+	eng.text_state.colr_layers_scratch = saved_ts.colr_layers_scratch
+	return saved_ts
+}
+
+@(private)
+pop_isolated_text_state :: proc(eng: ^Engine_Context, saved: Text_Engine_State) {
+	s := saved
+	s.scratch_outline     = eng.text_state.scratch_outline
+	s.colr_layers_scratch = eng.text_state.colr_layers_scratch
+	eng.text_state = s
+}
+
 text_state_destroy :: proc(ts: ^Text_Engine_State) {
 	if ts == nil {
 		return
@@ -1500,17 +1519,8 @@ _exec_type3_glyph :: proc(
 	}
 
 	// Isolate inner text object and path builder cleanly around CharProc execution
-	saved_ts := eng.text_state
-	text_state_reset(&eng.text_state)
-	raster.path_builder_init(&eng.text_state.clip_pb, eng.arena_alloc)
-	eng.text_state.scratch_outline     = saved_ts.scratch_outline
-	eng.text_state.has_scratch         = saved_ts.has_scratch
-	eng.text_state.colr_layers_scratch = saved_ts.colr_layers_scratch
-	defer {
-		saved_ts.scratch_outline     = eng.text_state.scratch_outline
-		saved_ts.colr_layers_scratch = eng.text_state.colr_layers_scratch
-		eng.text_state = saved_ts
-	}
+	saved_ts := push_isolated_text_state(eng)
+	defer pop_isolated_text_state(eng, saved_ts)
 
 	raster.path_builder_reset(&eng.path_builder)
 	eng.has_cur_pt = false

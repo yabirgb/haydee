@@ -907,31 +907,33 @@ recover_xref_from_scan :: proc(doc: ^Document) -> bool {
 		return false
 	}
 
+	scratch_alloc := doc.cache_allocator if doc.cache_allocator.procedure != nil else context.allocator
+
 	file_bytes: []u8
 	owns_bytes := false
 	if doc.src.kind == .Slice && len(doc.src.data) == int(doc.src.size) {
 		file_bytes = doc.src.data
 	} else {
-		buf, aerr := make([]u8, int(doc.src.size), context.temp_allocator)
+		buf, aerr := make([]u8, int(doc.src.size), scratch_alloc)
 		if aerr != nil {
 			return false
 		}
 		if rerr := source_read_exact(&doc.src, 0, buf); rerr != .None {
-			delete(buf, context.temp_allocator)
+			delete(buf, scratch_alloc)
 			return false
 		}
 		file_bytes = buf
 		owns_bytes = true
 	}
 	defer if owns_bytes {
-		delete(file_bytes, context.temp_allocator)
+		delete(file_bytes, scratch_alloc)
 	}
 
 	n := len(file_bytes)
-	entries_map := make(map[u32]XRef_Entry, 256, context.temp_allocator)
+	entries_map := make(map[u32]XRef_Entry, 256, scratch_alloc)
 	defer delete(entries_map)
 
-	objstm_refs := make([dynamic]Obj_Ref, 0, 16, context.temp_allocator)
+	objstm_refs := make([dynamic]Obj_Ref, 0, 16, scratch_alloc)
 	defer delete(objstm_refs)
 
 	best_trailer: Dict
@@ -954,20 +956,20 @@ recover_xref_from_scan :: proc(doc: ^Document) -> bool {
 		   (i == 0 || is_pdf_whitespace(file_bytes[i-1]) || is_pdf_delimiter(file_bytes[i-1])) &&
 		   (i + 7 == n || is_pdf_whitespace(file_bytes[i+7]) || file_bytes[i+7] == '<') {
 			l := lexer_init(&doc.src, i64(i + 7), doc.src.size, 4096)
-			if obj, perr := parse_object(&l, doc.opts.max_container_depth, false, context.temp_allocator); perr == .None {
+			if obj, perr := parse_object(&l, doc.opts.max_container_depth, false, scratch_alloc); perr == .None {
 				if td, is_td := obj.(Dict); is_td {
 					if _, has_r := dict_get_ref(td, "Root"); has_r {
 						if has_best_trailer {
 							tmp := Object(best_trailer)
-							free_object(&tmp, context.temp_allocator)
+							free_object(&tmp, scratch_alloc)
 						}
 						best_trailer = td
 						has_best_trailer = true
 					} else {
-						free_object(&obj, context.temp_allocator)
+						free_object(&obj, scratch_alloc)
 					}
 				} else {
-					free_object(&obj, context.temp_allocator)
+					free_object(&obj, scratch_alloc)
 				}
 			}
 			i += 7
@@ -1017,7 +1019,7 @@ recover_xref_from_scan :: proc(doc: ^Document) -> bool {
 						}
 						if q + 1 < n && file_bytes[q] == '<' && file_bytes[q+1] == '<' {
 							l := lexer_init(&doc.src, i64(q), doc.src.size, 4096)
-							if hdr_obj, herr := parse_object(&l, 16, false, context.temp_allocator); herr == .None {
+							if hdr_obj, herr := parse_object(&l, 16, false, scratch_alloc); herr == .None {
 								if hd, is_hd := hdr_obj.(Dict); is_hd {
 									if tname, has_t := dict_get_name(hd, "Type"); has_t {
 										if tname == "Catalog" {
@@ -1040,7 +1042,7 @@ recover_xref_from_scan :: proc(doc: ^Document) -> bool {
 									}
 								}
 								if hdr_obj != nil {
-									free_object(&hdr_obj, context.temp_allocator)
+									free_object(&hdr_obj, scratch_alloc)
 								}
 							}
 						}
@@ -1056,7 +1058,7 @@ recover_xref_from_scan :: proc(doc: ^Document) -> bool {
 
 	defer if has_best_trailer {
 		tmp := Object(best_trailer)
-		free_object(&tmp, context.temp_allocator)
+		free_object(&tmp, scratch_alloc)
 	}
 
 	if len(entries_map) == 0 {
@@ -1099,7 +1101,7 @@ recover_xref_from_scan :: proc(doc: ^Document) -> bool {
 			if !found || entry.kind != .In_Use {
 				continue
 			}
-			raw_obj, perr := parse_indirect_object_at(&doc.src, entry.offset, os_ref.num, os_ref.gen, doc.opts.max_container_depth, doc.opts.max_tokens_per_obj, context.temp_allocator)
+			raw_obj, perr := parse_indirect_object_at(&doc.src, entry.offset, os_ref.num, os_ref.gen, doc.opts.max_container_depth, doc.opts.max_tokens_per_obj, scratch_alloc)
 			if perr != .None {
 				continue
 			}
@@ -1107,7 +1109,7 @@ recover_xref_from_scan :: proc(doc: ^Document) -> bool {
 				n_cnt, ok_n := dict_get_int(stm.dict, "N")
 				first_off, ok_f := dict_get_int(stm.dict, "First")
 				if ok_n && ok_f && n_cnt > 0 && n_cnt <= 100_000 && first_off >= 0 {
-					dec, derr := read_stream_decoded(doc, stm, os_ref, doc.opts.max_stream_unpack, context.temp_allocator)
+					dec, derr := read_stream_decoded(doc, stm, os_ref, doc.opts.max_stream_unpack, scratch_alloc)
 					if derr == .None && i64(len(dec)) >= first_off {
 						os_src := source_from_bytes(dec)
 						l := lexer_init(&os_src, 0, first_off, int(n_cnt) * 4 + 16)
@@ -1132,7 +1134,7 @@ recover_xref_from_scan :: proc(doc: ^Document) -> bool {
 								// Check if this compressed object is /Type /Catalog
 								if !has_catalog && first_off + t_off.int_val < i64(len(dec)) {
 									cl := lexer_init(&os_src, first_off + t_off.int_val, i64(len(dec)), 512)
-									if co, cerr := parse_object(&cl, 16, false, context.temp_allocator); cerr == .None {
+									if co, cerr := parse_object(&cl, 16, false, scratch_alloc); cerr == .None {
 										if cd, is_cd := co.(Dict); is_cd {
 											if tn, ht := dict_get_name(cd, "Type"); ht && tn == "Catalog" {
 												if _, hp := dict_get_ref(cd, "Pages"); hp {
@@ -1141,18 +1143,18 @@ recover_xref_from_scan :: proc(doc: ^Document) -> bool {
 												}
 											}
 										}
-										free_object(&co, context.temp_allocator)
+										free_object(&co, scratch_alloc)
 									}
 								}
 							}
 						}
 					}
 					if len(dec) > 0 {
-						delete(dec, context.temp_allocator)
+						delete(dec, scratch_alloc)
 					}
 				}
 			}
-			free_object(&raw_obj, context.temp_allocator)
+			free_object(&raw_obj, scratch_alloc)
 		}
 		if added_any {
 			if !build_recovered_section(doc, &entries_map) {

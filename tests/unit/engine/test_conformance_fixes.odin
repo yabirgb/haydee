@@ -3,6 +3,7 @@ package test_engine
 import "core:crypto/aes"
 import "core:crypto/legacy/md5"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -1788,5 +1789,88 @@ test_large_smask_does_not_flush_streaming_ledger :: proc(t: ^testing.T) {
 	c := px_rgba(&fb, 32, 32)
 	testing.expectf(t, c[0] >= 198 && c[0] <= 210 && c[1] >= 211 && c[1] <= 223 && c[2] >= 236 && c[2] <= 248,
 		"Large luminosity SMask must mask out red without leaking black mask geometry, got %v", c)
+}
+
+@(test)
+test_tiling_pattern_isolates_text_state_and_clip_bbox :: proc(t: ^testing.T) {
+	// Outer page clips to [40 40 40 40] (clip_bbox != [0..20]) and shifts pattern Matrix to (40,40).
+	// Pattern draws blue rect at pattern-space [0 0 40 40] AND executes BT..ET (must not corrupt outer state/clip_bbox).
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	pat_id := builder_add_stream(
+		&b,
+		"/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 40 40] /XStep 40 /YStep 40 /Matrix [1 0 0 1 40 40] /Resources << >>",
+		transmute([]u8)string("0 0 1 rg 0 0 40 40 re f BT 1 0 0 1 5 5 Tm ET"),
+	)
+	cs := "1 0 0 rg 0 0 100 100 re f q 40 40 40 40 re W n /Pattern cs /P scn 40 40 40 40 re f Q"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", fmt.tprintf("/Pattern << /P %d 0 R >>", pat_id), fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 100
+	opts.height_px = 100
+	_, rerr := engine.render_page_index(&doc, 0, &fb, opts)
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	in_pat := px_rgba(&fb, 60, 40) // y=60 in PDF -> row 40 in top-down fb
+	out_bg := px_rgba(&fb, 15, 85) // outside [40..80] remains red
+	testing.expectf(t, in_pat[2] >= 250 && in_pat[0] <= 5, "Shifted pattern under outer clip_bbox must draw blue, got %v", in_pat)
+	testing.expectf(t, out_bg[0] >= 250 && out_bg[2] <= 5, "Outside clipped pattern must stay red, got %v", out_bg)
+}
+
+@(test)
+test_image_decode_keeps_temp_allocator_bounded :: proc(t: ^testing.T) {
+	// Decoding a 512x512 RGB image (768 KiB raw) must free decoded/raw buffers on heap, not accumulate on context.temp_allocator.
+	b: Test_Pdf_Builder
+	builder_init(&b)
+	defer builder_destroy(&b)
+
+	W :: 512
+	H :: 512
+	raw_rgb := make([]u8, W * H * 3)
+	defer delete(raw_rgb)
+	for i := 0; i < W * H; i += 1 {
+		raw_rgb[i*3 + 0] = 20
+		raw_rgb[i*3 + 1] = 200
+		raw_rgb[i*3 + 2] = 40
+	}
+	img_id := builder_add_stream(&b, fmt.tprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8", W, H), raw_rgb)
+	cs := "q 100 0 0 100 0 0 cm /Im0 Do Q"
+	cs_id := builder_add_stream(&b, "", transmute([]u8)cs)
+	data := build_single_page_pdf(&b, "[0 0 100 100]", fmt.tprintf("/XObject << /Im0 %d 0 R >>", img_id), fmt.tprintf("%d 0 R", cs_id))
+	defer delete(data)
+
+	doc, derr := pdf.open_bytes(data)
+	testing.expect_value(t, derr, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	fb: raster.Framebuffer
+	opts := engine.DEFAULT_RENDER_OPTIONS
+	opts.width_px = 100
+	opts.height_px = 100
+	rerr: engine.Engine_Error
+	{
+		context.temp_allocator = mem.tracking_allocator(&track)
+		_, rerr = engine.render_page_index(&doc, 0, &fb, opts)
+	}
+	testing.expect_value(t, rerr, engine.Engine_Error.None)
+	defer raster.framebuffer_destroy(&fb)
+
+	testing.expectf(t, track.peak_memory_allocated < 64 * 1024, "Image decode must not peak >= 64 KiB on context.temp_allocator, peaked %d bytes", track.peak_memory_allocated)
+	c := px_rgba(&fb, 50, 50)
+	testing.expectf(t, c[1] >= 195 && c[0] <= 25 && c[2] <= 45, "Rendered image pixel must be green, got %v", c)
 }
 

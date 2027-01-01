@@ -1,6 +1,7 @@
 package haydee_pdf_test
 
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import pdf "../../../src/pdf"
@@ -524,4 +525,61 @@ test_stream_filters_ascii_hex_85_and_predictors :: proc(t: ^testing.T) {
 	}
 	_, bperr := pdf.unapply_predictor(png_enc[:], pdf.Dict{entries = bad_parms[:]}, 1024)
 	testing.expect_value(t, bperr, pdf.Error.Budget_Exceeded)
+}
+
+@(test)
+test_xref_recovery_preserves_temp_allocator :: proc(t: ^testing.T) {
+	// Corrupt startxref pointing to bogus offset triggers recover_xref_from_scan over a large ObjStm;
+	// verify context.temp_allocator does not retain recovered ObjStm/dict allocations (< 8 KiB).
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+
+	strings.write_string(&sb, "%PDF-1.5\n")
+	strings.write_string(&sb, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+	obj_body: strings.Builder
+	strings.builder_init(&obj_body, context.temp_allocator)
+	obj_hdr: strings.Builder
+	strings.builder_init(&obj_hdr, context.temp_allocator)
+	n_objs :: 200
+	entries := [2]string{
+		"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 240] >>",
+	}
+	for sidx in 0..<n_objs {
+		obj_num := 2 + sidx
+		txt := entries[sidx] if sidx < 2 else "<< /Foo /Bar /Num 12345 /Str (padding_for_temp_alloc_check) >>"
+		fmt.sbprintf(&obj_hdr, "%d %d ", obj_num, strings.builder_len(obj_body))
+		strings.write_string(&obj_body, txt)
+		strings.write_byte(&obj_body, ' ')
+	}
+	hdr_str := strings.to_string(obj_hdr)
+	plain_stm := strings.concatenate({hdr_str, strings.to_string(obj_body)}, context.temp_allocator)
+	comp_stm := zlib_compress(transmute([]u8)plain_stm, context.temp_allocator)
+	fmt.sbprintf(&sb, "500 0 obj\n<< /Type /ObjStm /N %d /First %d /Filter /FlateDecode /Length %d >>\nstream\n", n_objs, len(hdr_str), len(comp_stm))
+	strings.write_bytes(&sb, comp_stm)
+	strings.write_string(&sb, "\nendstream\nendobj\n")
+	strings.write_string(&sb, "trailer\n<< /Size 501 /Root 1 0 R >>\nstartxref\n999999\n%%EOF\n")
+
+	data := transmute([]u8)strings.to_string(sb)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	doc: pdf.Document
+	err: pdf.Error
+	{
+		context.temp_allocator = mem.tracking_allocator(&track)
+		doc, err = pdf.open_bytes(data)
+	}
+	testing.expect_value(t, err, pdf.Error.None)
+	defer pdf.close(&doc)
+
+	testing.expectf(t, track.peak_memory_allocated < 8192, "ObjStm recovery leaked %d bytes into temp_allocator", track.peak_memory_allocated)
+	testing.expect_value(t, pdf.page_count(&doc), i64(1))
+	p0, p0err := pdf.get_page(&doc, 0)
+	testing.expect_value(t, p0err, pdf.Error.None)
+	testing.expect_value(t, p0.media_box, [4]f64{0, 0, 320, 240})
+	pdf.free_page_info(&p0)
 }
