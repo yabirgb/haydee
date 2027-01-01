@@ -411,7 +411,7 @@ build_balanced_million_pdf :: proc(n_pages: int, objstm_cap: int) -> ([]u8, int)
 
 // Build an infinito-style degenerate deep /Pages chain packed across randomized ObjStms + XRefStm.
 @(private)
-build_infinito_deep_pdf :: proc(n_pages: int, objstm_cap: int) -> ([]u8, int) {
+build_infinito_deep_pdf :: proc(n_pages: int, objstm_cap: int, wrong_count := false) -> ([]u8, int) {
 	est := n_pages * 3 + 128
 	nbuckets := max(1, (n_pages * 2) / max(1, objstm_cap))
 	b: Bench_Pdf_Builder
@@ -446,7 +446,8 @@ build_infinito_deep_pdf :: proc(n_pages: int, objstm_cap: int) -> ([]u8, int) {
 				s = fmt.bprintf(tmp[:], "<< /Type /Pages /Count %d /MediaBox [0 0 612 792] /Rotate 0 /Resources %d 0 R /Kids [%d 0 R %d 0 R] >>", n_pages - k, res, page_id, node_id + 1)
 			}
 		} else if k < n_pages - 1 {
-			s = fmt.bprintf(tmp[:], "<< /Type /Pages /Count %d /Parent %d 0 R /Kids [%d 0 R %d 0 R] >>", n_pages - k, node_id - 1, page_id, node_id + 1)
+			count := n_pages - k + (1 if wrong_count && k == n_pages-2 else 0)
+			s = fmt.bprintf(tmp[:], "<< /Type /Pages /Count %d /Parent %d 0 R /Kids [%d 0 R %d 0 R] >>", count, node_id - 1, page_id, node_id + 1)
 		} else {
 			s = fmt.bprintf(tmp[:], "<< /Type /Pages /Count 1 /Parent %d 0 R /Kids [%d 0 R] >>", node_id - 1, page_id)
 		}
@@ -662,6 +663,7 @@ test_bench_infinito_deep_objstm :: proc(t: ^testing.T) {
 	p0_ms := time.duration_milliseconds(time.tick_since(tp0))
 	testing.expect_value(t, e0, pdf.Error.None)
 	testing.expect(t, p0.has_resources)
+	testing.expect(t, !doc.index_attempted)
 	pdf.free_page_info(&p0)
 
 	tpl := time.tick_now()
@@ -670,6 +672,8 @@ test_bench_infinito_deep_objstm :: proc(t: ^testing.T) {
 	testing.expect_value(t, el, pdf.Error.None)
 	testing.expect_value(t, pl.media_box, [4]f64{0, 0, 612, 792})
 	testing.expect(t, pl.has_resources)
+	testing.expect(t, len(doc.page_index) > 0)
+	testing.expect(t, doc.objstm_bytes <= doc.opts.objstm_cache_bytes)
 	pdf.free_page_info(&pl)
 
 	log.infof(
@@ -946,4 +950,20 @@ test_objstm_pinning_under_tiny_eviction_budget :: proc(t: ^testing.T) {
 	for entry in doc.objstm_cache {
 		testing.expect_value(t, entry.pin_count, 0)
 	}
+}
+
+@(test)
+test_deep_index_rejects_bad_sibling_count :: proc(t: ^testing.T) {
+	data, _ := build_infinito_deep_pdf(600, 100, wrong_count = true)
+	defer delete(data)
+	doc, err := pdf.open_bytes(data)
+	testing.expect_value(t, err, pdf.Error.None)
+	defer pdf.close(&doc)
+	// The requested leaf precedes the malformed subtree. A failed
+	// validation must leave normal forward lookup available.
+	pg, pe := pdf.get_page(&doc, 90)
+	testing.expect_value(t, pe, pdf.Error.None)
+	defer pdf.free_page_info(&pg)
+	testing.expect(t, doc.index_attempted && doc.page_index == nil)
+	testing.expect(t, pg.has_resources)
 }

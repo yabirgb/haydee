@@ -491,6 +491,15 @@ get_page :: proc(doc: ^Document, page_index: i64, allocator := context.allocator
 
 	leaf_ref: Obj_Ref
 	for {
+		// Defer indexing until traversal proves the tree really is deep.
+		// Ordinary balanced trees and first-page opens pay no scanning cost.
+		if power == 64 && steps == 0 && !doc.index_attempted && doc.page_count >= 512 {
+			build_page_links(doc)
+		}
+		if doc.page_index != nil {
+			leaf_ref, inherited = indexed_page(doc, page_index) or_return
+			break
+		}
 		next_ref, next_rem, is_leaf, own_attrs, serr := step_page_tree(doc, cur_ref, cur_rem)
 		if serr != .None {
 			return {}, serr

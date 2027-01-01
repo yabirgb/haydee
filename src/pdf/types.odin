@@ -299,7 +299,7 @@ DEFAULT_OPEN_OPTIONS :: Open_Options{
 	max_stream_unpack   = MAX_STREAM_UNPACK,
 	max_container_depth = MAX_CONTAINER_DEPTH,
 	max_tokens_per_obj  = 1_000_000,
-	objstm_cache_bytes  = 384 * 1024 * 1024,
+	objstm_cache_bytes  = 32 * 1024 * 1024,
 	page_cache_nodes    = 256,
 }
 
@@ -511,7 +511,7 @@ Page_Cache :: struct {
 	clock:       u64,
 }
 
-// Document represents an open PDF document with O(1) index/tree state.
+// Document keeps a bounded page cache and an optional index for deep compressed trees.
 Document :: struct {
 	index_arena:     virtual.Arena,
 	cache_allocator: mem.Allocator,
@@ -530,4 +530,7 @@ Document :: struct {
 	objstm_clock:    u64,
 	objstm_last_idx: int,
 	page_cache:      Page_Cache,
+	index_attempted: bool,
+	page_index:      []Page_Index_Entry,
+	page_ancestors:  [dynamic]Page_Index_Entry,
 }

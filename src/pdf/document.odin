@@ -64,6 +64,8 @@ close :: proc(doc: ^Document) {
 	if doc == nil {
 		return
 	}
+	delete(doc.page_index, doc.cache_allocator)
+	delete(doc.page_ancestors)
 	for entry in doc.objstm_cache {
 		if len(entry.data) > 0 {
 			delete(entry.data, doc.cache_allocator)
