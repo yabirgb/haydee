@@ -915,6 +915,36 @@ exec_single_draw_cmd_soa :: proc(
 				rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 			}
 		}
+		if draw.opaque_repetitions > 1 {
+			// This is the only paint in the root surface. Preserve per-step
+			// f32 rounding until both color and group alpha stop changing.
+			unit := simd.f32x4{f32(gfx.clamp01(eff_color.r)), f32(gfx.clamp01(eff_color.g)), f32(gfx.clamp01(eff_color.b)), 1}
+			w := draw_win.x1-draw_win.x0
+			for y in draw_win.y0..<draw_win.y1 {
+				for x in draw_win.x0..<draw_win.x1 {
+					c := cov_buf[(y-draw_win.y0)*w+x-draw_win.x0]
+					if c <= 0 { continue }
+					idx := y*surf_w+x
+					if c >= 0.999999 {
+						cur_frame.surf.pixels[idx] = transmute(gfx.RGBA_F32)unit
+						cur_frame.surf.group_alpha[idx] = 1
+						continue
+					}
+					pm := unit * simd.f32x4{c,c,c,c}
+					v := cur_frame.surf.pixels[idx]
+					ag := cur_frame.surf.group_alpha[idx]
+					for _ in 0..<draw.opaque_repetitions {
+						next := simd_blend_normal_premul_pixel(v, pm, 1-c)
+						alpha := ag+c-ag*c
+						if next == v && ag == alpha { break }
+						v, ag = next, alpha
+					}
+					cur_frame.surf.pixels[idx] = v
+					cur_frame.surf.group_alpha[idx] = ag
+				}
+			}
+			return
+		}
 		if repeat_count > 1 && !cur_frame.surf.knockout && !alpha_is_shape && draw.blend_mode == .Normal {
 			sparse_strips_from_cov_window(strips, cov_buf, draw_win, cur_clip)
 			sparse_composite_repeated_strips_onto_surf(strips, &cur_frame.surf, cur_frame.win, cur_smask, eff_color, repeat_count)

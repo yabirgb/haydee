@@ -41,6 +41,7 @@ Hot_Cmd_SoA :: struct {
 }
 
 Cold_Draw_Payload :: struct {
+	opaque_repetitions: int, // whole-ledger identical fills, with per-paint rounding
 	path:             Path,
 	rule:             Fill_Rule,
 	stroke_style:     Stroke_Style,

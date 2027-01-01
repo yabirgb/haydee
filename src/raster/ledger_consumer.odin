@@ -2,6 +2,7 @@ package haydee_raster
 
 import "core:mem"
 import "core:mem/virtual"
+import "core:slice"
 import common "../common"
 import gfx "../gfx"
 import ir "../ir"
@@ -514,6 +515,50 @@ prepare_stroke_bounds :: proc(ctx: rawptr, job: int) {
 	}
 }
 
+// A Form invocation introduces q, its bounding clip and Q. When all
+// clips cover the framebuffer and every paint is the same opaque fill,
+// these scopes have no observable effect. Share the geometry so both
+// backends can use their repeated source-over path (including AA edges).
+@(private)
+compact_repeated_fills :: proc(h: ^Hot_Cmd_SoA, cold: ^Cold_Cmd_Payloads, width, height: int) {
+	first, count := -1, 0
+	for i in 0..<h.count {
+		bb := h.bboxes[i]
+		#partial switch h.kinds[i] {
+		case .Save_State, .Restore_State:
+		case .Clip_Path:
+			if !hot_flag_has(h.flags[i], .Is_Rect) ||
+			   !(bb.x0 <= 0 && bb.y0 <= 0 && bb.x1 >= f64(width) && bb.y1 >= f64(height)) { return }
+		case .Fill_Path:
+			if h.flags[i] != 0 || bb.x1-bb.x0 < 1.5 || bb.y1-bb.y0 < 1.5 { return }
+			d := &cold.draws[h.payload_ids[i]]
+			if first < 0 {
+				if d.color.a != 1 || d.blend_mode != .Normal { return }
+				first = i
+			} else {
+				prev := &cold.draws[h.payload_ids[first]]
+				if h.ctm_ids[i] != h.ctm_ids[first] || bb != h.bboxes[first] ||
+				   prev.color != d.color || prev.blend_mode != d.blend_mode ||
+				   prev.rule != d.rule || prev.flatness != d.flatness ||
+				   !slice.equal(prev.path.verbs, d.path.verbs) ||
+				   !slice.equal(prev.path.points, d.path.points) { return }
+			}
+			count += 1
+		case:
+			return
+		}
+	}
+	if count < SHORTCUT_MIN_PLAN_CMDS { return }
+	cold.draws[h.payload_ids[first]].opaque_repetitions = count
+	h.count = 1
+	h.kinds = h.kinds[first:first+1]
+	h.bboxes = h.bboxes[first:first+1]
+	h.flags = h.flags[first:first+1]
+	h.clip_layer_ids = h.clip_layer_ids[first:first+1]
+	h.ctm_ids = h.ctm_ids[first:first+1]
+	h.payload_ids = h.payload_ids[first:first+1]
+}
+
 // render_ledger_parallel consumes an IR Display_Ledger directly via Hot_Cmd_SoA + Cold_Cmd_Payloads
 // without creating an intermediate []Render_Cmd AoS array.
 render_ledger_parallel :: proc(
@@ -538,6 +583,7 @@ render_ledger_parallel :: proc(
 	defer virtual.arena_destroy(&arena)
 
 	hot, cold := ledger_to_soa(ledger, virtual.arena_allocator(&arena))
+	compact_repeated_fills(&hot, &cold, fb.width, fb.height)
 	if hot.count == 0 {
 		empty_hot := Hot_Cmd_SoA{}
 		empty_cold := Cold_Cmd_Payloads{}

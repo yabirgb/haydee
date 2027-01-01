@@ -637,6 +637,34 @@ exec_single_draw_cmd_rgba8 :: proc(
 			}
 			rasterize_band_edges_window(edges^[:], draw.rule, band_w, band_h, draw_win.x0, draw_win.y0, draw_win.x1, draw_win.y1, scratch, cov_buf, 1.0)
 		}
+		if draw.opaque_repetitions > 1 {
+			// Preserve the regular RGBA8 rounding at each paint. A fixed
+			// point stays fixed for every remaining copy of this fill.
+			sr := u32(gfx.clamp01(draw.color.r)*255 + 0.5)
+			sg := u32(gfx.clamp01(draw.color.g)*255 + 0.5)
+			sb := u32(gfx.clamp01(draw.color.b)*255 + 0.5)
+			w := draw_win.x1-draw_win.x0
+			for y in draw_win.y0..<draw_win.y1 {
+				row := ([^]u32)(raw_data(fb.pixels[(band_y0_i+y)*fb.stride:]))
+				for x in draw_win.x0..<draw_win.x1 {
+					c := cov_buf[(y-draw_win.y0)*w+x-draw_win.x0]
+					if c <= 0 { continue }
+					alpha := u32(c*255 + 0.5)
+					if alpha >= 255 {
+						row[x] = pack_opaque_rgba8(draw.color.r, draw.color.g, draw.color.b)
+						continue
+					}
+					v := row[x]
+					for _ in 0..<draw.opaque_repetitions {
+						next := blend_rgba8_over_opaque(v, sr, sg, sb, alpha)
+						if next == v { break }
+						v = next
+					}
+					row[x] = v
+				}
+			}
+			return
+		}
 		composite_cov_window_rgba8(fb, band_y0_i, cov_buf, draw_win, cur_clip, draw.color, repeat_count, seam)
 
 	case .Stroke_Path:

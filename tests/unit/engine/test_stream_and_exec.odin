@@ -391,3 +391,43 @@ test_dot_run_order_and_fallback :: proc(t: ^testing.T) {
 	testing.expect(t, string(frames[0].pixels) == string(frames[1].pixels))
 	testing.expect_value(t, px_rgba(&frames[0], 10, 40), [4]u8{0, 255, 0, 255})
 }
+
+@(test)
+test_repeated_scoped_fills_preserve_clip_and_color :: proc(t: ^testing.T) {
+	reference: [32*32*4]u8
+	for pass in 0..<8 {
+		variation := pass%4
+		b: Test_Pdf_Builder
+		builder_init(&b)
+		defer builder_destroy(&b)
+		sb: strings.Builder
+		strings.builder_init(&sb)
+		defer strings.builder_destroy(&sb)
+		for i in 0..<12 {
+			clip := "0 0 16 32" if variation == 1 && i == 11 else "0 0 32 32"
+			color := "0 0 1" if (variation == 1 || variation == 2) && i == 11 else "1 0 0"
+			// An explicit close on one copy forces the general path without changing the fill.
+			close := "h" if variation == 3 && i == 11 else ""
+			strings.write_string(&sb, fmt.tprintf("q %s re W n %s rg 0 0 m 0 32 32 32 32 0 c %s f Q\n", clip, color, close))
+		}
+		id := builder_add_stream(&b, "", transmute([]u8)strings.to_string(sb))
+		data := build_single_page_pdf(&b, "[0 0 32 32]", "", fmt.tprintf("%d 0 R", id))
+		defer delete(data)
+		doc, oe := pdf.open_bytes(data)
+		testing.expect_value(t, oe, pdf.Error.None)
+		defer pdf.close(&doc)
+		fb: raster.Framebuffer
+		opts := engine.DEFAULT_RENDER_OPTIONS
+		opts.width_px, opts.height_px = 32, 32
+		if pass >= 4 { opts.clear_color.a = 0 } // exercise the floating-point surface
+		_, err := engine.render_page_index(&doc, 0, &fb, opts)
+		testing.expect_value(t, err, engine.Engine_Error.None)
+		defer raster.framebuffer_destroy(&fb)
+		if variation == 0 { copy(reference[:], fb.pixels) }
+		if variation == 3 { testing.expect(t, string(reference[:]) == string(fb.pixels)) }
+		red, blue := [4]u8{255, 0, 0, 255}, [4]u8{0, 0, 255, 255}
+		testing.expect_value(t, px_rgba(&fb, 8, 24), blue if variation == 1 || variation == 2 else red)
+		testing.expect_value(t, px_rgba(&fb, 24, 24), blue if variation == 2 else red)
+		testing.expect_value(t, px_rgba(&fb, 16, 2)[3], u8(255) if pass < 4 else u8(0))
+	}
+}
