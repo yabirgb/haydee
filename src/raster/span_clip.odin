@@ -614,7 +614,7 @@ band_clip_apply_edges :: proc(
 	// Exact geometric fast path: if no edge enters the open active clip bbox (bx0,bx1)x(by0,by1),
 	// the winding number is constant across the entire active clip region.
 	enters_active := false
-	for e in edges {
+	#no_bounds_check for e in edges {
 		if e.y1 <= by0 || e.y0 >= by1 {
 			continue
 		}
@@ -629,6 +629,11 @@ band_clip_apply_edges :: proc(
 		dy := e.y1 - e.y0
 		if dy <= 0.0 {
 			continue
+		}
+		// Division-free fast accept when edge bbox overlaps inside horizontally.
+		if ex0 > bx0 && ex1 < bx1 {
+			enters_active = true
+			break
 		}
 		inv_dy := 1.0 / dy
 		dx := e.x1 - e.x0
@@ -702,6 +707,26 @@ band_clip_apply_edges :: proc(
 	prep_dyn: [dynamic]Row_Edge_Prep
 	defer if cap(prep_dyn) > 0 { delete(prep_dyn) }
 
+	// Precompute per-edge slope ONCE per clip instead of re-dividing (x1-x0)/dy on every row.
+	n_edges := len(edges)
+	slopes_stack: [128]f64 = ---
+	slopes_dyn: []f64
+	slopes_heap := false
+	slopes: []f64
+	if n_edges <= len(slopes_stack) {
+		slopes = slopes_stack[:n_edges]
+	} else {
+		slopes_dyn = make([]f64, n_edges, context.temp_allocator)
+		slopes = slopes_dyn
+		slopes_heap = true
+	}
+	defer if slopes_heap { delete(slopes_dyn, context.temp_allocator) }
+	#no_bounds_check for ei in 0..<n_edges {
+		e := edges[ei]
+		dy := e.y1 - e.y0
+		slopes[ei] = (e.x1 - e.x0) / dy if dy > 0.0 else 0.0
+	}
+
 	any_nonempty := false
 	for row in r_lo..<r_hi {
 		cur_row := band_clip_active_row(cs, row)
@@ -724,11 +749,12 @@ band_clip_apply_edges :: proc(
 		// Collect edges overlapping [row_y0, row_y1):
 		// - Edges strictly left of px_lo accumulate directly into w_left_sr[sr]
 		// - Edges strictly right of px_hi are discarded immediately
-		// - Only active edges inside (px_lo, px_hi) are prepared with precomputed x_step (zero div per subrow!)
+		// - Only active edges inside (px_lo, px_hi) are prepared with precomputed x_step (zero div per row/subrow!)
 		w_left_sr: [8]int
 		n_prep := 0
 		use_prep_dyn := false
-		#no_bounds_check for e in edges {
+		#no_bounds_check for ei in 0..<n_edges {
+			e := edges[ei]
 			if e.y0 >= row_y1 || e.y1 <= row_y0 {
 				continue
 			}
@@ -739,19 +765,24 @@ band_clip_apply_edges :: proc(
 			ex_max := max(e.x0, e.x1)
 			if ex_max <= px_lo_f {
 				d := int(e.dir)
-				for sr in 0..<8 {
-					yc := row_y0 + (f64(sr) + 0.5) * 0.125
-					if e.y0 <= yc && yc < e.y1 {
+				if e.y0 <= row_y0 && e.y1 >= row_y1 {
+					for sr in 0..<8 {
 						w_left_sr[sr] += d
+					}
+				} else {
+					for sr in 0..<8 {
+						yc := row_y0 + (f64(sr) + 0.5) * 0.125
+						if e.y0 <= yc && yc < e.y1 {
+							w_left_sr[sr] += d
+						}
 					}
 				}
 				continue
 			}
-			dy := e.y1 - e.y0
-			if dy <= 0.0 {
+			if e.y1 <= e.y0 {
 				continue
 			}
-			slope := (e.x1 - e.x0) / dy
+			slope := slopes[ei]
 			ep := Row_Edge_Prep{
 				y0     = e.y0,
 				y1     = e.y1,

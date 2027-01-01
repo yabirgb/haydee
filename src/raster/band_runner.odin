@@ -135,12 +135,23 @@ is_axis_aligned_rect_path :: proc(path: Path, ctm: gfx.Matrix_2D) -> (r: gfx.Rec
 	if abs(ctm.b) > 1e-12 || abs(ctm.c) > 1e-12 {
 		return {}, false
 	}
-	if len(path.verbs) != 5 || len(path.points) != 4 {
+	nv := len(path.verbs)
+	np := len(path.points)
+	if np < 4 || path.verbs[0] != .Move_To || path.verbs[1] != .Line_To ||
+	   path.verbs[2] != .Line_To || path.verbs[3] != .Line_To {
 		return {}, false
 	}
-	if path.verbs[0] != .Move_To || path.verbs[1] != .Line_To ||
-	   path.verbs[2] != .Line_To || path.verbs[3] != .Line_To ||
-	   path.verbs[4] != .Close {
+	// Accept implicit close (f/f*/W per ISO 32000-1 §8.5.3.3), explicit Close (h/re),
+	// or explicit closing Line_To back to p0.
+	if nv == 4 && np == 4 {
+	} else if nv == 5 && np == 4 && path.verbs[4] == .Close {
+	} else if nv == 5 && np == 5 && path.verbs[4] == .Line_To &&
+	          abs(path.points[4].x - path.points[0].x) <= 1e-12 &&
+	          abs(path.points[4].y - path.points[0].y) <= 1e-12 {
+	} else if nv == 6 && np == 5 && path.verbs[4] == .Line_To && path.verbs[5] == .Close &&
+	          abs(path.points[4].x - path.points[0].x) <= 1e-12 &&
+	          abs(path.points[4].y - path.points[0].y) <= 1e-12 {
+	} else {
 		return {}, false
 	}
 	p0 := gfx.matrix_transform_point(ctm, path.points[0])
