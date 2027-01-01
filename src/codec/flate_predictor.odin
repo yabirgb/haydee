@@ -7,7 +7,6 @@ import "core:bytes"
 import "core:compress"
 import "core:compress/deflate"
 import "core:io"
-import "core:mem"
 import "core:os"
 import "core:simd"
 
@@ -994,10 +993,4 @@ unfilter_tiff2_rows :: proc(
 		_unfilter_tiff2_row(dst[r * row_bytes:][:row_bytes], columns, colors, bits_per_component)
 	}
 	return len(src), .None
-}
-
-// Keep unused mem import away if not referenced elsewhere:
-@(private="file")
-_keep_mem :: proc "contextless" (b: []u8) {
-	mem.zero_slice(b)
 }

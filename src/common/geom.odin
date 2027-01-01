@@ -178,9 +178,15 @@ rect_translate :: #force_inline proc "contextless" (r: Rect, dx, dy: f64) -> Rec
 }
 
 // Transforms the four corners of `r` by `m` and returns the enclosing axis-aligned rectangle.
+// Zero-area finite rects (horizontal/vertical lines or points) remain valid when `allow_degenerate` is true
+// (needed before adding stroke margin); otherwise empty rects collapse to `RECT_EMPTY`.
 @(require_results)
-rect_transform :: proc "contextless" (m: Matrix, r: Rect) -> Rect {
-	if rect_is_empty(r) || !mat_is_finite(m) {
+rect_transform_bounds :: proc "contextless" (m: Matrix, r: Rect, allow_degenerate := false) -> Rect {
+	if !mat_is_finite(m) || math.is_nan(r.x0) || math.is_nan(r.y0) || math.is_nan(r.x1) || math.is_nan(r.y1) {
+		return RECT_EMPTY
+	}
+	empty := (r.x1 < r.x0 || r.y1 < r.y0) if allow_degenerate else rect_is_empty(r)
+	if empty {
 		return RECT_EMPTY
 	}
 	p0 := mat_transform_point(m, Vec2{r.x0, r.y0})
@@ -197,6 +203,11 @@ rect_transform :: proc "contextless" (m: Matrix, r: Rect) -> Rect {
 		return RECT_EMPTY
 	}
 	return res
+}
+
+@(require_results)
+rect_transform :: proc "contextless" (m: Matrix, r: Rect) -> Rect {
+	return rect_transform_bounds(m, r, allow_degenerate = false)
 }
 
 @(require_results)

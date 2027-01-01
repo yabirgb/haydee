@@ -5087,16 +5087,7 @@ emit_ir_path_draw :: proc(
 		path_rect = common.Rect{pbb.x0, pbb.y0, pbb.x1, pbb.y1}
 		if len(eng.active_patterns) == 0 && eng.group_depth == 0 &&
 		   pbb.x0 <= pbb.x1 && pbb.y0 <= pbb.y1 {
-			c0 := gfx.matrix_transform_point(ctm, gfx.Vec2{pbb.x0, pbb.y0})
-			c1 := gfx.matrix_transform_point(ctm, gfx.Vec2{pbb.x1, pbb.y0})
-			c2 := gfx.matrix_transform_point(ctm, gfx.Vec2{pbb.x1, pbb.y1})
-			c3 := gfx.matrix_transform_point(ctm, gfx.Vec2{pbb.x0, pbb.y1})
-			dev_bb = common.Rect{
-				x0 = min(min(c0.x, c1.x), min(c2.x, c3.x)),
-				y0 = min(min(c0.y, c1.y), min(c2.y, c3.y)),
-				x1 = max(max(c0.x, c1.x), max(c2.x, c3.x)),
-				y1 = max(max(c0.y, c1.y), max(c2.y, c3.y)),
-			}
+			dev_bb = common.rect_transform_bounds(m_ir, path_rect, allow_degenerate = true)
 			have_dev_bb = true
 			test_bb := dev_bb
 			if kind == .Path_Stroke {
@@ -5148,23 +5139,7 @@ emit_ir_path_draw :: proc(
 		return
 	}
 	if !have_dev_bb {
-		if path_rect.x0 <= path_rect.x1 && path_rect.y0 <= path_rect.y1 && common.mat_is_finite(m_ir) {
-			p0 := common.mat_transform_point(m_ir, common.Vec2{path_rect.x0, path_rect.y0})
-			p1 := common.mat_transform_point(m_ir, common.Vec2{path_rect.x1, path_rect.y0})
-			p2 := common.mat_transform_point(m_ir, common.Vec2{path_rect.x1, path_rect.y1})
-			p3 := common.mat_transform_point(m_ir, common.Vec2{path_rect.x0, path_rect.y1})
-			dev_bb = common.Rect{
-				x0 = min(min(p0.x, p1.x), min(p2.x, p3.x)),
-				y0 = min(min(p0.y, p1.y), min(p2.y, p3.y)),
-				x1 = max(max(p0.x, p1.x), max(p2.x, p3.x)),
-				y1 = max(max(p0.y, p1.y), max(p2.y, p3.y)),
-			}
-			if math.is_nan(dev_bb.x0) || math.is_nan(dev_bb.y0) || math.is_nan(dev_bb.x1) || math.is_nan(dev_bb.y1) {
-				dev_bb = common.RECT_EMPTY
-			}
-		} else {
-			dev_bb = common.RECT_EMPTY
-		}
+		dev_bb = common.rect_transform_bounds(m_ir, path_rect, allow_degenerate = true)
 	}
 	if kind == .Path_Stroke || kind == .Path_Fill_Stroke {
 		scale := gfx.matrix_max_scale(ctm)

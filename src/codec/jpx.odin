@@ -165,11 +165,6 @@ _jp2_info_destroy :: proc(info: ^_JP2_Container_Info, alloc: runtime.Allocator) 
 }
 
 @(private="file")
-_jp2_tag :: proc "contextless" (s: string) -> u32 {
-	return (u32(s[0]) << 24) | (u32(s[1]) << 16) | (u32(s[2]) << 8) | u32(s[3])
-}
-
-@(private="file")
 _jp2_parse_boxes :: proc(src: []u8, alloc: runtime.Allocator) -> (info: _JP2_Container_Info, err: Error) {
 	defer if err != .None {
 		_jp2_info_destroy(&info, alloc)

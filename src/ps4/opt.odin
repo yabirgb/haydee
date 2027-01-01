@@ -57,17 +57,6 @@ resolve_fn_aliases :: proc(fn: ^Compiled_Function, vregs: []VReg_Info) {
 }
 
 @(private)
-is_exact_pow2_f64 :: proc(v: f64) -> bool {
-	if !ps_is_finite(v) || v == 0.0 {
-		return false
-	}
-	bits := transmute(u64)math.abs(v)
-	mant := bits & 0x000F_FFFF_FFFF_FFFF
-	exp := (bits >> 52) & 0x7FF
-	return mant == 0 && exp > 0 && exp < 0x7FF
-}
-
-@(private)
 is_exact_pow2_i32 :: proc(v: i32) -> (k: i32, ok: bool) {
 	if v <= 0 {
 		return 0, false
