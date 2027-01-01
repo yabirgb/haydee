@@ -173,6 +173,187 @@ Exec_Layer :: struct {
 }
 
 @(private)
+Pending_Clip_Fill :: struct {
+	active:        bool,
+	was_unclipped: bool,
+	color:         gfx.RGBA_F64,
+	win:           Surf_Window,
+	band_w:        int,
+	band_h:        int,
+	row_lens:      []i32,
+	row_offs:      []i32,
+	spans:         [dynamic]Clip_Span,
+	surf_ptr:      ^Band_Surface,
+}
+
+@(private)
+pending_clip_fill_save :: proc(pf: ^Pending_Clip_Fill, surf: ^Band_Surface, cs: ^Band_Clip_State, win: Surf_Window, color: gfx.RGBA_F64) {
+	pf.active = true
+	pf.surf_ptr = surf
+	pf.color = color
+	pf.win = win
+	clear(&pf.spans)
+	if cs == nil || cs.kind == .Unclipped {
+		pf.was_unclipped = true
+		return
+	}
+	pf.was_unclipped = false
+	if cs.has_exact_rect {
+		band_clip_rasterize_exact_rect_to_spans(cs)
+	}
+	if cs.kind == .Empty {
+		pf.active = false
+		return
+	}
+	for r in 0..<pf.band_h {
+		pf.row_offs[r] = i32(len(pf.spans))
+		if r < win.y0 || r >= win.y1 {
+			pf.row_lens[r] = 0
+			continue
+		}
+		row := band_clip_active_row(cs, r)
+		cnt: i32 = 0
+		for sp in row {
+			append(&pf.spans, sp)
+			cnt += 1
+		}
+		pf.row_lens[r] = cnt
+	}
+}
+
+@(private)
+pending_clip_fill_flush :: proc(pf: ^Pending_Clip_Fill, cover_clip: ^Band_Clip_State) {
+	if !pf.active || pf.surf_ptr == nil {
+		pf.active = false
+		return
+	}
+	pf.active = false
+	surf := pf.surf_ptr
+	sr := f32(gfx.clamp01(pf.color.r))
+	sg := f32(gfx.clamp01(pf.color.g))
+	sb := f32(gfx.clamp01(pf.color.b))
+	w := pf.band_w
+	win := pf.win
+	cov_has_exact := cover_clip != nil && cover_clip.kind == .Masked && cover_clip.has_exact_rect
+	cov_masked := cover_clip != nil && cover_clip.kind == .Masked && !cover_clip.has_exact_rect
+	cov_unclipped := cover_clip != nil && cover_clip.kind == .Unclipped
+	if cov_unclipped {
+		return
+	}
+
+	for r in win.y0..<win.y1 {
+		if r < 0 || r >= pf.band_h {
+			continue
+		}
+		single_sp: [1]Clip_Span
+		pf_row: []Clip_Span
+		if pf.was_unclipped {
+			single_sp[0] = Clip_Span{i32(win.x0), i32(win.x1), CLIP_MASK_FULL}
+			pf_row = single_sp[:]
+		} else {
+			off := int(pf.row_offs[r])
+			ln := int(pf.row_lens[r])
+			if ln <= 0 {
+				continue
+			}
+			pf_row = pf.spans[off : off + ln]
+		}
+
+		cov_exact_sp: [1]Clip_Span
+		cov_row: []Clip_Span
+		if cov_masked {
+			cov_row = band_clip_active_row(cover_clip, r)
+		} else if cov_has_exact {
+			er := cover_clip.exact_rect
+			if f64(r) >= er.y0 && f64(r + 1) <= er.y1 {
+				cx0 := int(math.ceil(er.x0))
+				cx1 := int(math.floor(er.x1))
+				if cx1 > cx0 {
+					cov_exact_sp[0] = Clip_Span{i32(cx0), i32(cx1), CLIP_MASK_FULL}
+					cov_row = cov_exact_sp[:]
+				}
+			}
+		}
+
+		row_base := r * w
+		ci := 0
+		for sp in pf_row {
+			sx0 := max(int(sp.x0), win.x0)
+			sx1 := min(int(sp.x1), win.x1)
+			if sx1 <= sx0 || sp.mask == 0 {
+				continue
+			}
+			cov := clip_mask_coverage(sp.mask)
+			cur_x := sx0
+			for ci < len(cov_row) {
+				csp := cov_row[ci]
+				if int(csp.x1) <= cur_x {
+					ci += 1
+					continue
+				}
+				if int(csp.x0) >= sx1 {
+					break
+				}
+				if csp.mask != CLIP_MASK_FULL {
+					ci += 1
+					continue
+				}
+				gap_end := min(int(csp.x0), sx1)
+				if gap_end > cur_x {
+					if cov >= 1.0 - 1e-6 {
+						#no_bounds_check for x in cur_x..<gap_end {
+							idx := row_base + x
+							surf.pixels[idx] = {sr, sg, sb, 1.0}
+							surf.group_alpha[idx] = 1.0
+						}
+					} else {
+						inv := 1.0 - cov
+						#no_bounds_check for x in cur_x..<gap_end {
+							idx := row_base + x
+							d := surf.pixels[idx]
+							surf.pixels[idx] = {
+								sr * cov + d.r * inv,
+								sg * cov + d.g * inv,
+								sb * cov + d.b * inv,
+								cov + d.a * inv,
+							}
+							surf.group_alpha[idx] = cov + surf.group_alpha[idx] * inv
+						}
+					}
+				}
+				cur_x = max(cur_x, int(csp.x1))
+				if cur_x >= sx1 {
+					break
+				}
+				ci += 1
+			}
+			if cur_x < sx1 {
+				if cov >= 1.0 - 1e-6 {
+					#no_bounds_check for x in cur_x..<sx1 {
+						idx := row_base + x
+						surf.pixels[idx] = {sr, sg, sb, 1.0}
+						surf.group_alpha[idx] = 1.0
+					}
+				} else {
+					inv := 1.0 - cov
+					#no_bounds_check for x in cur_x..<sx1 {
+						idx := row_base + x
+						d := surf.pixels[idx]
+						surf.pixels[idx] = {
+							sr * cov + d.r * inv,
+							sg * cov + d.g * inv,
+							sb * cov + d.b * inv,
+							cov + d.a * inv,
+						}
+						surf.group_alpha[idx] = cov + surf.group_alpha[idx] * inv
+					}
+				}
+			}
+		}
+	}
+}
+
+@(private)
 clip_intersect_surf_window :: proc(win: Surf_Window, clip: ^Band_Clip_State) -> Surf_Window {
 	if clip == nil || clip.kind == .Unclipped {
 		return win
@@ -1103,6 +1284,14 @@ exec_cmds_onto_surface_soa :: proc(
 	            parent_ctm.a == 1 && parent_ctm.b == 0 && parent_ctm.c == 0 &&
 	            parent_ctm.d == 1 && parent_ctm.e == 0 && parent_ctm.f == 0
 
+	pending_fill := Pending_Clip_Fill{
+		band_w   = band_w,
+		band_h   = band_h,
+		row_lens = make([]i32, band_h, alloc),
+		row_offs = make([]i32, band_h, alloc),
+		spans    = make([dynamic]Clip_Span, 0, 128, alloc),
+	}
+
 	kinds := hot.kinds
 	flags := hot.flags
 	bboxes := hot.bboxes
@@ -1124,6 +1313,9 @@ exec_cmds_onto_surface_soa :: proc(
 
 		// Fast path: execute pruned pure-draw BVH run scanning ONLY Hot_Cmd_SoA
 		if use_plan && plan.run_by_cmd[cmd_idx] >= 0 {
+			if pending_fill.active {
+				pending_clip_fill_flush(&pending_fill, nil)
+			}
 			run_idx := int(plan.run_by_cmd[cmd_idx])
 			cur := &layers[len(layers) - 1]
 			cur_frame := &cur.surf_stack[len(cur.surf_stack) - 1]
@@ -1186,6 +1378,10 @@ exec_cmds_onto_surface_soa :: proc(
 		cur_clip := cur.clip_state
 		f := flags[cmd_idx]
 		pid := pids[cmd_idx]
+
+		if pending_fill.active && kind != .Save_State && kind != .Clip_Path && kind != .Fill_Path {
+			pending_clip_fill_flush(&pending_fill, nil)
+		}
 
 		switch kind {
 		case .Save_State:
@@ -1372,12 +1568,30 @@ exec_cmds_onto_surface_soa :: proc(
 				cmd_idx += 1
 				continue
 			}
+			r := bboxes[cmd_idx]
 			if hot_flag_has(f, .Is_Rect) {
-				r := bboxes[cmd_idx]
 				band_clip_apply_rect(cur_clip, r.x0, r.y0 - band_y0, r.x1, r.y1 - band_y0)
 				virtual.arena_temp_end(cmd_tmp)
 				cmd_idx += 1
 				continue
+			}
+			// Fast bbox reject before flattening clip path into band edges.
+			by0_rel := r.y0 - band_y0
+			by1_rel := r.y1 - band_y0
+			if r.x1 <= 0.0 || r.x0 >= f64(band_w) || by1_rel <= 0.0 || by0_rel >= f64(band_h) {
+				band_clip_set_empty(cur_clip)
+				virtual.arena_temp_end(cmd_tmp)
+				cmd_idx += 1
+				continue
+			}
+			if cur_clip.kind == .Masked {
+				bx0, by0, bx1, by1, ok_bb := band_clip_active_bbox(cur_clip)
+				if !ok_bb || r.x1 <= bx0 || r.x0 >= bx1 || by1_rel <= by0 || by0_rel >= by1 {
+					band_clip_set_empty(cur_clip)
+					virtual.arena_temp_end(cmd_tmp)
+					cmd_idx += 1
+					continue
+				}
 			}
 			draw := &cold.draws[pid]
 			eff_ctm := cold.ctms[cids[cmd_idx]]
@@ -1387,6 +1601,39 @@ exec_cmds_onto_surface_soa :: proc(
 			band_clip_apply_edges(cur_clip, edges[:], draw.rule)
 
 		case .Fill_Path, .Stroke_Path, .Fill_Shading, .Fill_Pattern:
+			if kind == .Fill_Path &&
+			   hot_flag_has(f, .Is_Opaque_Rect) &&
+			   !cur_frame.surf.knockout &&
+			   !cur_frame.surf.track_shape &&
+			   !hot_flag_has(f, .Alpha_Is_Shape) &&
+			   cur_frame.win.x0 == 0 && cur_frame.win.y0 == 0 &&
+			   cur_frame.win.x1 == band_w && cur_frame.win.y1 == band_h &&
+			   len(cur_frame.surf.pixels) == band_w * band_h &&
+			   (cur.active_smask_ref == nil || (cur.active_smask_ref.const_only && cur.active_smask_ref.outside_val >= 0.999999)) &&
+			   cur_clip.kind != .Empty {
+				draw := &cold.draws[pid]
+				if draw.blend_mode == .Normal && draw.color.a >= 1.0 - 1e-6 {
+					active_win := clip_intersect_surf_window(cur_frame.win, cur_clip)
+					dev_bb := bboxes[cmd_idx]
+					if !surf_window_empty(active_win) &&
+					   dev_bb.x0 <= f64(active_win.x0) &&
+					   dev_bb.y0 <= f64(band_y0_i + active_win.y0) &&
+					   dev_bb.x1 >= f64(active_win.x1) &&
+					   dev_bb.y1 >= f64(band_y0_i + active_win.y1) {
+						subpixel_conflate_flush(&conflate, &cur_frame.surf, cur_frame.win)
+						if pending_fill.active {
+							pending_clip_fill_flush(&pending_fill, cur_clip)
+						}
+						pending_clip_fill_save(&pending_fill, &cur_frame.surf, cur_clip, active_win, draw.color)
+						virtual.arena_temp_end(cmd_tmp)
+						cmd_idx += 1
+						continue
+					}
+				}
+			}
+			if pending_fill.active {
+				pending_clip_fill_flush(&pending_fill, nil)
+			}
 			exec_single_draw_cmd_soa(
 				hot,
 				cold,
@@ -1417,6 +1664,10 @@ exec_cmds_onto_surface_soa :: proc(
 
 		virtual.arena_temp_end(cmd_tmp)
 		cmd_idx += 1
+	}
+
+	if pending_fill.active {
+		pending_clip_fill_flush(&pending_fill, nil)
 	}
 
 	if len(layers) > 0 {

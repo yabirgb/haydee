@@ -860,16 +860,32 @@ render_single_band_rgba8 :: proc(
 			band_clip_restore(&cur_clip)
 		case .Clip_Path:
 			if cur_clip.kind != .Empty {
+				r := bboxes[cmd_idx]
 				if hot_flag_has(flags[cmd_idx], .Is_Rect) {
-					r := bboxes[cmd_idx]
 					band_clip_apply_rect(&cur_clip, r.x0, r.y0 - by0, r.x1, r.y1 - by0)
 				} else {
-					draw := &cold.draws[pids[cmd_idx]]
-					eff_ctm := cold.ctms[cids[cmd_idx]]
-					clear(&edges)
-					flatness := draw.flatness if draw.flatness > 0.0 else 1.0
-					flatten_path_to_band_edges(&edges, draw.path, eff_ctm, 0.0, by0, band_w, band_h, flatness)
-					band_clip_apply_edges(&cur_clip, edges[:], draw.rule)
+					by0_rel := r.y0 - by0
+					by1_rel := r.y1 - by0
+					if r.x1 <= 0.0 || r.x0 >= f64(band_w) || by1_rel <= 0.0 || by0_rel >= f64(band_h) {
+						band_clip_set_empty(&cur_clip)
+					} else {
+						skip := false
+						if cur_clip.kind == .Masked {
+							bx0, act_by0, bx1, act_by1, ok_bb := band_clip_active_bbox(&cur_clip)
+							if !ok_bb || r.x1 <= bx0 || r.x0 >= bx1 || by1_rel <= act_by0 || by0_rel >= act_by1 {
+								band_clip_set_empty(&cur_clip)
+								skip = true
+							}
+						}
+						if !skip {
+							draw := &cold.draws[pids[cmd_idx]]
+							eff_ctm := cold.ctms[cids[cmd_idx]]
+							clear(&edges)
+							flatness := draw.flatness if draw.flatness > 0.0 else 1.0
+							flatten_path_to_band_edges(&edges, draw.path, eff_ctm, 0.0, by0, band_w, band_h, flatness)
+							band_clip_apply_edges(&cur_clip, edges[:], draw.rule)
+						}
+					}
 				}
 			}
 		case .Fill_Path, .Stroke_Path, .Fill_Shading:

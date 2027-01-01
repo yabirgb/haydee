@@ -62,6 +62,7 @@ Band_Clip_State :: struct {
 	scratch_row:       []Clip_Span,
 	scratch_masks:     []u64,
 	scratch_crossings: [dynamic]Clip_Crossing,
+	scratch_row_edges: [dynamic]Band_Edge,
 
 	// Save/Restore stack for q/Q
 	save_stack:        [dynamic]Clip_Snapshot,
@@ -82,6 +83,7 @@ band_clip_init :: proc(cs: ^Band_Clip_State, band_w, band_h: int, allocator := c
 	cs.snapshot_spans = make([dynamic]Clip_Span, 0, 64, allocator)
 	cs.snapshot_lens = make([dynamic]i32, 0, 64, allocator)
 	cs.scratch_crossings = make([dynamic]Clip_Crossing, 0, 128, allocator)
+	cs.scratch_row_edges = make([dynamic]Band_Edge, 0, 0, allocator)
 }
 
 band_clip_destroy :: proc(cs: ^Band_Clip_State) {
@@ -94,6 +96,7 @@ band_clip_destroy :: proc(cs: ^Band_Clip_State) {
 	delete(cs.scratch_row, cs.allocator)
 	delete(cs.scratch_masks, cs.allocator)
 	delete(cs.scratch_crossings)
+	delete(cs.scratch_row_edges)
 	delete(cs.save_stack)
 	delete(cs.snapshot_spans)
 	delete(cs.snapshot_lens)
@@ -293,20 +296,17 @@ band_clip_init_full_row :: proc(cs: ^Band_Clip_State) {
 @(private)
 subrow_x_mask :: #force_inline proc "contextless" (px: int, ix0, ix1: f64, subrow: int) -> u64 {
 	fx0 := f64(px)
-	fx1 := fx0 + 1.0
-	cx0 := max(ix0, fx0)
-	cx1 := min(ix1, fx1)
+	cx0 := max(ix0, fx0) - fx0
+	cx1 := min(ix1, fx0 + 1.0) - fx0
 	if cx1 <= cx0 {
 		return 0
 	}
-	bits: u64 = 0
-	for sx in 0..<8 {
-		sub_cx := fx0 + (f64(sx) + 0.5) * 0.125
-		if sub_cx >= cx0 && sub_cx < cx1 {
-			bits |= u64(1) << u64(subrow * 8 + sx)
-		}
+	s0 := clamp(int(math.ceil(cx0 * 8.0 - 0.5)), 0, 8)
+	s1 := clamp(int(math.ceil(cx1 * 8.0 - 0.5)), 0, 8)
+	if s1 <= s0 {
+		return 0
 	}
-	return bits
+	return (((u64(1) << u64(s1)) - (u64(1) << u64(s0)))) << u64(subrow * 8)
 }
 
 @(private)
@@ -455,13 +455,18 @@ band_clip_apply_rect_spans :: proc(cs: ^Band_Clip_State, x0, y0, x1, y1: f64) {
 		return
 	}
 
-	for row in 0..<cs.band_h {
+	r_lo := clamp(int(math.floor(y0)), 0, cs.band_h)
+	r_hi := clamp(int(math.ceil(y1)), 0, cs.band_h)
+	if r_lo > 0 {
+		mem.zero_slice(cs.row_lens[:r_lo])
+	}
+	if r_hi < cs.band_h {
+		mem.zero_slice(cs.row_lens[r_hi:])
+	}
+
+	for row in r_lo..<r_hi {
 		row_y0 := f64(row)
 		row_y1 := row_y0 + 1.0
-		if y1 <= row_y0 || y0 >= row_y1 {
-			cs.row_lens[row] = 0
-			continue
-		}
 
 		subrow_bits: u64 = 0
 		if y0 <= row_y0 && y1 >= row_y1 {
@@ -549,6 +554,17 @@ band_clip_apply_rect_spans :: proc(cs: ^Band_Clip_State, x0, y0, x1, y1: f64) {
 	cs.generation += 1
 }
 
+band_clip_set_empty :: proc(cs: ^Band_Clip_State) {
+	if cs == nil || cs.kind == .Empty {
+		return
+	}
+	band_clip_materialize_top_snapshot(cs)
+	cs.kind = .Empty
+	cs.has_exact_rect = false
+	cs.cached_bbox_valid = false
+	cs.generation += 1
+}
+
 // band_clip_apply_edges intersects the band clip with a path's band-relative edges
 // using exact 8-subrow horizontal span rasterization for Non-Zero (W) or Even-Odd (W*).
 band_clip_apply_edges :: proc(
@@ -560,12 +576,7 @@ band_clip_apply_edges :: proc(
 		return
 	}
 	if len(edges) == 0 {
-		band_clip_materialize_top_snapshot(cs)
-		cs.kind = .Empty
-		cs.generation += 1
-		return
-	}
-	if !band_clip_ensure_buffers(cs) {
+		band_clip_set_empty(cs)
 		return
 	}
 
@@ -583,20 +594,74 @@ band_clip_apply_edges :: proc(
 	// Note: never check emax_x <= 0.0 because flatten_path_to_band_edges drops right edges >= band_w
 	// while keeping left edges <= 0.0 so scanlines fill across [0, band_w) via w_left.
 	if emin_x >= bw_f || emax_y <= 0.0 || emin_y >= bh_f {
-		band_clip_materialize_top_snapshot(cs)
-		cs.kind = .Empty
-		cs.generation += 1
+		band_clip_set_empty(cs)
 		return
 	}
+
+	bx0 := 0.0
+	by0 := 0.0
+	bx1 := bw_f
+	by1 := bh_f
 	if cs.kind == .Masked {
-		_, by0, bx1, by1, ok_bb := band_clip_active_bbox(cs)
+		ok_bb: bool
+		bx0, by0, bx1, by1, ok_bb = band_clip_active_bbox(cs)
 		if !ok_bb || emin_x >= bx1 || emax_y <= by0 || emin_y >= by1 {
-			band_clip_materialize_top_snapshot(cs)
-			cs.kind = .Empty
-			cs.has_exact_rect = false
-			cs.generation += 1
+			band_clip_set_empty(cs)
 			return
 		}
+	}
+
+	// Exact geometric fast path: if no edge enters the open active clip bbox (bx0,bx1)x(by0,by1),
+	// the winding number is constant across the entire active clip region.
+	enters_active := false
+	for e in edges {
+		if e.y1 <= by0 || e.y0 >= by1 {
+			continue
+		}
+		ex0 := min(e.x0, e.x1)
+		if ex0 >= bx1 {
+			continue
+		}
+		ex1 := max(e.x0, e.x1)
+		if ex1 <= bx0 {
+			continue
+		}
+		dy := e.y1 - e.y0
+		if dy <= 0.0 {
+			continue
+		}
+		inv_dy := 1.0 / dy
+		dx := e.x1 - e.x0
+		cy0 := max(e.y0, by0)
+		cy1 := min(e.y1, by1)
+		cx0 := e.x0 + (cy0 - e.y0) * dx * inv_dy
+		cx1 := e.x0 + (cy1 - e.y0) * dx * inv_dy
+		if max(cx0, cx1) > bx0 && min(cx0, cx1) < bx1 {
+			enters_active = true
+			break
+		}
+	}
+	if !enters_active {
+		yc := by0 + 0.5 * (by1 - by0)
+		w := 0
+		for e in edges {
+			if e.y0 <= yc && yc < e.y1 {
+				t := (yc - e.y0) / (e.y1 - e.y0)
+				xc := e.x0 + t * (e.x1 - e.x0)
+				if xc <= bx0 {
+					w += int(e.dir)
+				}
+			}
+		}
+		filled := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
+		if !filled {
+			band_clip_set_empty(cs)
+		}
+		return
+	}
+
+	if !band_clip_ensure_buffers(cs) {
+		return
 	}
 
 	band_clip_materialize_top_snapshot(cs)
@@ -614,26 +679,35 @@ band_clip_apply_edges :: proc(
 		cs.kind = .Masked
 	}
 
-	any_nonempty := false
-	row_edges := make([dynamic]Band_Edge, 0, min(len(edges), 128), context.temp_allocator)
-	defer delete(row_edges)
+	r_lo := clamp(int(math.floor(max(emin_y, by0))), 0, cs.band_h)
+	r_hi := clamp(int(math.ceil(min(emax_y, by1))), 0, cs.band_h)
+	if r_lo > 0 {
+		mem.zero_slice(cs.row_lens[:r_lo])
+	}
+	if r_hi < cs.band_h {
+		mem.zero_slice(cs.row_lens[r_hi:])
+	}
 
-	for row in 0..<cs.band_h {
+	if cap(cs.scratch_row_edges) == 0 {
+		cs.scratch_row_edges = make([dynamic]Band_Edge, 0, min(len(edges), 128), cs.allocator)
+	}
+	any_nonempty := false
+	for row in r_lo..<r_hi {
 		cur_row := band_clip_active_row(cs, row)
 		row_y0 := f64(row)
 		row_y1 := row_y0 + 1.0
-		if len(cur_row) == 0 || emax_y <= row_y0 || emin_y >= row_y1 {
+		if len(cur_row) == 0 {
 			cs.row_lens[row] = 0
 			continue
 		}
 
-		clear(&row_edges)
+		clear(&cs.scratch_row_edges)
 		for e in edges {
 			if e.y0 < row_y1 && e.y1 > row_y0 {
-				append(&row_edges, e)
+				append(&cs.scratch_row_edges, e)
 			}
 		}
-		if len(row_edges) == 0 {
+		if len(cs.scratch_row_edges) == 0 {
 			cs.row_lens[row] = 0
 			continue
 		}
@@ -645,17 +719,27 @@ band_clip_apply_edges :: proc(
 			continue
 		}
 
-		mem.zero_slice(cs.scratch_masks[px_lo:px_hi])
+		// Fast path: collect up to 1 filled interval [iv_l[sr], iv_r[sr]) per subrow.
+		// For simple/convex polygons (99%+ of clips), this emits the entire interior as a
+		// single O(1) CLIP_MASK_FULL span without touching thousands of interior pixels.
+		iv_l: [8]f64
+		iv_r: [8]f64
+		iv_ok := true
+		any_iv := false
+		min_l := bw_f
+		max_l := 0.0
+		min_r := bw_f
+		max_r := 0.0
 
 		for sr in 0..<8 {
 			yc := row_y0 + (f64(sr) + 0.5) * 0.125
 			clear(&cs.scratch_crossings)
 			w_left := 0
 
-			for e in row_edges {
+			#no_bounds_check for e in cs.scratch_row_edges {
 				if e.y0 <= yc && yc < e.y1 {
-					t := (yc - e.y0) / (e.y1 - e.y0)
-					xc := e.x0 + t * (e.x1 - e.x0)
+					dy := e.y1 - e.y0
+					xc := e.x0 + (yc - e.y0) * (e.x1 - e.x0) / dy
 					if xc <= 0.0 {
 						w_left += int(e.dir)
 					} else if xc < bw_f {
@@ -665,66 +749,224 @@ band_clip_apply_edges :: proc(
 			}
 
 			if len(cs.scratch_crossings) > 1 {
-				slice.sort_by(cs.scratch_crossings[:], proc(a, b: Clip_Crossing) -> bool {
-					return a.x < b.x
-				})
-			}
-
-			w := w_left
-			prev_x := 0.0
-			row_byte := u64(0xFF) << u64(sr * 8)
-
-			emit_interval :: proc "contextless" (masks: []u64, x0, x1: f64, sr: int, row_byte: u64, lo, hi: int) {
-				if x1 <= x0 {
-					return
-				}
-				p0 := max(int(math.floor(x0)), lo)
-				p1 := min(int(math.ceil(x1)), hi)
-				if p1 <= p0 {
-					return
-				}
-				if x0 > f64(p0) {
-					masks[p0] |= subrow_x_mask(p0, x0, x1, sr)
-					p0 += 1
-				}
-				if p1 > p0 && x1 < f64(p1) {
-					masks[p1 - 1] |= subrow_x_mask(p1 - 1, x0, x1, sr)
-					p1 -= 1
-				}
-				for px in p0..<p1 {
-					masks[px] |= row_byte
+				if len(cs.scratch_crossings) == 2 {
+					if cs.scratch_crossings[1].x < cs.scratch_crossings[0].x {
+						cs.scratch_crossings[0], cs.scratch_crossings[1] = cs.scratch_crossings[1], cs.scratch_crossings[0]
+					}
+				} else {
+					slice.sort_by(cs.scratch_crossings[:], proc(a, b: Clip_Crossing) -> bool {
+						return a.x < b.x
+					})
 				}
 			}
 
-			for c in cs.scratch_crossings {
-				filled := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
-				if filled && c.x > prev_x {
-					emit_interval(cs.scratch_masks, prev_x, c.x, sr, row_byte, px_lo, px_hi)
+			// Count filled intervals on this subrow
+			if iv_ok {
+				w := w_left
+				prev_x := 0.0
+				sr_has := false
+				sr_l := 0.0
+				sr_r := 0.0
+				for c in cs.scratch_crossings {
+					filled := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
+					if filled && c.x > prev_x {
+						if !sr_has {
+							sr_has = true
+							sr_l = prev_x
+							sr_r = c.x
+						} else if abs(prev_x - sr_r) <= 0.0 {
+							sr_r = c.x
+						} else {
+							iv_ok = false
+							break
+						}
+					}
+					w += int(c.dir)
+					prev_x = c.x
 				}
-				w += int(c.dir)
-				prev_x = c.x
+				if iv_ok {
+					filled_tail := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
+					if filled_tail && bw_f > prev_x {
+						if !sr_has {
+							sr_has = true
+							sr_l = prev_x
+							sr_r = bw_f
+						} else if abs(prev_x - sr_r) <= 0.0 {
+							sr_r = bw_f
+						} else {
+							iv_ok = false
+						}
+					}
+				}
+				if iv_ok {
+					if sr_has {
+						cl := clamp(sr_l, f64(px_lo), f64(px_hi))
+						cr := clamp(sr_r, f64(px_lo), f64(px_hi))
+						if cr > cl {
+							iv_l[sr] = cl
+							iv_r[sr] = cr
+							any_iv = true
+							if cl < min_l { min_l = cl }
+							if cl > max_l { max_l = cl }
+							if cr < min_r { min_r = cr }
+							if cr > max_r { max_r = cr }
+						} else {
+							iv_l[sr] = 0.0
+							iv_r[sr] = 0.0
+						}
+					} else {
+						iv_l[sr] = 0.0
+						iv_r[sr] = 0.0
+					}
+				}
 			}
-			filled_tail := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
-			if filled_tail && bw_f > prev_x {
-				emit_interval(cs.scratch_masks, prev_x, bw_f, sr, row_byte, px_lo, px_hi)
+
+			if !iv_ok {
+				// Fallback to full per-pixel mask rasterization for multi-interval rows.
+				// Re-rasterize subrows 0..<sr from saved intervals, then this subrow.
+				mem.zero_slice(cs.scratch_masks[px_lo:px_hi])
+				emit_interval :: proc "contextless" (masks: []u64, x0, x1: f64, sr: int, row_byte: u64, lo, hi: int) {
+					if x1 <= x0 {
+						return
+					}
+					p0 := max(int(math.floor(x0)), lo)
+					p1 := min(int(math.ceil(x1)), hi)
+					if p1 <= p0 {
+						return
+					}
+					if x0 > f64(p0) {
+						masks[p0] |= subrow_x_mask(p0, x0, x1, sr)
+						p0 += 1
+					}
+					if p1 > p0 && x1 < f64(p1) {
+						masks[p1 - 1] |= subrow_x_mask(p1 - 1, x0, x1, sr)
+						p1 -= 1
+					}
+					#no_bounds_check for px in p0..<p1 {
+						masks[px] |= row_byte
+					}
+				}
+				for psr in 0..<sr {
+					if iv_r[psr] > iv_l[psr] {
+						emit_interval(cs.scratch_masks, iv_l[psr], iv_r[psr], psr, u64(0xFF) << u64(psr * 8), px_lo, px_hi)
+					}
+				}
+				// Now rasterize remaining subrows sr..<8
+				for rsr in sr..<8 {
+					if rsr > sr {
+						ryc := row_y0 + (f64(rsr) + 0.5) * 0.125
+						clear(&cs.scratch_crossings)
+						w_left = 0
+						#no_bounds_check for e in cs.scratch_row_edges {
+							if e.y0 <= ryc && ryc < e.y1 {
+								t := (ryc - e.y0) / (e.y1 - e.y0)
+								xc := e.x0 + t * (e.x1 - e.x0)
+								if xc <= 0.0 {
+									w_left += int(e.dir)
+								} else if xc < bw_f {
+									append(&cs.scratch_crossings, Clip_Crossing{xc, e.dir})
+								}
+							}
+						}
+						if len(cs.scratch_crossings) > 1 {
+							slice.sort_by(cs.scratch_crossings[:], proc(a, b: Clip_Crossing) -> bool {
+								return a.x < b.x
+							})
+						}
+					}
+					w := w_left
+					prev_x := 0.0
+					row_byte := u64(0xFF) << u64(rsr * 8)
+					for c in cs.scratch_crossings {
+						filled := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
+						if filled && c.x > prev_x {
+							emit_interval(cs.scratch_masks, prev_x, c.x, rsr, row_byte, px_lo, px_hi)
+						}
+						w += int(c.dir)
+						prev_x = c.x
+					}
+					filled_tail := (w != 0) if rule == .Non_Zero else ((abs(w) & 1) != 0)
+					if filled_tail && bw_f > prev_x {
+						emit_interval(cs.scratch_masks, prev_x, bw_f, rsr, row_byte, px_lo, px_hi)
+					}
+				}
+				break
 			}
 		}
 
-		// Compress pixel masks into RLE Clip_Spans (scanning only [px_lo..px_hi])
+		// Compress pixel masks into RLE Clip_Spans
 		new_cnt := 0
-		px := px_lo
-		for px < px_hi {
-			m := cs.scratch_masks[px]
-			if m == 0 {
-				px += 1
+		if iv_ok {
+			if !any_iv {
+				cs.row_lens[row] = 0
 				continue
 			}
-			start_px := px
-			px += 1
-			for px < px_hi && cs.scratch_masks[px] == m {
-				px += 1
+			// Check if all 8 subrows are non-empty and share a solid interior [mid_lo, mid_hi)
+			all_nonempty := true
+			for sr in 0..<8 {
+				if iv_r[sr] <= iv_l[sr] {
+					all_nonempty = false
+					break
+				}
 			}
-			clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(start_px), i32(px), m})
+			left_lo := max(int(math.floor(min_l)), px_lo)
+			right_hi := min(int(math.ceil(max_r)), px_hi)
+			mid_lo := int(math.ceil(max_l))
+			mid_hi := int(math.floor(min_r))
+			if all_nonempty && mid_hi > mid_lo {
+				mid_lo = max(mid_lo, left_lo)
+				mid_hi = min(mid_hi, right_hi)
+				// Left edge pixels [left_lo, mid_lo)
+				for px in left_lo..<mid_lo {
+					m: u64 = 0
+					for sr in 0..<8 {
+						m |= subrow_x_mask(px, iv_l[sr], iv_r[sr], sr)
+					}
+					if m != 0 {
+						clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(px), i32(px + 1), m})
+					}
+				}
+				// Interior solid run [mid_lo, mid_hi) in O(1)!
+				clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(mid_lo), i32(mid_hi), CLIP_MASK_FULL})
+				// Right edge pixels [mid_hi, right_hi)
+				for px in mid_hi..<right_hi {
+					m: u64 = 0
+					for sr in 0..<8 {
+						m |= subrow_x_mask(px, iv_l[sr], iv_r[sr], sr)
+					}
+					if m != 0 {
+						clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(px), i32(px + 1), m})
+					}
+				}
+			} else {
+				// Partial/sliver row: compute exact masks only over [left_lo, right_hi)
+				for px in left_lo..<right_hi {
+					m: u64 = 0
+					for sr in 0..<8 {
+						if iv_r[sr] > iv_l[sr] {
+							m |= subrow_x_mask(px, iv_l[sr], iv_r[sr], sr)
+						}
+					}
+					if m != 0 {
+						clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(px), i32(px + 1), m})
+					}
+				}
+			}
+		} else {
+			px := px_lo
+			#no_bounds_check for px < px_hi {
+				m := cs.scratch_masks[px]
+				if m == 0 {
+					px += 1
+					continue
+				}
+				start_px := px
+				px += 1
+				for px < px_hi && cs.scratch_masks[px] == m {
+					px += 1
+				}
+				clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(start_px), i32(px), m})
+			}
 		}
 
 		out_len := clip_intersect_row_spans(cur_row, cs.scratch_new[:new_cnt], cs.scratch_row)
