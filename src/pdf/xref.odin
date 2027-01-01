@@ -605,12 +605,14 @@ parse_xref_stream_section :: proc(
 	}
 
 	// Read and decode XRef stream payload (XRef streams are never encrypted per ISO 32000-1 §7.6.1).
-	raw_slice, raw_alloc, raw_err := source_slice_or_alloc(&doc.src, stm.data_offset, int(stm.length_val), context.temp_allocator)
+	// Use context.allocator (not temp_allocator) for Reader_At temporary buffers so large
+	// compressed XRef streams (e.g. 17 MiB in infinito) are freed immediately instead of pinned in temp_allocator.
+	raw_slice, raw_alloc, raw_err := source_slice_or_alloc(&doc.src, stm.data_offset, int(stm.length_val), context.allocator)
 	if raw_err != .None {
 		return {}, 0, false, raw_err
 	}
 	defer if raw_alloc && len(raw_slice) > 0 {
-		delete(raw_slice, context.temp_allocator)
+		delete(raw_slice, context.allocator)
 	}
 
 	// Single-pass decompression directly into doc.index_arena when single FlateDecode without DecodeParms (no redundant copy).
@@ -618,8 +620,24 @@ parse_xref_stream_section :: proc(
 	flate_hint := expected_bytes
 	if f_obj, has_f := dict_get(stm.dict, "Filter"); has_f {
 		if fnm, is_nm := f_obj.(Name); is_nm && (string(fnm) == "FlateDecode" || string(fnm) == "Fl") {
-			if _, has_dp := dict_get(stm.dict, "DecodeParms"); !has_dp {
+			if dp_obj, has_dp := dict_get(stm.dict, "DecodeParms"); !has_dp {
 				direct_to_arena = true
+			} else if dp, is_dp := dp_obj.(Dict); is_dp {
+				pred := i64(1)
+				if p, ok_p := dict_get_int(dp, "Predictor"); ok_p {
+					pred = p
+				}
+				if pred >= 10 && pred <= 15 {
+					if hint_png, ok_h := checked_add_i64(expected_bytes, total_entries); ok_h {
+						flate_hint = hint_png
+					} else {
+						flate_hint = -1
+					}
+				} else if pred == 1 || pred == 2 {
+					flate_hint = expected_bytes
+				} else {
+					flate_hint = -1
+				}
 			} else {
 				flate_hint = -1
 			}
@@ -639,12 +657,12 @@ parse_xref_stream_section :: proc(
 		}
 		persisted_data = decoded
 	} else {
-		decoded, dec_err := decode_stream_filters_hint(raw_slice, stm.dict, doc.opts.max_stream_unpack, flate_hint, false, context.temp_allocator)
+		decoded, dec_err := decode_stream_filters_hint(raw_slice, stm.dict, doc.opts.max_stream_unpack, flate_hint, false, context.allocator)
 		if dec_err != .None {
 			return {}, 0, false, dec_err
 		}
 		defer if len(decoded) > 0 {
-			delete(decoded, context.temp_allocator)
+			delete(decoded, context.allocator)
 		}
 		if i64(len(decoded)) != expected_bytes {
 			return {}, 0, false, .Invalid_XRef

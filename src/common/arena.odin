@@ -428,7 +428,7 @@ page_ir_arena_init :: proc(
 	budget_bytes: uint = DEFAULT_PAGE_IR_BUDGET,
 	chunk_threshold_bytes: uint = DEFAULT_STREAM_CHUNK_THRESHOLD,
 ) -> mem.Allocator_Error {
-	commit := min(budget_bytes, uint(1 * mem.Megabyte)) if budget_bytes > 0 else 0
+	commit := min(budget_bytes, uint(64 * mem.Kilobyte)) if budget_bytes > 0 else 0
 	if err := bounded_arena_init(&a.base, budget_bytes, commit_size = commit, single_thread = false); err != nil {
 		return err
 	}

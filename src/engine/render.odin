@@ -90,6 +90,9 @@ session_render_page_index :: proc(
 		return {}, .Invalid_Page
 	}
 	defer pdf.free_page_info(&page, alloc)
+	if doc.objstm_bytes > 32 * 1024 * 1024 {
+		pdf.trim_objstm_cache(doc, 32 * 1024 * 1024)
+	}
 	return session_render_page(s, doc, &page, fb, opts)
 }
 

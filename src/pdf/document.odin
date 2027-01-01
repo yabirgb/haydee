@@ -11,7 +11,7 @@ doc_arena_allocator :: #force_inline proc(doc: ^Document) -> mem.Allocator {
 open_bytes :: proc(data: []u8, opts := DEFAULT_OPEN_OPTIONS) -> (doc: Document, err: Error) {
 	doc.opts = normalize_options(opts)
 	doc.cache_allocator = context.allocator
-	if verr := virtual.arena_init_growing(&doc.index_arena); verr != nil {
+	if verr := virtual.arena_init_growing(&doc.index_arena, 64 * mem.Kilobyte); verr != nil {
 		return {}, .Out_Of_Memory
 	}
 	doc.src = source_from_bytes(data)
@@ -21,7 +21,7 @@ open_bytes :: proc(data: []u8, opts := DEFAULT_OPEN_OPTIONS) -> (doc: Document, 
 open_reader_at :: proc(size: i64, proc_fn: Reader_At_Proc, ctx: rawptr, opts := DEFAULT_OPEN_OPTIONS) -> (doc: Document, err: Error) {
 	doc.opts = normalize_options(opts)
 	doc.cache_allocator = context.allocator
-	if verr := virtual.arena_init_growing(&doc.index_arena); verr != nil {
+	if verr := virtual.arena_init_growing(&doc.index_arena, 64 * mem.Kilobyte); verr != nil {
 		return {}, .Out_Of_Memory
 	}
 	src, src_err := source_from_reader_at(size, proc_fn, ctx, doc_arena_allocator(&doc))
@@ -36,7 +36,7 @@ open_reader_at :: proc(size: i64, proc_fn: Reader_At_Proc, ctx: rawptr, opts := 
 open_file :: proc(path: string, opts := DEFAULT_OPEN_OPTIONS) -> (doc: Document, err: Error) {
 	doc.opts = normalize_options(opts)
 	doc.cache_allocator = context.allocator
-	if verr := virtual.arena_init_growing(&doc.index_arena); verr != nil {
+	if verr := virtual.arena_init_growing(&doc.index_arena, 64 * mem.Kilobyte); verr != nil {
 		return {}, .Out_Of_Memory
 	}
 	src, src_err := source_from_file(path, doc.opts.use_mmap, doc_arena_allocator(&doc))
@@ -55,7 +55,7 @@ normalize_options :: proc(opts: Open_Options) -> Open_Options {
 	if res.max_stream_unpack <= 0 { res.max_stream_unpack = MAX_STREAM_UNPACK }
 	if res.max_container_depth <= 0 { res.max_container_depth = MAX_CONTAINER_DEPTH }
 	if res.max_tokens_per_obj <= 0 { res.max_tokens_per_obj = 1_000_000 }
-	if res.objstm_cache_bytes <= 0 { res.objstm_cache_bytes = 768 * 1024 * 1024 }
+	if res.objstm_cache_bytes <= 0 { res.objstm_cache_bytes = 384 * 1024 * 1024 }
 	if res.page_cache_nodes <= 0 { res.page_cache_nodes = 256 }
 	return res
 }
@@ -88,8 +88,8 @@ open_internal :: proc(doc: ^Document) -> (Document, Error) {
 	}
 
 	arena_alloc := doc_arena_allocator(doc)
-	doc.xref_sections = make([dynamic]XRef_Section, 0, 4, arena_alloc)
-	doc.objstm_cache = make([dynamic]ObjStm_Entry, 0, 4, doc.cache_allocator)
+	doc.xref_sections = make([dynamic]XRef_Section, 0, 2, arena_alloc)
+	doc.objstm_cache.allocator = doc.cache_allocator
 
 	major, minor, hdr_err := parse_pdf_header(&doc.src)
 	if hdr_err != .None {
@@ -125,11 +125,7 @@ open_internal :: proc(doc: ^Document) -> (Document, Error) {
 		return {}, init_err
 	}
 
-	// Initialize bounded page cache in index_arena (fixed size, O(1)).
-	if pc_err := page_cache_init(&doc.page_cache, doc.opts.page_cache_nodes, arena_alloc); pc_err != .None {
-		return {}, pc_err
-	}
-
+	// Page cache is initialized lazily on first get_page() to keep open_file O(1) and low-RSS.
 	// Resolve /Root catalog -> /Pages root ref and /Count in O(1) memory!
 	root_ref, has_root := dict_get_ref(doc.trailer, "Root")
 	if !has_root {
@@ -172,6 +168,15 @@ open_internal :: proc(doc: ^Document) -> (Document, Error) {
 		doc.page_count = 1
 	} else {
 		doc.page_count = cnt
+	}
+
+	// Initialize bounded page cache in index_arena sized proportionally to page_count (O(1)).
+	want_nodes := doc.opts.page_cache_nodes
+	if doc.page_count > 0 && doc.page_count * 2 < i64(want_nodes) {
+		want_nodes = int(max(i64(16), doc.page_count * 2))
+	}
+	if pc_err := page_cache_init(&doc.page_cache, want_nodes, doc.page_count > PAGE_SMALL_KIDS_CAP, arena_alloc); pc_err != .None {
+		return {}, pc_err
 	}
 
 	ok = true
@@ -409,7 +414,7 @@ load_object_from_objstm :: proc(
 	if slot.obj_num != expected_obj_num {
 		return nil, .Invalid_ObjStm
 	}
-	if slot.offset < 0 || slot.offset > len(entry.data) {
+	if int(slot.offset) > len(entry.data) {
 		return nil, .Invalid_ObjStm
 	}
 
@@ -446,7 +451,7 @@ find_objstm_slot :: #force_inline proc "contextless" (cache: []ObjStm_Entry, obj
 }
 
 @(private)
-fast_parse_objstm_header :: proc(hdr: []u8, first_int: int, unpacked_len: int, slots: []ObjStm_Slot) -> Error {
+fast_parse_objstm_header :: proc(hdr: []u8, body_len: int, slots: []ObjStm_Slot) -> Error {
 	pos := 0
 	n_hdr := len(hdr)
 
@@ -507,16 +512,12 @@ fast_parse_objstm_header :: proc(hdr: []u8, first_int: int, unpacked_len: int, s
 		if e_off != .None {
 			return e_off
 		}
-		if off_val > u64(max(int)) {
-			return .Invalid_ObjStm
-		}
-		abs_off, ok_abs := checked_add_int(first_int, int(off_val))
-		if !ok_abs || int(off_val) > unpacked_len || abs_off > unpacked_len {
+		if off_val > u64(body_len) || off_val > u64(max(u32)) {
 			return .Invalid_ObjStm
 		}
 		slots[i] = ObjStm_Slot{
 			obj_num = u32(id_val),
-			offset  = abs_off,
+			offset  = u32(off_val),
 		}
 	}
 	return .None
@@ -568,12 +569,12 @@ get_or_load_objstm :: proc(doc: ^Document, stm_num: u32, active: []Obj_Ref) -> (
 		xref_e.gen,
 		doc.opts.max_container_depth,
 		doc.opts.max_tokens_per_obj,
-		context.temp_allocator,
+		context.allocator,
 	)
 	if perr != .None {
 		return nil, perr
 	}
-	defer free_object(&stm_obj, context.temp_allocator)
+	defer free_object(&stm_obj, context.allocator)
 
 	stm, is_stm := stm_obj.(Stream_Ref)
 	if !is_stm {
@@ -600,22 +601,25 @@ get_or_load_objstm :: proc(doc: ^Document, stm_num: u32, active: []Obj_Ref) -> (
 		}
 	}
 
-	// Read and decode ObjStm stream using doc.cache_allocator (cache owns and evicts by byte budget).
-	unpacked, uerr := read_stream_decoded_hint(doc, stm, Obj_Ref{num = stm_num, gen = xref_e.gen}, doc.opts.max_stream_unpack, size_hint, cur_active, doc.cache_allocator)
+	// Read and decode ObjStm stream into a temporary buffer, then strip the ASCII header
+	// and store an exact-sized body slice in doc.cache_allocator (eliminates dynamic cap slack
+	// and ~15% dead header bytes per cached ObjStm).
+	unpacked, uerr := read_stream_decoded_hint(doc, stm, Obj_Ref{num = stm_num, gen = xref_e.gen}, doc.opts.max_stream_unpack, size_hint, cur_active, context.allocator)
 	if uerr != .None {
 		return nil, uerr
 	}
-	ok := false
-	defer if !ok && len(unpacked) > 0 {
-		delete(unpacked, doc.cache_allocator)
+	defer if len(unpacked) > 0 {
+		delete(unpacked, context.allocator)
 	}
 
 	if first_val > i64(len(unpacked)) {
 		return nil, .Invalid_ObjStm
 	}
 	first_int := int(first_val)
+	body_len := len(unpacked) - first_int
 	n_int := int(n_val)
 
+	ok := false
 	slots, serr := make([]ObjStm_Slot, n_int, doc.cache_allocator)
 	if serr != nil {
 		return nil, .Out_Of_Memory
@@ -624,7 +628,7 @@ get_or_load_objstm :: proc(doc: ^Document, stm_num: u32, active: []Obj_Ref) -> (
 		delete(slots, doc.cache_allocator)
 	}
 
-	if herr := fast_parse_objstm_header(unpacked[:first_int], first_int, len(unpacked), slots); herr != .None {
+	if herr := fast_parse_objstm_header(unpacked[:first_int], body_len, slots); herr != .None {
 		return nil, herr
 	}
 
@@ -635,8 +639,21 @@ get_or_load_objstm :: proc(doc: ^Document, stm_num: u32, active: []Obj_Ref) -> (
 		return &doc.objstm_cache[dup_idx], .None
 	}
 
+	body: []u8
+	if body_len > 0 {
+		berr: mem.Allocator_Error
+		body, berr = make([]u8, body_len, doc.cache_allocator)
+		if berr != nil {
+			return nil, .Out_Of_Memory
+		}
+		mem.copy(raw_data(body), raw_data(unpacked[first_int:]), body_len)
+	}
+	defer if !ok && len(body) > 0 {
+		delete(body, doc.cache_allocator)
+	}
+
 	// Evict unpinned LRU entries if adding this ObjStm exceeds objstm_cache_bytes.
-	entry_bytes := len(unpacked) + len(slots) * size_of(ObjStm_Slot)
+	entry_bytes := len(body) + len(slots) * size_of(ObjStm_Slot)
 	for len(doc.objstm_cache) > 0 && doc.objstm_bytes + entry_bytes > doc.opts.objstm_cache_bytes {
 		oldest := -1
 		for i := 0; i < len(doc.objstm_cache); i += 1 {
@@ -661,7 +678,7 @@ get_or_load_objstm :: proc(doc: ^Document, stm_num: u32, active: []Obj_Ref) -> (
 	doc.objstm_clock += 1
 	inject_at(&doc.objstm_cache, ins_idx, ObjStm_Entry{
 		obj_num   = stm_num,
-		data      = unpacked,
+		data      = body,
 		slots     = slots,
 		last_used = doc.objstm_clock,
 	})
@@ -777,12 +794,12 @@ read_stream_raw_internal :: proc(
 		return nil, .None
 	}
 
-	raw, raw_alloc, serr := source_slice_or_alloc(&doc.src, stm.data_offset, int(length), context.temp_allocator)
+	raw, raw_alloc, serr := source_slice_or_alloc(&doc.src, stm.data_offset, int(length), context.allocator)
 	if serr != .None {
 		return nil, serr
 	}
 	defer if raw_alloc && len(raw) > 0 {
-		delete(raw, context.temp_allocator)
+		delete(raw, context.allocator)
 	}
 
 	method := stream_crypt_method(doc, stm)
@@ -796,6 +813,33 @@ read_stream_raw_internal :: proc(
 	}
 	mem.copy(raw_data(out), raw_data(raw), len(raw))
 	return out, .None
+}
+
+// trim_objstm_cache evicts unpinned LRU ObjStm entries until doc.objstm_bytes <= max_bytes.
+trim_objstm_cache :: proc(doc: ^Document, max_bytes: int) {
+	if doc == nil {
+		return
+	}
+	limit := max(0, max_bytes)
+	for len(doc.objstm_cache) > 0 && doc.objstm_bytes > limit {
+		oldest := -1
+		for i := 0; i < len(doc.objstm_cache); i += 1 {
+			if doc.objstm_cache[i].pin_count > 0 {
+				continue
+			}
+			if oldest < 0 || doc.objstm_cache[i].last_used < doc.objstm_cache[oldest].last_used {
+				oldest = i
+			}
+		}
+		if oldest < 0 {
+			break
+		}
+		ev := doc.objstm_cache[oldest]
+		doc.objstm_bytes -= len(ev.data) + len(ev.slots) * size_of(ObjStm_Slot)
+		if len(ev.data) > 0 { delete(ev.data, doc.cache_allocator) }
+		if len(ev.slots) > 0 { delete(ev.slots, doc.cache_allocator) }
+		ordered_remove(&doc.objstm_cache, oldest)
+	}
 }
 
 // read_stream_decoded reads, decrypts, and decompresses/decodes a stream under max_output_bytes budget.
@@ -834,12 +878,12 @@ read_stream_decoded_hint :: proc(
 		return decode_stream_filters_hint(nil, stm.dict, max_output_bytes, size_hint, false, allocator)
 	}
 
-	raw, raw_alloc, serr := source_slice_or_alloc(&doc.src, stm.data_offset, int(length), context.temp_allocator)
+	raw, raw_alloc, serr := source_slice_or_alloc(&doc.src, stm.data_offset, int(length), context.allocator)
 	if serr != .None {
 		return nil, serr
 	}
 	defer if raw_alloc && len(raw) > 0 {
-		delete(raw, context.temp_allocator)
+		delete(raw, context.allocator)
 	}
 
 	method := stream_crypt_method(doc, stm)
@@ -847,12 +891,12 @@ read_stream_decoded_hint :: proc(
 		return decode_stream_filters_hint(raw, stm.dict, max_output_bytes, size_hint, false, allocator)
 	}
 
-	dec, derr := crypt_decrypt_bytes(&doc.security, owner.num, owner.gen, method, raw, context.temp_allocator)
+	dec, derr := crypt_decrypt_bytes(&doc.security, owner.num, owner.gen, method, raw, context.allocator)
 	if derr != .None {
 		return nil, derr
 	}
 	defer if len(dec) > 0 {
-		delete(dec, context.temp_allocator)
+		delete(dec, context.allocator)
 	}
 	return decode_stream_filters_hint(dec, stm.dict, max_output_bytes, size_hint, false, allocator)
 }

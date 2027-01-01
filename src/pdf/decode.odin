@@ -43,33 +43,38 @@ decode_stream_filters_hint :: proc(
 		return buf, .None
 	}
 
-	// Collect filter names and optional DecodeParms dicts.
-	filters: [dynamic]string
-	parms:   [dynamic]Dict
-	has_parms_flag: [dynamic]bool
+	// Collect filter names and optional DecodeParms dicts on stack for common case (<= 8 filters).
+	stack_filters: [8]string
+	stack_parms:   [8]Dict
+	stack_has_p:   [8]bool
+	dyn_filters:   [dynamic]string
+	dyn_parms:     [dynamic]Dict
+	dyn_has_p:     [dynamic]bool
 	defer {
-		delete(filters)
-		delete(parms)
-		delete(has_parms_flag)
+		if dyn_filters != nil { delete(dyn_filters) }
+		if dyn_parms != nil { delete(dyn_parms) }
+		if dyn_has_p != nil { delete(dyn_has_p) }
 	}
+
+	filters: []string
+	parms:   []Dict
+	has_parms_flag: []bool
 
 	switch f in filter_obj {
 	case Name:
-		append(&filters, string(f))
+		stack_filters[0] = string(f)
 		if p_obj, ok_p := dict_get(dict, "DecodeParms"); ok_p {
 			if pd, is_d := p_obj.(Dict); is_d {
-				append(&parms, pd)
-				append(&has_parms_flag, true)
-			} else {
-				append(&parms, Dict{})
-				append(&has_parms_flag, false)
+				stack_parms[0] = pd
+				stack_has_p[0] = true
 			}
-		} else {
-			append(&parms, Dict{})
-			append(&has_parms_flag, false)
 		}
+		filters = stack_filters[:1]
+		parms = stack_parms[:1]
+		has_parms_flag = stack_has_p[:1]
 	case Array:
-		if len(f.items) == 0 {
+		n_f := len(f.items)
+		if n_f == 0 {
 			if i64(len(raw)) > max_output_bytes {
 				return nil, .Budget_Exceeded
 			}
@@ -84,21 +89,43 @@ decode_stream_filters_hint :: proc(
 			return buf, .None
 		}
 		p_arr, has_parr := dict_get_array(dict, "DecodeParms")
-		for item, idx in f.items {
-			nm, is_nm := item.(Name)
-			if !is_nm {
-				return nil, .Unsupported_Filter
-			}
-			append(&filters, string(nm))
-			if has_parr && idx < len(p_arr.items) {
-				if pd, is_d := p_arr.items[idx].(Dict); is_d {
-					append(&parms, pd)
-					append(&has_parms_flag, true)
-					continue
+		if n_f <= len(stack_filters) {
+			for item, idx in f.items {
+				nm, is_nm := item.(Name)
+				if !is_nm {
+					return nil, .Unsupported_Filter
+				}
+				stack_filters[idx] = string(nm)
+				if has_parr && idx < len(p_arr.items) {
+					if pd, is_d := p_arr.items[idx].(Dict); is_d {
+						stack_parms[idx] = pd
+						stack_has_p[idx] = true
+					}
 				}
 			}
-			append(&parms, Dict{})
-			append(&has_parms_flag, false)
+			filters = stack_filters[:n_f]
+			parms = stack_parms[:n_f]
+			has_parms_flag = stack_has_p[:n_f]
+		} else {
+			dyn_filters = make([dynamic]string, n_f, context.allocator)
+			dyn_parms = make([dynamic]Dict, n_f, context.allocator)
+			dyn_has_p = make([dynamic]bool, n_f, context.allocator)
+			for item, idx in f.items {
+				nm, is_nm := item.(Name)
+				if !is_nm {
+					return nil, .Unsupported_Filter
+				}
+				dyn_filters[idx] = string(nm)
+				if has_parr && idx < len(p_arr.items) {
+					if pd, is_d := p_arr.items[idx].(Dict); is_d {
+						dyn_parms[idx] = pd
+						dyn_has_p[idx] = true
+					}
+				}
+			}
+			filters = dyn_filters[:]
+			parms = dyn_parms[:]
+			has_parms_flag = dyn_has_p[:]
 		}
 	case bool, i64, f64, Pdf_String, Dict, Stream_Ref, Obj_Ref:
 		return nil, .Unsupported_Filter

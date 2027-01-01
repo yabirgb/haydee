@@ -42,7 +42,8 @@ os_file_reader_at_proc :: proc(ctx: rawptr, offset: i64, dst: []u8) -> (n: int, 
 	return read_n, .None
 }
 
-MAX_MMAP_FILE_BYTES :: 64 * 1024 * 1024 // Avoid faulting >64 MiB files into process RSS via mmap
+SMALL_READ_FILE_BYTES :: 64 * 1024       // Read small files in 1 syscall instead of open+fstat+mmap+munmap
+MAX_MMAP_FILE_BYTES   :: 64 * 1024 * 1024 // Avoid faulting >64 MiB files into process RSS via mmap
 
 source_from_file :: proc(path: string, use_mmap := true, allocator := context.allocator) -> (Source, Error) {
 	f, open_err := os.open(path, {.Read})
@@ -53,6 +54,34 @@ source_from_file :: proc(path: string, use_mmap := true, allocator := context.al
 	if size_err != nil || fsize < 0 {
 		os.close(f)
 		return {}, .IO_Error
+	}
+
+	if fsize > 0 && fsize <= SMALL_READ_FILE_BYTES {
+		buf, alloc_err := mem.alloc_bytes_non_zeroed(int(fsize), 1, allocator)
+		if alloc_err == nil {
+			total := 0
+			read_ok := true
+			for total < int(fsize) {
+				n, rerr := os.read_at(f, buf[total:], i64(total))
+				if rerr != nil && n == 0 {
+					read_ok = false
+					break
+				}
+				if n <= 0 {
+					read_ok = false
+					break
+				}
+				total += n
+			}
+			if read_ok && total == int(fsize) {
+				os.close(f)
+				return Source{
+					kind = .Slice,
+					data = buf,
+					size = fsize,
+				}, .None
+			}
+		}
 	}
 
 	if use_mmap && fsize > 0 && fsize <= MAX_MMAP_FILE_BYTES {

@@ -51,12 +51,13 @@ run :: proc() -> int {
 	page_count := pdf.page_count(&doc)
 	open_seconds := time.duration_seconds(time.tick_since(t_open))
 	emit_abrir(open_seconds, page_count)
+	free_all(context.temp_allocator)
 
 	sess: engine.Render_Session
 	engine.session_init(&sess)
 	defer engine.session_destroy(&sess)
 
-	rgb_scratch := make([dynamic]u8, 0, PPM_CHUNK_BYTES)
+	rgb_scratch: [dynamic]u8
 	defer delete(rgb_scratch)
 
 	failures := 0

@@ -2821,7 +2821,7 @@ ensure_persistent_pool :: proc() -> bool {
 	}
 	inited_w := 0
 	for i in 0..<max_workers {
-		if a_err := virtual.arena_init_growing(&workers[i].arena, 2 * mem.Megabyte); a_err != nil {
+		if a_err := virtual.arena_init_growing(&workers[i].arena, 256 * mem.Kilobyte); a_err != nil {
 			for j in 0..<inited_w {
 				virtual.arena_destroy(&workers[j].arena)
 				virtual.arena_destroy(&workers[j].scratch_arena)
@@ -2831,7 +2831,7 @@ ensure_persistent_pool :: proc() -> bool {
 			return false
 		}
 		workers[i].arena.flags += {.Single_Thread}
-		if s_err := virtual.arena_init_growing(&workers[i].scratch_arena, 1 * mem.Megabyte); s_err != nil {
+		if s_err := virtual.arena_init_growing(&workers[i].scratch_arena, 128 * mem.Kilobyte); s_err != nil {
 			virtual.arena_destroy(&workers[i].arena)
 			for j in 0..<inited_w {
 				virtual.arena_destroy(&workers[j].arena)
@@ -2995,10 +2995,38 @@ render_soa_parallel :: proc(
 
 	direct_rgba8 := can_use_direct_rgba8(fb, hot, cold, cfg)
 
+	// Avoid spawning/waking the persistent thread pool for truly trivial pages
+	// (empty pages, or a handful of simple axis-aligned fills / tiny thumbnails)
+	// while preserving full parallelism for curve-heavy pages like pergamino.
+	if cfg.thread_count <= 0 && n_threads > 1 && hot.count <= 16 && lattice_ptr == nil && giant_ptr == nil {
+		lightweight := true
+		total_verbs := 0
+		all_simple_rects := direct_rgba8
+		for i in 0..<hot.count {
+			k := hot.kinds[i]
+			#partial switch k {
+			case .Fill_Shading, .Fill_Pattern, .Begin_Group, .Begin_SMask:
+				lightweight = false
+			case .Fill_Path, .Stroke_Path, .Clip_Path:
+				nv := len(cold.draws[hot.payload_ids[i]].path.verbs)
+				total_verbs += nv
+				if k != .Fill_Path || !hot_flag_has(hot.flags[i], .Is_Rect) {
+					all_simple_rects = false
+				}
+			}
+			if !lightweight || total_verbs > 64 {
+				lightweight = false
+				break
+			}
+		}
+		if lightweight && (hot.count == 0 || all_simple_rects || fb.width * fb.height <= 262_144) {
+			n_threads = 1
+		}
+	}
+
 	if n_threads <= 1 {
-		if sync.mutex_try_lock(&g_band_pool.mu) {
-			ok_p := ensure_persistent_pool()
-			if ok_p {
+		if g_band_pool.inited && sync.mutex_try_lock(&g_band_pool.mu) {
+			if g_band_pool.inited {
 				w0 := &g_band_pool.workers[0]
 				for b in 0..<total_bands {
 					y0 := b * band_h
@@ -3017,13 +3045,15 @@ render_soa_parallel :: proc(
 
 		arena: virtual.Arena
 		scratch_arena: virtual.Arena
-		if a_err := virtual.arena_init_growing(&arena, 2 * mem.Megabyte); a_err != nil {
+		if a_err := virtual.arena_init_growing(&arena, 256 * mem.Kilobyte); a_err != nil {
 			return stats, .Alloc_Failed
 		}
+		arena.flags += {.Single_Thread}
 		defer virtual.arena_destroy(&arena)
-		if s_err := virtual.arena_init_growing(&scratch_arena, 1 * mem.Megabyte); s_err != nil {
+		if s_err := virtual.arena_init_growing(&scratch_arena, 128 * mem.Kilobyte); s_err != nil {
 			return stats, .Alloc_Failed
 		}
+		scratch_arena.flags += {.Single_Thread}
 		defer virtual.arena_destroy(&scratch_arena)
 
 		for b in 0..<total_bands {
@@ -3097,10 +3127,10 @@ render_soa_parallel :: proc(
 
 	for i in 0..<n_threads {
 		worker_args[i].shared = &shared
-		if a_err := virtual.arena_init_growing(&worker_args[i].arena, 2 * mem.Megabyte); a_err != nil {
+		if a_err := virtual.arena_init_growing(&worker_args[i].arena, 256 * mem.Kilobyte); a_err != nil {
 			return stats, .Alloc_Failed
 		}
-		if s_err := virtual.arena_init_growing(&worker_args[i].scratch_arena, 1 * mem.Megabyte); s_err != nil {
+		if s_err := virtual.arena_init_growing(&worker_args[i].scratch_arena, 128 * mem.Kilobyte); s_err != nil {
 			virtual.arena_destroy(&worker_args[i].arena)
 			return stats, .Alloc_Failed
 		}

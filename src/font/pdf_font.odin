@@ -184,8 +184,8 @@ font_cache_init :: proc(c: ^Resolved_Font_Cache, allocator := context.allocator)
 	}
 	c^ = Resolved_Font_Cache{
 		allocator      = allocator,
-		entries        = make(map[Font_Cache_Key]^Resolved_Font, 32, allocator),
-		failed_entries = make(map[Font_Cache_Key]Font_Error, 16, allocator),
+		entries        = make(map[Font_Cache_Key]^Resolved_Font, 0, allocator),
+		failed_entries = make(map[Font_Cache_Key]Font_Error, 0, allocator),
 	}
 }
 

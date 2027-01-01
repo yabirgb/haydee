@@ -127,8 +127,8 @@ fallback_registry_init :: proc(reg: ^Fallback_Registry, allocator := context.all
 	}
 	reg^ = Fallback_Registry{
 		allocator       = allocator,
-		mapped_files    = make(map[string][]u8, 16, allocator),
-		host_font_paths = make([dynamic]string, allocator),
+		mapped_files    = make(map[string][]u8, 0, allocator),
+		host_font_paths = make([dynamic]string, 0, 0, allocator),
 	}
 }
 

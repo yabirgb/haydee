@@ -299,7 +299,7 @@ DEFAULT_OPEN_OPTIONS :: Open_Options{
 	max_stream_unpack   = MAX_STREAM_UNPACK,
 	max_container_depth = MAX_CONTAINER_DEPTH,
 	max_tokens_per_obj  = 1_000_000,
-	objstm_cache_bytes  = 768 * 1024 * 1024,
+	objstm_cache_bytes  = 384 * 1024 * 1024,
 	page_cache_nodes    = 256,
 }
 
@@ -420,7 +420,7 @@ XRef_Section :: struct {
 
 ObjStm_Slot :: struct {
 	obj_num: u32,
-	offset:  int, // absolute offset inside unpacked ObjStm data (>= First)
+	offset:  u32, // relative offset inside ObjStm body (unpacked[First:])
 }
 
 ObjStm_Entry :: struct {

@@ -97,12 +97,12 @@ session_image_cache_init :: proc(c: ^Session_Image_Cache, allocator := context.a
 	}
 	c^ = Session_Image_Cache{
 		allocator        = allocator,
-		entries          = make(map[Image_Cache_Key]Cached_Image_Entry, 32, allocator),
-		owned_samps      = make([dynamic]^Image_Sampler_Ctx, 0, 32, allocator),
+		entries          = make(map[Image_Cache_Key]Cached_Image_Entry, 0, allocator),
+		owned_samps      = make([dynamic]^Image_Sampler_Ctx, 0, 0, allocator),
 		page_epoch       = 1,
-		form_last_epoch  = make(map[u64]u64, 16, allocator),
-		form_entries     = make(map[Form_Raster_Key]^Image_Sampler_Ctx, 16, allocator),
-		owned_form_samps = make([dynamic]^Image_Sampler_Ctx, 0, 16, allocator),
+		form_last_epoch  = make(map[u64]u64, 0, allocator),
+		form_entries     = make(map[Form_Raster_Key]^Image_Sampler_Ctx, 0, allocator),
+		owned_form_samps = make([dynamic]^Image_Sampler_Ctx, 0, 0, allocator),
 	}
 }
 
@@ -400,11 +400,11 @@ engine_context_init :: proc(
 		ocg_default_on = true,
 		allocator      = allocator,
 	}
-	if verr := virtual.arena_init_growing(&eng.arena, 2 * mem.Megabyte); verr != nil {
+	if verr := virtual.arena_init_growing(&eng.arena, 256 * mem.Kilobyte); verr != nil {
 		return .Out_Of_Memory
 	}
 	eng.arena.flags += {.Single_Thread}
-	if verr2 := virtual.arena_init_growing(&eng.tok_arena, 512 * mem.Kilobyte); verr2 != nil {
+	if verr2 := virtual.arena_init_growing(&eng.tok_arena, 128 * mem.Kilobyte); verr2 != nil {
 		virtual.arena_destroy(&eng.arena)
 		return .Out_Of_Memory
 	}
@@ -419,17 +419,17 @@ engine_context_init :: proc(
 	gs := gfx.gstate_current(&eng.gstate_stack)
 	gs.ctm = base_ctm
 
-	eng.eng_frames = make([dynamic]Engine_State_Frame, 0, 32, allocator)
+	eng.eng_frames = make([dynamic]Engine_State_Frame, 0, 8, allocator)
 	append(&eng.eng_frames, Engine_State_Frame{})
 	text_state_init(&eng.text_state, eng.arena_alloc, allocator)
 
-	eng.res_stack = make([dynamic]pdf.Dict, 0, 16, allocator)
-	eng.base_ctm_stack = make([dynamic]gfx.Matrix_2D, 0, 16, allocator)
+	eng.res_stack = make([dynamic]pdf.Dict, 0, 4, allocator)
+	eng.base_ctm_stack = make([dynamic]gfx.Matrix_2D, 0, 4, allocator)
 	append(&eng.base_ctm_stack, base_ctm)
-	eng.active_xobjects = make([dynamic]pdf.Obj_Ref, 0, 16, allocator)
-	eng.active_smask_refs = make([dynamic]pdf.Obj_Ref, 0, 16, allocator)
-	eng.active_patterns = make([dynamic]pdf.Obj_Ref, 0, 16, allocator)
-	eng.active_type3 = make([dynamic]Type3_Active_Key, 0, 8, allocator)
+	eng.active_xobjects = make([dynamic]pdf.Obj_Ref, 0, 0, allocator)
+	eng.active_smask_refs = make([dynamic]pdf.Obj_Ref, 0, 0, allocator)
+	eng.active_patterns = make([dynamic]pdf.Obj_Ref, 0, 0, allocator)
+	eng.active_type3 = make([dynamic]Type3_Active_Key, 0, 0, allocator)
 
 	if shared_font_cache != nil {
 		eng.font_cache = shared_font_cache
@@ -457,36 +457,36 @@ engine_context_init :: proc(
 		eng.owns_fallbacks = true
 	}
 
-	eng.font_res_cache = make(map[Font_Res_Cache_Key]Font_Res_Cache_Val, 32, allocator)
-	eng.glyph_path_cache = make(map[Glyph_Cache_Key]Cached_Glyph_Path, 128, allocator)
-	eng.mcid_stack = make([dynamic]i64, 0, 16, allocator)
+	eng.font_res_cache = make(map[Font_Res_Cache_Key]Font_Res_Cache_Val, 0, allocator)
+	eng.glyph_path_cache = make(map[Glyph_Cache_Key]Cached_Glyph_Path, 0, allocator)
+	eng.mcid_stack = make([dynamic]i64, 0, 0, allocator)
 
 	raster.path_builder_init(&eng.path_builder, allocator)
-	eng.ir_clip_stack = make([dynamic]u32, 0, 32, allocator)
+	eng.ir_clip_stack = make([dynamic]u32, 0, 8, allocator)
 	append(&eng.ir_clip_stack, ir.CLIP_NONE)
-	eng.saved_clips = make([dynamic]Saved_Clip_Entry, 0, 16, allocator)
+	eng.saved_clips = make([dynamic]Saved_Clip_Entry, 0, 0, allocator)
 	eng.unit_rect_path = make_arena_rect_path(eng.arena_alloc, 0.0, 0.0, 1.0, 1.0)
 
-	eng.ocg_map = make(map[u32]bool, 64, allocator)
-	eng.oc_vis_cache = make(map[u64]bool, 64, allocator)
-	eng.ve_memo = make(map[u64]bool, 64, allocator)
-	eng.oc_stack = make([dynamic]bool, 0, 32, allocator)
+	eng.ocg_map = make(map[u32]bool, 0, allocator)
+	eng.oc_vis_cache = make(map[u64]bool, 0, allocator)
+	eng.ve_memo = make(map[u64]bool, 0, allocator)
+	eng.oc_stack = make([dynamic]bool, 0, 0, allocator)
 
-	eng.resolved_objs = make(map[u64]pdf.Object, 128, allocator)
-	eng.cat_index_cache = make(map[Cat_Dict_Key]map[string]pdf.Object, 32, allocator)
-	eng.extgstate_cache = make(map[u64]Cached_ExtGState, 32, allocator)
-	eng.icc_cs_cache = make(map[u64]^gfx.Color_Space, 16, allocator)
-	eng.pattern_cache = make(map[u64]^raster.Tiling_Pattern_Desc, 16, allocator)
-	eng.shading_cache = make(map[u64]^raster.Shading_Desc, 16, allocator)
-	eng.form_stream_cache = make(map[u64][]u8, 32, allocator)
-	eng.form_token_cache = make(map[u64][]Content_Token, 32, allocator)
-	eng.empty_forms = make(map[u64]bool, 32, allocator)
-	eng.form_call_counts = make(map[u64]int, 32, allocator)
-	eng.form_subpixel_cache = make(map[Subpixel_Form_Key]Converged_Form_Color, 32, allocator)
-	eng.form_raster_cache = make(map[Form_Raster_Key]^Image_Sampler_Ctx, 32, allocator)
-	eng.converging_forms = make([dynamic]pdf.Obj_Ref, 0, 8, allocator)
-	eng.tr_fn_cache = make(map[u64]^Pdf_Function, 16, allocator)
-	eng.image_cache = make(map[Image_Cache_Key]Cached_Image_Entry, 32, allocator)
+	eng.resolved_objs = make(map[u64]pdf.Object, 0, allocator)
+	eng.cat_index_cache = make(map[Cat_Dict_Key]map[string]pdf.Object, 0, allocator)
+	eng.extgstate_cache = make(map[u64]Cached_ExtGState, 0, allocator)
+	eng.icc_cs_cache = make(map[u64]^gfx.Color_Space, 0, allocator)
+	eng.pattern_cache = make(map[u64]^raster.Tiling_Pattern_Desc, 0, allocator)
+	eng.shading_cache = make(map[u64]^raster.Shading_Desc, 0, allocator)
+	eng.form_stream_cache = make(map[u64][]u8, 0, allocator)
+	eng.form_token_cache = make(map[u64][]Content_Token, 0, allocator)
+	eng.empty_forms = make(map[u64]bool, 0, allocator)
+	eng.form_call_counts = make(map[u64]int, 0, allocator)
+	eng.form_subpixel_cache = make(map[Subpixel_Form_Key]Converged_Form_Color, 0, allocator)
+	eng.form_raster_cache = make(map[Form_Raster_Key]^Image_Sampler_Ctx, 0, allocator)
+	eng.converging_forms = make([dynamic]pdf.Obj_Ref, 0, 0, allocator)
+	eng.tr_fn_cache = make(map[u64]^Pdf_Function, 0, allocator)
+	eng.image_cache = make(map[Image_Cache_Key]Cached_Image_Entry, 0, allocator)
 	eng.next_smask_id = 1
 
 	eng.owned_iccs = make([dynamic]^gfx.ICC_Profile, 0, 16, allocator)

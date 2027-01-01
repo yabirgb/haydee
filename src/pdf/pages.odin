@@ -2,7 +2,7 @@ package haydee_pdf
 
 import "core:mem"
 
-page_cache_init :: proc(cache: ^Page_Cache, max_nodes: int, allocator := context.allocator) -> Error {
+page_cache_init :: proc(cache: ^Page_Cache, max_nodes: int, alloc_wide := true, allocator := context.allocator) -> Error {
 	// Round to power of two in [16, 4096] for O(1) 2-way associative indexing.
 	req := clamp(max_nodes, 16, 4096)
 	cap := 16
@@ -13,9 +13,13 @@ page_cache_init :: proc(cache: ^Page_Cache, max_nodes: int, allocator := context
 	if aerr != nil {
 		return .Out_Of_Memory
 	}
-	wt, werr := make([]Wide_Kids_Table, PAGE_WIDE_TABLE_CAP, allocator)
-	if werr != nil {
-		return .Out_Of_Memory
+	wt: []Wide_Kids_Table
+	if alloc_wide {
+		werr: mem.Allocator_Error
+		wt, werr = make([]Wide_Kids_Table, PAGE_WIDE_TABLE_CAP, allocator)
+		if werr != nil {
+			return .Out_Of_Memory
+		}
 	}
 	cache.nodes = nodes
 	cache.wide_tables = wt
@@ -107,9 +111,17 @@ page_cache_find_wide :: proc(cache: ^Page_Cache, obj_num: u32) -> ^Wide_Kids_Tab
 }
 
 @(private)
-page_cache_get_or_alloc_wide :: proc(cache: ^Page_Cache, obj_num: u32) -> ^Wide_Kids_Table {
+page_cache_get_or_alloc_wide :: proc(doc: ^Document, obj_num: u32) -> ^Wide_Kids_Table {
+	cache := &doc.page_cache
 	if existing := page_cache_find_wide(cache, obj_num); existing != nil {
 		return existing
+	}
+	if len(cache.wide_tables) == 0 {
+		wt, werr := make([]Wide_Kids_Table, PAGE_WIDE_TABLE_CAP, doc_arena_allocator(doc))
+		if werr != nil {
+			return nil
+		}
+		cache.wide_tables = wt
 	}
 	chosen := &cache.wide_tables[0]
 	for i := 0; i < len(cache.wide_tables); i += 1 {
@@ -166,7 +178,7 @@ peek_pages_node_header :: proc(
 		return false, 0, .Invalid_ObjStm
 	}
 	slot := stm_entry.slots[entry.stm_index]
-	if slot.obj_num != ref.num || slot.offset < 0 || slot.offset > len(stm_entry.data) {
+	if slot.obj_num != ref.num || int(slot.offset) > len(stm_entry.data) {
 		return false, 0, .Invalid_ObjStm
 	}
 	stm_entry.pin_count += 1
@@ -658,7 +670,7 @@ load_pages_node :: proc(doc: ^Document, ref: Obj_Ref) -> (node_out: ^Page_Cache_
 		return nil, .Invalid_ObjStm
 	}
 	slot := stm_entry.slots[entry.stm_index]
-	if slot.obj_num != ref.num || slot.offset < 0 || slot.offset > len(stm_entry.data) {
+	if slot.obj_num != ref.num || int(slot.offset) > len(stm_entry.data) {
 		return nil, .Invalid_ObjStm
 	}
 	sub_src := source_from_bytes(stm_entry.data)
@@ -1186,28 +1198,29 @@ step_page_tree :: proc(
 		}
 
 		// Record adaptive sparse checkpoints inside bounded wide_tables (stride doubles on saturation: 1 -> 2 -> ... -> 16384).
-		wt := page_cache_get_or_alloc_wide(&doc.page_cache, node_ref.num)
-		cp_stride := 1
-		if wt.cp_len >= 2 {
-			cp_stride = max(1, wt.checkpoints[1].kid_index - wt.checkpoints[0].kid_index)
-		}
-		if (kid_idx % cp_stride) == 0 && (wt.cp_len == 0 || kid_idx > wt.checkpoints[wt.cp_len - 1].kid_index) {
-			if wt.cp_len == PAGE_WIDE_CHECKPOINT_CAP {
-				new_len := 0
-				for ci := 0; ci < wt.cp_len; ci += 2 {
-					wt.checkpoints[new_len] = wt.checkpoints[ci]
-					new_len += 1
-				}
-				wt.cp_len = new_len
-				cp_stride *= 2
+		if wt := page_cache_get_or_alloc_wide(doc, node_ref.num); wt != nil {
+			cp_stride := 1
+			if wt.cp_len >= 2 {
+				cp_stride = max(1, wt.checkpoints[1].kid_index - wt.checkpoints[0].kid_index)
 			}
-			if (kid_idx % cp_stride) == 0 && wt.cp_len < PAGE_WIDE_CHECKPOINT_CAP {
-				wt.checkpoints[wt.cp_len] = Page_Kid_Checkpoint{
-					kid_index = kid_idx,
-					byte_off  = kl.pos,
-					cum_count = cum,
+			if (kid_idx % cp_stride) == 0 && (wt.cp_len == 0 || kid_idx > wt.checkpoints[wt.cp_len - 1].kid_index) {
+				if wt.cp_len == PAGE_WIDE_CHECKPOINT_CAP {
+					new_len := 0
+					for ci := 0; ci < wt.cp_len; ci += 2 {
+						wt.checkpoints[new_len] = wt.checkpoints[ci]
+						new_len += 1
+					}
+					wt.cp_len = new_len
+					cp_stride *= 2
 				}
-				wt.cp_len += 1
+				if (kid_idx % cp_stride) == 0 && wt.cp_len < PAGE_WIDE_CHECKPOINT_CAP {
+					wt.checkpoints[wt.cp_len] = Page_Kid_Checkpoint{
+						kid_index = kid_idx,
+						byte_off  = kl.pos,
+						cum_count = cum,
+					}
+					wt.cp_len += 1
+				}
 			}
 		}
 
@@ -1369,7 +1382,7 @@ extract_dict_key_lazy :: proc(doc: ^Document, ref: Obj_Ref, key: string, allocat
 		stm_entry, serr := get_or_load_objstm(doc, u32(entry.offset), nil)
 		if serr == .None && int(entry.stm_index) < len(stm_entry.slots) {
 			slot := stm_entry.slots[entry.stm_index]
-			if slot.obj_num == ref.num && slot.offset >= 0 && slot.offset <= len(stm_entry.data) {
+			if slot.obj_num == ref.num && int(slot.offset) <= len(stm_entry.data) {
 				stm_entry.pin_count += 1
 				sub_src := source_from_bytes(stm_entry.data)
 				ls := lexer_init(&sub_src, i64(slot.offset), i64(len(stm_entry.data)), 0)
