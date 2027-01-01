@@ -2058,6 +2058,50 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 				// Check for 1-byte or 2-byte operator word (must terminate before lim)
 				if PDF_CHAR_CLASS[b0] == 0 && f.csr.token_count < MAX_CONTENT_TOKENS {
 					if pos + 1 < lim && PDF_CHAR_CLASS[src[pos + 1]] != 0 {
+						// Hot inline execution for path-construction ops (m, l, h) when visible
+						if eng.oc_hidden_depth == 0 && !f.tok_arena_dirty && eng.pending_clip == .None {
+							ops_raw := (^runtime.Raw_Dynamic_Array)(&f.operands)
+							ops_ptr := ([^]Content_Token)(ops_raw.data)
+							n_op := ops_raw.len
+							if b0 == 'm' && n_op >= 2 {
+								x, ok0 := tok_num(ops_ptr[n_op - 2])
+								y, ok1 := tok_num(ops_ptr[n_op - 1])
+								if ok0 && ok1 {
+									if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+										raster.path_move_to(&eng.path_builder, x, y)
+									}
+									eng.cur_pt = {x, y}
+									eng.subpath_start = {x, y}
+									eng.has_cur_pt = true
+									ops_raw.len = 0
+									pos += 1
+									f.csr.token_count += 1
+									continue
+								}
+							} else if b0 == 'l' && n_op >= 2 && eng.has_cur_pt {
+								x, ok0 := tok_num(ops_ptr[n_op - 2])
+								y, ok1 := tok_num(ops_ptr[n_op - 1])
+								if ok0 && ok1 {
+									if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+										raster.path_line_to(&eng.path_builder, x, y)
+									}
+									eng.cur_pt = {x, y}
+									ops_raw.len = 0
+									pos += 1
+									f.csr.token_count += 1
+									continue
+								}
+							} else if b0 == 'h' {
+								if len(eng.path_builder.verbs) <= MAX_PATH_VERBS {
+									raster.path_close(&eng.path_builder)
+								}
+								eng.cur_pt = eng.subpath_start
+								ops_raw.len = 0
+								pos += 1
+								f.csr.token_count += 1
+								continue
+							}
+						}
 						f.csr.kw_scratch[0] = b0
 						inline_op_len = 1
 						pos += 1
@@ -2066,6 +2110,29 @@ exec_stream_frames_loop :: proc(eng: ^Engine_Context, frames: ^[dynamic]^Stream_
 					}
 					if pos + 2 < lim && PDF_CHAR_CLASS[src[pos + 1]] == 0 && PDF_CHAR_CLASS[src[pos + 2]] != 0 {
 						b1 := src[pos + 1]
+						if b0 == 'r' && b1 == 'e' && eng.oc_hidden_depth == 0 && !f.tok_arena_dirty && eng.pending_clip == .None {
+							ops_raw := (^runtime.Raw_Dynamic_Array)(&f.operands)
+							ops_ptr := ([^]Content_Token)(ops_raw.data)
+							n_op := ops_raw.len
+							if n_op >= 4 {
+								x, ok0 := tok_num(ops_ptr[n_op - 4])
+								y, ok1 := tok_num(ops_ptr[n_op - 3])
+								w, ok2 := tok_num(ops_ptr[n_op - 2])
+								h, ok3 := tok_num(ops_ptr[n_op - 1])
+								if ok0 && ok1 && ok2 && ok3 {
+									if len(eng.path_builder.verbs) < MAX_PATH_VERBS {
+										raster.path_rect(&eng.path_builder, x, y, w, h)
+									}
+									eng.cur_pt = {x, y}
+									eng.subpath_start = {x, y}
+									eng.has_cur_pt = true
+									ops_raw.len = 0
+									pos += 2
+									f.csr.token_count += 1
+									continue
+								}
+							}
+						}
 						if !(b0 == 'B' && b1 == 'I') {
 							f.csr.kw_scratch[0] = b0
 							f.csr.kw_scratch[1] = b1
