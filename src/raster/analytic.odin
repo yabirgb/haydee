@@ -680,23 +680,23 @@ finish_subscanline_packed :: proc(
 		} else if cnt <= 256 {
 			// 64-bin MSB bucket sort (avg <= 4 elems/bin)
 			bcounts: [64]u16 = {}
-			for v in bucket {
+			#no_bounds_check for v in bucket {
 				bcounts[v >> 10] += 1
 			}
 			boffs: [64]u16 = ---
 			bacc: u16 = 0
-			for b in 0..<64 {
+			#no_bounds_check for b in 0..<64 {
 				boffs[b] = bacc
 				bacc += bcounts[b]
 			}
 			bcur := boffs
-			for v in bucket {
+			#no_bounds_check for v in bucket {
 				b := v >> 10
 				idx := bcur[b]
 				bcur[b] = idx + 1
 				sort_tmp_small[idx] = v
 			}
-			for b in 0..<64 {
+			#no_bounds_check for b in 0..<64 {
 				bc := int(bcounts[b])
 				if bc > 1 {
 					bs := int(boffs[b])
@@ -712,23 +712,23 @@ finish_subscanline_packed :: proc(
 			resize(&ds.sort_tmp, cnt)
 			dst := sort_tmp_small[:cnt] if cnt <= len(sort_tmp_small) else ds.sort_tmp[:cnt]
 			bcounts: [256]u16 = {}
-			for v in bucket {
+			#no_bounds_check for v in bucket {
 				bcounts[v >> 8] += 1
 			}
 			boffs: [256]u16 = ---
 			bacc: u16 = 0
-			for b in 0..<256 {
+			#no_bounds_check for b in 0..<256 {
 				boffs[b] = bacc
 				bacc += bcounts[b]
 			}
 			bcur := boffs
-			for v in bucket {
+			#no_bounds_check for v in bucket {
 				b := v >> 8
 				idx := bcur[b]
 				bcur[b] = idx + 1
 				dst[idx] = v
 			}
-			for b in 0..<256 {
+			#no_bounds_check for b in 0..<256 {
 				bc := int(bcounts[b])
 				if bc > 1 {
 					bs := int(boffs[b])
@@ -737,30 +737,30 @@ finish_subscanline_packed :: proc(
 			}
 			ordered = dst
 		} else {
-			// 512-bin MSB bucket sort into reusable ds.sort_tmp (1KB L1 histogram)
+			// 1024-bin MSB bucket sort into reusable ds.sort_tmp (4KB L1 histogram)
 			if cap(ds.sort_tmp) < cnt {
 				reserve(&ds.sort_tmp, cnt)
 			}
 			resize(&ds.sort_tmp, cnt)
 			dst := ds.sort_tmp[:cnt]
-			bcounts: [512]u32 = {}
-			for v in bucket {
-				bcounts[v >> 7] += 1
+			bcounts: [1024]u32 = {}
+			#no_bounds_check for v in bucket {
+				bcounts[v >> 6] += 1
 			}
-			boffs: [512]u32 = ---
+			boffs: [1024]u32 = ---
 			bacc: u32 = 0
-			for b in 0..<512 {
+			#no_bounds_check for b in 0..<1024 {
 				boffs[b] = bacc
 				bacc += bcounts[b]
 			}
 			bcur := boffs
-			for v in bucket {
-				b := v >> 7
+			#no_bounds_check for v in bucket {
+				b := v >> 6
 				idx := bcur[b]
 				bcur[b] = idx + 1
 				dst[idx] = v
 			}
-			for b in 0..<512 {
+			#no_bounds_check for b in 0..<1024 {
 				bc := int(bcounts[b])
 				if bc > 1 {
 					bs := int(boffs[b])
@@ -773,7 +773,7 @@ finish_subscanline_packed :: proc(
 		cov_u32: u32 = 0
 		prev_x: u32 = 0
 		if rule == .Non_Zero {
-			for bi in 0..<cnt {
+			#no_bounds_check for bi in 0..<cnt {
 				v := u32(ordered[bi])
 				cx := v >> 1
 				mask := u32(-i32(w != 0))
@@ -785,7 +785,7 @@ finish_subscanline_packed :: proc(
 				cov_u32 += u32(0x8000) - prev_x
 			}
 		} else {
-			for bi in 0..<cnt {
+			#no_bounds_check for bi in 0..<cnt {
 				v := u32(ordered[bi])
 				cx := v >> 1
 				mask := u32(-i32((w & 1) != 0))
