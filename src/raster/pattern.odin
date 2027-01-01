@@ -1,5 +1,6 @@
 package haydee_raster
 
+import "base:runtime"
 import "core:math"
 import "core:mem"
 import "core:mem/virtual"
@@ -10,7 +11,7 @@ MAX_PATTERN_DEPTH            :: 128
 MAX_PATTERN_TILES_PER_AXIS   :: 16384
 MAX_PATTERN_TILES_PER_BAND   :: 4096
 MAX_PATTERN_CALLS_PER_BAND   :: 16384
-MAX_BAND_PATTERN_CACHE_BYTES :: 16 * 1024 * 1024
+MAX_BAND_PATTERN_CACHE_BYTES :: 4 * 1024 * 1024
 SUBPIXEL_PATTERN_THRESHOLD   :: 0.25
 SUBPIXEL_CELL_SAMPLE_RES     :: 32
 
@@ -480,10 +481,27 @@ render_pattern_fill_onto_surface :: proc(
 		final_col: gfx.RGBA_F64,
 		blend_mode: gfx.Blend_Mode,
 	) {
-		row_cov_tmp := make([]f32, dst_w, context.temp_allocator)
-		sm_tmp := make([]f32, dst_w, context.temp_allocator)
-		defer delete(row_cov_tmp, context.temp_allocator)
-		defer delete(sm_tmp, context.temp_allocator)
+		row_stack: [2048]f32 = ---
+		sm_stack: [2048]f32 = ---
+		row_heap: []f32
+		sm_heap: []f32
+		row_cov_tmp: []f32
+		sm_tmp: []f32
+		if dst_w <= len(row_stack) {
+			row_cov_tmp = row_stack[:dst_w]
+			sm_tmp = sm_stack[:dst_w]
+		} else {
+			heap := runtime.heap_allocator()
+			row_heap = make([]f32, dst_w, heap)
+			sm_heap = make([]f32, dst_w, heap)
+			row_cov_tmp = row_heap
+			sm_tmp = sm_heap
+		}
+		defer if len(row_heap) > 0 {
+			heap := runtime.heap_allocator()
+			delete(row_heap, heap)
+			delete(sm_heap, heap)
+		}
 		for row in dst_win.y0..<dst_win.y1 {
 			src_row := shape_cov[row * band_w + dst_win.x0 : row * band_w + dst_win.x1]
 			copy(row_cov_tmp, src_row)

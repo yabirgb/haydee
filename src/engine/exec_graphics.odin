@@ -2371,7 +2371,7 @@ engine_maybe_flush_ledger :: proc(eng: ^Engine_Context) {
 	if len(eng.eng_frames) > 0 && eng.eng_frames[len(eng.eng_frames) - 1].smask_id != 0 {
 		return
 	}
-	if eng.ledger.prim_count < 200_000 && common.page_ir_arena_used(eng.ledger.arena) < 24 * mem.Megabyte {
+	if eng.ledger.prim_count < 100_000 && common.page_ir_arena_used(eng.ledger.arena) < 12 * mem.Megabyte {
 		return
 	}
 	_ = eng.flush_fn(eng.flush_ctx)

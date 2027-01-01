@@ -53,11 +53,9 @@ Band_Clip_State :: struct {
 	cached_bbox_ok:    bool,
 	cached_bbox:       [4]f64,
 
-	// Ping-pong flat buffers of size band_h * band_w each, allocated lazily on first clip
+	// Flat row span buffer of size band_h * band_w, allocated lazily on first clip
 	buf_a:             []Clip_Span,
-	buf_b:             []Clip_Span,
 	row_lens:          []i32,
-	active_buf:        u8,
 
 	// Reusable per-clip scratch buffers (size band_w each)
 	scratch_new:       []Clip_Span,
@@ -91,7 +89,6 @@ band_clip_destroy :: proc(cs: ^Band_Clip_State) {
 		return
 	}
 	delete(cs.buf_a, cs.allocator)
-	delete(cs.buf_b, cs.allocator)
 	delete(cs.row_lens, cs.allocator)
 	delete(cs.scratch_new, cs.allocator)
 	delete(cs.scratch_row, cs.allocator)
@@ -127,7 +124,6 @@ band_clip_ensure_buffers :: proc(cs: ^Band_Clip_State) -> bool {
 		return false
 	}
 	cs.buf_a = make([]Clip_Span, total, cs.allocator)
-	cs.buf_b = make([]Clip_Span, total, cs.allocator)
 	cs.row_lens = make([]i32, cs.band_h, cs.allocator)
 	cs.scratch_new = make([]Clip_Span, cs.band_w, cs.allocator)
 	cs.scratch_row = make([]Clip_Span, cs.band_w, cs.allocator)
@@ -142,15 +138,13 @@ band_clip_active_row :: proc(cs: ^Band_Clip_State, row: int) -> []Clip_Span {
 	}
 	n := int(cs.row_lens[row])
 	start := row * cs.band_w
-	buf := cs.buf_a if cs.active_buf == 0 else cs.buf_b
-	return buf[start : start + n]
+	return cs.buf_a[start : start + n]
 }
 
 @(private)
-band_clip_inactive_row_storage :: proc(cs: ^Band_Clip_State, row: int) -> []Clip_Span {
+band_clip_row_storage :: proc(cs: ^Band_Clip_State, row: int) -> []Clip_Span {
 	start := row * cs.band_w
-	buf := cs.buf_b if cs.active_buf == 0 else cs.buf_a
-	return buf[start : start + cs.band_w]
+	return cs.buf_a[start : start + cs.band_w]
 }
 
 band_clip_row_spans :: proc(cs: ^Band_Clip_State, row: int) -> []Clip_Span {
@@ -268,7 +262,7 @@ band_clip_restore :: proc(cs: ^Band_Clip_State) -> bool {
 		if !band_clip_ensure_buffers(cs) {
 			return false
 		}
-		buf := cs.buf_a if cs.active_buf == 0 else cs.buf_b
+		buf := cs.buf_a
 		src_idx := snap.data_offset
 		for r in 0..<cs.band_h {
 			rl := cs.snapshot_lens[snap.lens_offset + r]
@@ -291,8 +285,7 @@ band_clip_restore :: proc(cs: ^Band_Clip_State) -> bool {
 band_clip_init_full_row :: proc(cs: ^Band_Clip_State) {
 	for r in 0..<cs.band_h {
 		start := r * cs.band_w
-		buf := cs.buf_a if cs.active_buf == 0 else cs.buf_b
-		buf[start] = Clip_Span{0, i32(cs.band_w), CLIP_MASK_FULL}
+		cs.buf_a[start] = Clip_Span{0, i32(cs.band_w), CLIP_MASK_FULL}
 		cs.row_lens[r] = 1
 	}
 }
@@ -541,15 +534,15 @@ band_clip_apply_rect_spans :: proc(cs: ^Band_Clip_State, x0, y0, x1, y1: f64) {
 		}
 
 		cur_row := band_clip_active_row(cs, row)
-		dst_row := band_clip_inactive_row_storage(cs, row)
-		out_len := clip_intersect_row_spans(cur_row, cs.scratch_new[:new_cnt], dst_row)
-		cs.row_lens[row] = i32(out_len)
+		out_len := clip_intersect_row_spans(cur_row, cs.scratch_new[:new_cnt], cs.scratch_row)
+		dst_row := band_clip_row_storage(cs, row)
 		if out_len > 0 {
+			copy(dst_row[:out_len], cs.scratch_row[:out_len])
 			any_nonempty = true
 		}
+		cs.row_lens[row] = i32(out_len)
 	}
 
-	cs.active_buf ~= 1
 	if !any_nonempty {
 		cs.kind = .Empty
 	}
@@ -734,15 +727,15 @@ band_clip_apply_edges :: proc(
 			clip_span_append_coalesced(cs.scratch_new, &new_cnt, Clip_Span{i32(start_px), i32(px), m})
 		}
 
-		dst_row := band_clip_inactive_row_storage(cs, row)
-		out_len := clip_intersect_row_spans(cur_row, cs.scratch_new[:new_cnt], dst_row)
-		cs.row_lens[row] = i32(out_len)
+		out_len := clip_intersect_row_spans(cur_row, cs.scratch_new[:new_cnt], cs.scratch_row)
+		dst_row := band_clip_row_storage(cs, row)
 		if out_len > 0 {
+			copy(dst_row[:out_len], cs.scratch_row[:out_len])
 			any_nonempty = true
 		}
+		cs.row_lens[row] = i32(out_len)
 	}
 
-	cs.active_buf ~= 1
 	if !any_nonempty {
 		cs.kind = .Empty
 	}

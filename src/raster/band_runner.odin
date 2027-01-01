@@ -3037,6 +3037,10 @@ render_soa_parallel :: proc(
 						render_single_band_soa(fb, hot, cold, cfg.clear_color, cfg.preserve_fb, y0, bh, &pat_cache, &w0.arena, &w0.scratch_arena, plan_ptr, lattice_ptr, giant_ptr, glyph_ptr)
 					}
 				}
+				virtual.arena_free_all(&w0.arena)
+				virtual.arena_trim(&w0.arena, 256 * mem.Kilobyte)
+				virtual.arena_free_all(&w0.scratch_arena)
+				virtual.arena_trim(&w0.scratch_arena, 128 * mem.Kilobyte)
 				sync.mutex_unlock(&g_band_pool.mu)
 				return Render_Stats{bands_rendered = total_bands, threads_used = 1}, .None
 			}
@@ -3108,6 +3112,13 @@ render_soa_parallel :: proc(
 				}
 			}
 			delete(task_args, runtime.heap_allocator())
+			for i in 0..<n_threads {
+				w := &g_band_pool.workers[i]
+				virtual.arena_free_all(&w.arena)
+				virtual.arena_trim(&w.arena, 256 * mem.Kilobyte)
+				virtual.arena_free_all(&w.scratch_arena)
+				virtual.arena_trim(&w.scratch_arena, 128 * mem.Kilobyte)
+			}
 			sync.mutex_unlock(&g_band_pool.mu)
 			return Render_Stats{bands_rendered = total_bands, threads_used = n_threads}, .None
 		}
